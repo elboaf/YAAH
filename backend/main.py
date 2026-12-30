@@ -716,6 +716,7 @@ from backend.db.database import (
     delete_workspace,
     get_conversation_meta,
     get_messages,
+    get_message_rows,
     list_conversations,
     list_workspaces,
     move_conversation,
@@ -1546,8 +1547,27 @@ async def api_delete_conversation(conversation_id: int, request: Request):
 
 
 @app.get("/api/conversations/{conversation_id}/messages")
-async def api_get_messages(conversation_id: int):
-    return await get_messages(conversation_id)
+async def api_get_messages(
+    conversation_id: int,
+    limit: int | None = None,
+    before_id: int | None = None,
+):
+    """#1455: the UI transcript endpoint gains optional bounding params.
+
+    Param-less callers keep the full-transcript behavior (backward
+    compatible: export, search, remote sync are unaffected). ``limit``
+    returns the newest rows only; ``before_id`` is the scroll-up cursor
+    - the newest ``limit`` rows strictly older than that id. The
+    backend's own consumers (agent loop replay, memory extract,
+    Markdown export) call ``get_messages`` directly and never adopt the
+    bound.
+    """
+    if limit is not None:
+        if limit <= 0:
+            raise HTTPException(status_code=400, detail="limit must be positive")
+        if before_id is not None and before_id <= 0:
+            raise HTTPException(status_code=400, detail="before_id must be positive")
+    return await get_message_rows(conversation_id, limit=limit, before_id=before_id)
 
 
 @app.get("/api/search")

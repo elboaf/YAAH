@@ -2304,32 +2304,62 @@ async def get_last_user_message(conversation_id: int) -> str | None:
 
 
 async def get_messages(conversation_id: int):
+    rows = await get_message_rows(conversation_id)
+    return rows
+
+
+def _decode_message_row(r: dict) -> dict:
+    """Decode the JSON-shaped columns of one message row, exactly as
+    ``get_messages`` decoded them before the #1455 bound split."""
+    if r["tool_calls"]:
+        r["tool_calls"] = json.loads(r["tool_calls"])
+    r["images"] = json.loads(r["images"]) if r.get("images") else []
+    # #142: structured text attachments (parsed for the UI and for
+    # load_history's re-inlining; None when the row has none).
+    r["attachments"] = (
+        json.loads(r["attachments"]) if r.get("attachments") else None
+    )
+    # Transcript snapshots ride along for the UI but are NOT replayed
+    # into model context (load_history never reads this column).
+    r["sub_agent_transcript"] = (
+        json.loads(r["sub_agent_transcript"])
+        if r.get("sub_agent_transcript")
+        else None
+    )
+    # #198: structural tag parsed for the UI (e.g. a scheduled
+    # fire's user row -> {"agent_prompt": true}); None when absent.
+    r["meta"] = json.loads(r["meta"]) if r.get("meta") else None
+    return r
+
+
+async def get_message_rows(
+    conversation_id: int,
+    limit: int | None = None,
+    before_id: int | None = None,
+):
+    """#1455: the UI-facing transcript read, optionally BOUNDED.
+
+    Param-less callers (agent replay, memory extract, Markdown export)
+    keep today's full-transcript behavior. ``limit`` returns the newest
+    ``limit`` rows (ascending id); ``before_id`` returns the newest
+    ``limit`` rows strictly older than that id - the scroll-up cursor
+    page. The window is fetched DESC + LIMIT and re-sorted ASC, so the
+    scan stops at the bound instead of materializing the whole table.
+    """
+    sql = "SELECT * FROM messages WHERE conversation_id = ?"
+    params: list = [conversation_id]
+    if before_id is not None:
+        sql += " AND id < ?"
+        params.append(before_id)
+    sql += " ORDER BY id DESC"
+    if limit is not None:
+        sql += " LIMIT ?"
+        params.append(int(limit))
     async with open_db() as db:
-        cur = await db.execute(
-            "SELECT * FROM messages WHERE conversation_id = ? ORDER BY id",
-            (conversation_id,),
-        )
+        cur = await db.execute(sql, params)
         rows = [dict(r) for r in await cur.fetchall()]
-        for r in rows:
-            if r["tool_calls"]:
-                r["tool_calls"] = json.loads(r["tool_calls"])
-            r["images"] = json.loads(r["images"]) if r.get("images") else []
-            # #142: structured text attachments (parsed for the UI and for
-            # load_history's re-inlining; None when the row has none).
-            r["attachments"] = (
-                json.loads(r["attachments"]) if r.get("attachments") else None
-            )
-            # Transcript snapshots ride along for the UI but are NOT replayed
-            # into model context (load_history never reads this column).
-            r["sub_agent_transcript"] = (
-                json.loads(r["sub_agent_transcript"])
-                if r.get("sub_agent_transcript")
-                else None
-            )
-            # #198: structural tag parsed for the UI (e.g. a scheduled
-            # fire's user row -> {"agent_prompt": true}); None when absent.
-            r["meta"] = json.loads(r["meta"]) if r.get("meta") else None
-        return rows
+    rows.reverse()
+    return [_decode_message_row(r) for r in rows]
 
 
 async def get_message_rows_lazy(conversation_id: int):

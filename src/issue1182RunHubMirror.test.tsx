@@ -113,6 +113,10 @@ vi.mock('./api', async (importOriginal) => {
     // per-conversation rows - conversation A's history must land WHILE
     // conversation B mirrors a run.
     getMessages: vi.fn(async (id: number) => historyRowsByConv[id] ?? []),
+    // #1455: the tail-only read the components use rides the same fixture
+    // rows - the page fetch resolves the conversation's full fixture set
+    // (the fixtures are small; the bound is invisible to them).
+    getMessagePage: vi.fn(async (id: number) => historyRowsByConv[id] ?? []),
     // #1182 review round 2: the reconnect reconciler asks the tape poll
     // for the conversation's authoritative running flag. Each test
     // programs it via tapeRunning below.
@@ -1766,9 +1770,9 @@ describe('RunHubMirror (#1182)', () => {
 
   it('a delayed prompt cannot replace a locally owned row', async () => {
     const useAgent = await mount()
-    const { getMessages } = await import('./api')
+    const { getMessagePage } = await import('./api')
     let release!: () => void
-    vi.mocked(getMessages).mockImplementationOnce(async () => {
+    vi.mocked(getMessagePage).mockImplementationOnce(async () => {
       await new Promise<void>((resolve) => { release = resolve })
       return []
     })
