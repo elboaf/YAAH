@@ -7817,8 +7817,18 @@ export function RunHubMirror() {
             skills: ev.skills,
             meta: { peer_note: ev.peer_note },
           })
+          // #1333 review round 6 (CodeRabbit): the note row ends the
+          // current emission - later text/tool frames must land BELOW
+          // it, not append to the mirrored row above. The fresh row
+          // carries the narration-silence marker in the same step (the
+          // initiating client owns the voice). A null return (buffer
+          // does not end with the user row) leaves curId untouched -
+          // no empty row is appended.
+          const nextId = st.appendMirroredAssistantEmissionAfterUser(key)
+          if (nextId) curId = nextId
         }
       }
+
     }
     // Restore the row but never flash a gate whose answer already arrived:
     // the call is "answered" once its result or decision is known - from
