@@ -436,9 +436,13 @@ export function resolveRoundHit(
         if (pos < acc) { row = i; break }
       }
       if (row >= 0) {
-        // Recover the label half from the counted pair (a label may
-        // itself contain the em-dash separator).
-        return { row, label: allLabels[pos].slice(allLabels[pos].indexOf(' — ') + 3) }
+        // #1456 review round 7: recover the label from the row's OWN
+        // option list. Slicing the flattened string at its first — breaks
+        // when the QUESTION contains an em dash ("Test — the
+        // harness?" + "No" -> "the harness? — No"); the row's options
+        // carry the label verbatim.
+        const inRowPos = pos - (acc - rows[row].options.length)
+        return { row, label: rows[row].options[inRowPos].label }
       }
     }
     // Non-positional: the pair's row identity by text. #1456 review

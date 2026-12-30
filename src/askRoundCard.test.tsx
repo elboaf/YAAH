@@ -355,6 +355,21 @@ describe('round dictate-before-approve (#1456 review round 2)', () => {
   // "the harness? — No"). The split is rejected; the bare pass then pins
   // the unique "No" to its row instead of the card submitting the
   // question fragment.
+  // #1456 review round 7: a POSITIONAL transcript with an em dash in the
+  // question. The positional path used to slice the flattened
+  // "question — label" string at its first em dash, so "the second
+  // one" on "Test — the harness?" returned "the harness? — No"
+  // instead of "No". The label now comes from the row's OWN options.
+  it('resolveRoundHit: ordinal and letter positions survive an em-dash-in-question', () => {
+    const rows = [
+      { question: 'Test — the harness?', options: [{ label: 'Yes' }, { label: 'No' }] },
+    ]
+    expect(resolveRoundHit('the second one', rows)).toEqual({ row: 0, label: 'No' })
+    expect(resolveRoundHit('the first one', rows)).toEqual({ row: 0, label: 'Yes' })
+    expect(resolveRoundHit('b', rows)).toEqual({ row: 0, label: 'No' })
+    expect(resolveRoundHit('option a', rows)).toEqual({ row: 0, label: 'Yes' })
+  })
+
   it('resolveRoundHit: an em-dash-in-question split is rejected, the bare pass decides', () => {
     const rows = [
       { question: 'Test — the harness?', options: [{ label: 'No' }] },
