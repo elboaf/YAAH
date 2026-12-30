@@ -164,4 +164,20 @@ describe('#1460 delete-dialog agent gate', () => {
     fireEvent.click(del)
     await waitFor(() => expect(deleteConversation).toHaveBeenCalledWith(12))
   })
+
+  it('a successful lookup that names no pinned agent keeps Delete disabled WITH a retry hint', async () => {
+    // #1460 review (CodeRabbit, minor): the stale-row case - the list
+    // loads fine but carries no agent for this chat_type='agent' row.
+    // Delete stays disabled and the hint must explain why.
+    listAgents.mockResolvedValue({ agents: [] })
+    await mount([conv(13, { chat_type: 'agent', title: 'stale agent row' })])
+
+    fireEvent.click(screen.getByLabelText('Conversation actions'))
+    fireEvent.click(screen.getByText('Delete conversation'))
+
+    const del = await screen.findByRole('button', { name: 'Delete' })
+    await waitFor(() => expect((del as HTMLButtonElement).disabled).toBe(true))
+    expect(screen.getByText(/No pinned agent is listed/)).toBeTruthy()
+    expect(deleteConversation).not.toHaveBeenCalled()
+  })
 })

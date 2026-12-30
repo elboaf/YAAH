@@ -1489,6 +1489,15 @@ async def api_delete_conversation(conversation_id: int, request: Request):
             # proceed, and still runs BEFORE the conversation row
             # itself is deleted (the #1363/#1397 shape).
             await db.execute("BEGIN IMMEDIATE")
+            # #1460 review (CodeRabbit, minor): the lease check runs
+            # FIRST, under the lock and BEFORE any cancellation - the
+            # agent-delete route's exact order (#1363's twin here). The
+            # invariant makes a live run + held lease impossible
+            # (acquire_remote_edit_lease refuses while agent_is_running;
+            # a lease-holder's run is refused), but the ordering is
+            # structural, not inferred: a refused delete can never stop
+            # a run, whatever the invariant's future shape.
+            await assert_no_active_remote_edit_lease(db, conversation_id)
             if agent_is_running(conversation_id):
                 # #1415, symmetric with the agent-delete route (#1363):
                 # ask an in-flight scheduled run to stop BEFORE its

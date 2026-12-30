@@ -5579,10 +5579,17 @@ export function ConversationList({
             (deleteAgentLookup !== 'ok' || !agentByConv.get(deleteTarget.id))
           }
           confirmHint={
-            deleteTarget.isAgent && deleteAgentLookup !== 'ok'
+            // #1460 review (CodeRabbit, minor): the gate covers BOTH
+            // stuck states - a failed lookup AND a lookup that succeeded
+            // but found no pinned agent (a stale row's chat_type, or an
+            // agent removed since). Delete stays disabled, but the hint
+            // must say why and offer the retry.
+            deleteTarget.isAgent && (deleteAgentLookup !== 'ok' || !agentByConv.get(deleteTarget.id))
               ? deleteAgentLookup === 'loading'
                 ? 'Checking the pinned agent - please wait a moment.'
-                : 'Could not load the agent list. Close this dialog and retry once the connection is back.'
+                : deleteAgentLookup === 'failed'
+                  ? 'Could not load the agent list. Close this dialog and retry once the connection is back.'
+                  : 'No pinned agent is listed for this chat. Close this dialog and reopen it to re-check the agent list.'
               : undefined
           }
           onCancel={() => setDeleteTarget(null)}
