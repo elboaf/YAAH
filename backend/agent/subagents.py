@@ -169,6 +169,11 @@ _ALWAYS_EXCLUDED = {
     "generate_image",
     "edit_image",
     "upscale_image",
+    # #1333: the peer-note channel is parent-chat-only in v1 (the body's
+    # cut: sub-agents are short-lived and parent-pinned; a note from a
+    # sub would need a whole attribution story of its own).
+    "list_peers",
+    "send_note",
 }
 
 _EXPLORE_TOOLS = {

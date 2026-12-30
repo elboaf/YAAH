@@ -385,6 +385,81 @@ describe('RunHubMirror (#1182)', () => {
     expect(tapeCalls).toEqual([])
   })
 
+  it('mirrors a peer-note injection into a labeled user row (no echo)', async () => {
+    // #1333 review round 5 (CodeRabbit): the mirror had no user_injected
+    // handling - a peer note delivered mid-run rendered only after a
+    // reload. The event lands with the peer stamp and NO local echo:
+    // the mirror must append the labeled row itself.
+    const useAgent = await mount()
+    emit(42, {
+      type: 'user_injected',
+      id: 7,
+      text: "[peer note from 'chat A'] schema changed",
+      peer_note: { sender_conv_id: 3, sender_name: 'chat A' },
+    })
+    await waitFor(() => {
+      const msgs = useAgent.getState().messagesByConv['42'] ?? []
+      const row = msgs.find((m) => m.role === 'user')
+      if (!row) throw new Error('peer-note row not appended yet')
+      if (!row.meta?.peer_note) throw new Error('row lacks peer meta')
+    })
+    const msgs = useAgent.getState().messagesByConv['42'] ?? []
+    const row = msgs.find((m) => m.role === 'user')
+    expect(row?.content).toContain('schema changed')
+    expect(row?.meta?.peer_note?.sender_name).toBe('chat A')
+    // A plain (non-peer) injection carries no row on the mirror: the
+    // queued-echo promotion is the initiating client's path.
+    const before = msgs.length
+    emit(42, { type: 'user_injected', id: 8, text: 'plain queued msg' })
+    await new Promise((r) => setTimeout(r, 50))
+    expect((useAgent.getState().messagesByConv['42'] ?? []).length)
+      .toBe(before)
+  })
+
+  it('opens a new emission after a mid-run peer note (text -> note -> text)', async () => {
+    // #1333 review round 6 (CodeRabbit): the mirror appended the peer-note
+    // row but left curId on the pre-note emission - later text landed
+    // ABOVE the note until a history reload. Event-level sequence:
+    const useAgent = await mount()
+    emit(42, { type: 'text', text: 'before ' })
+    await waitFor(() => {
+      const msgs = useAgent.getState().messagesByConv['42'] ?? []
+      if (msgs.map((m) => m.content).join('') !== 'before ') {
+        throw new Error('first text not mirrored yet')
+      }
+    })
+    emit(42, {
+      type: 'user_injected',
+      id: 9,
+      text: "[peer note from 'chat A'] schema changed",
+      peer_note: { sender_conv_id: 3, sender_name: 'chat A' },
+    })
+    await waitFor(() => {
+      const msgs = useAgent.getState().messagesByConv['42'] ?? []
+      if (!msgs.some((m) => m.role === 'user' && m.meta?.peer_note)) {
+        throw new Error('peer-note row not appended yet')
+      }
+    })
+    emit(42, { type: 'text', text: 'after' })
+    await waitFor(() => {
+      const msgs = useAgent.getState().messagesByConv['42'] ?? []
+      if (!msgs.some((m) => m.content.includes('after'))) {
+        throw new Error('post-note text not mirrored yet')
+      }
+    })
+    const msgs = useAgent.getState().messagesByConv['42'] ?? []
+    const noteIdx = msgs.findIndex((m) => m.role === 'user' && m.meta?.peer_note)
+    const textIdx = msgs.findIndex((m) => m.content.includes('after'))
+    // The response text lands BELOW the note, never on the pre-note row.
+    expect(textIdx).toBeGreaterThan(noteIdx)
+    expect(msgs[noteIdx - 1]?.content).toBe('before ')
+    // The new emission row carries the narration-silence marker - the
+    // initiating client owns the voice, the mirror never narrates.
+    const marked = useAgent.getState().mirroredAssistantIds
+    expect(marked).toContain(msgs[textIdx].id)
+    expect(useAgent.getState().mirroredOwnerByConv[msgs[textIdx].id]).toBe('42')
+  })
+
   it('uses mode-only sync while subscribed and recovers text after a fallback poll', async () => {
     const useAgent = await mount()
     const { AgentChatLiveFollow } = await import('./components')

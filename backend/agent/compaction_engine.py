@@ -382,6 +382,19 @@ def _round_text(round_rows: list[dict]) -> str:
                 from backend.agent.loop import steer_framing
 
                 content = steer_framing(str(content or ""))
+            # #1333: a peer-note row's fold parts carry the SAME labeled
+            # peer frame replay uses - mirror it here so a folded note is
+            # not summarized as if the owner said it.
+            if (isinstance(r.get("meta"), dict)
+                    and isinstance(r["meta"].get("peer_note"), dict)):
+                from backend.agent.loop import peer_note_framing
+
+                pn = r["meta"]["peer_note"]
+                content = peer_note_framing(
+                    str(content or ""),
+                    str(pn.get("sender_name") or "another chat"),
+                    pn.get("sender_conv_id"),
+                )
             if content:
                 parts.append(str(content).strip())
             # #1207 review: a PERSISTED row stores its images in a separate
