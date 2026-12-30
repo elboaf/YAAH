@@ -1758,21 +1758,40 @@ PEER_NOTE_BURST_WINDOW_S = 60.0
 _peer_note_burst: dict[int, list[float]] = {}
 
 
-def _peer_burst_refusal(sender_id: int, now: float) -> str | None:
+def _peer_burst_refusal(sender_id: int, now: float) -> tuple[str | None, float]:
     """The burst-cap check for one send: refuse (with a reason) when the
     sender already sent PEER_NOTE_BURST_MAX notes inside the rolling
-    window; record this send's stamp when the send is allowed."""
+    window; record this send's stamp when the send is allowed.
+
+    Returns (refusal, stamp): the stamp is the RESERVED slot (recorded
+    before the first await, so concurrent sends cannot exceed the cap).
+    A refusal path AFTER the reservation - a failed lookup, a gate
+    refusal, an unknown/ambiguous target - must call
+    ``_peer_burst_release`` with it: a refused send delivered nothing and
+    must not burn the sender's minute (five refused attempts would
+    otherwise lock out a valid note until the window clears)."""
     stamps = [t for t in _peer_note_burst.get(sender_id, [])
               if now - t < PEER_NOTE_BURST_WINDOW_S]
     if len(stamps) >= PEER_NOTE_BURST_MAX:
         _peer_note_burst[sender_id] = stamps
         return (
             f"burst cap reached: at most {PEER_NOTE_BURST_MAX} peer notes "
-            f"per minute per sender. Nothing was queued."
+            f"per minute per sender. Nothing was queued.",
+            0.0,
         )
     stamps.append(now)
     _peer_note_burst[sender_id] = stamps
-    return None
+    return None, now
+
+
+def _peer_burst_release(sender_id: int, stamp: float) -> None:
+    """Give back a burst reservation when the send was refused after the
+    stamp was taken (nothing was delivered)."""
+    if not stamp:
+        return
+    stamps = _peer_note_burst.get(sender_id)
+    if stamps and stamp in stamps:
+        stamps.remove(stamp)
 
 
 def _peer_note_header(sender_name: str, sender_id: int | None) -> str:
@@ -1881,7 +1900,8 @@ async def send_note(
                 f"note and send again."
             )
         }
-    refusal = _peer_burst_refusal(int(conversation_id), time.monotonic())
+    refusal, _burst_stamp = _peer_burst_refusal(
+        int(conversation_id), time.monotonic())
     if refusal:
         return {"error": refusal}
 
@@ -1890,6 +1910,7 @@ async def send_note(
     try:
         convs = await list_conversations()
     except Exception as e:  # noqa: BLE001
+        _peer_burst_release(int(conversation_id), _burst_stamp)
         return {"error": f"peer lookup failed: {e}"}
     by_id = {}
     for c in convs:
@@ -1897,13 +1918,34 @@ async def send_note(
             by_id[int(c["id"])] = c
 
     target = str(target or "").strip()
-    target_ws = normalize_workspace(workspace_target) or sender_ws
+    # An EXPLICIT target workspace is given-or-omitted, never rerouted:
+    # normalize_workspace(".") and normalize_workspace("") both return
+    # None (the Default pseudo-workspace), and `None or sender_ws` used
+    # to silently redirect an explicit Default target into the sender's
+    # own workspace. Omitted stays the sender's workspace; an explicit
+    # Default is refused here with the reason (the cross-branch check
+    # below only sees a reroute when target_ws != sender_ws).
+    _target_given = workspace_target is not None
+    target_ws = normalize_workspace(workspace_target)
+    if _target_given and target_ws is None:
+        _peer_burst_release(int(conversation_id), _burst_stamp)
+        return {
+            "error": (
+                "cannot target the Default pseudo-workspace: it has no "
+                "related-workspace links and no chats of its own to name. "
+                "Name a real workspace path, or omit the workspace "
+                "parameter to stay in the sender's own workspace."
+            )
+        }
+    if not _target_given:
+        target_ws = sender_ws
 
     if target_ws != sender_ws:
         # Cross-workspace reach: the related-workspaces config is the ONLY
         # gate, and the link must exist in BOTH directions (the owner's
         # grill ruling: no silent one-way trap where the reply path dies).
         if sender_ws is None or target_ws is None:
+            _peer_burst_release(int(conversation_id), _burst_stamp)
             return {
                 "error": (
                     f"cannot reach workspace '{workspace_target}': the "
@@ -1915,6 +1957,7 @@ async def send_note(
             }
         fwd = await get_related_workspaces(sender_ws)
         if target_ws not in fwd:
+            _peer_burst_release(int(conversation_id), _burst_stamp)
             return {
                 "error": (
                     f"workspace '{target_ws}' is not related to the "
@@ -1924,6 +1967,7 @@ async def send_note(
             }
         back = await get_related_workspaces(target_ws)
         if sender_ws not in back:
+            _peer_burst_release(int(conversation_id), _burst_stamp)
             return {
                 "error": (
                     f"workspace '{target_ws}' does not list the sender's "
@@ -1937,12 +1981,18 @@ async def send_note(
             target, text, sender_ws, target_ws, conversation_id,
             sender_name, by_id,
         )
+        if "error" in result:
+            # A refused cross-workspace send delivered nothing: give the
+            # reservation back (unknown/ambiguous target, self-send).
+            _peer_burst_release(int(conversation_id), _burst_stamp)
         return result
 
     # Same-workspace: name-first resolution, id fallback.
     result = _resolve_and_deliver(
         target, text, sender_ws, conversation_id, sender_name, by_id,
     )
+    if "error" in result:
+        _peer_burst_release(int(conversation_id), _burst_stamp)
     return result
 
 
@@ -1971,6 +2021,13 @@ async def _send_note_cross_workspace(
             conv = by_id.get(int(cid))
             if conv is None or int(cid) == int(sender_id):
                 continue
+            # The AGENT row's workspace is not the conversation's: the
+            # PATCH endpoint can move an agent chat to another workspace
+            # without touching the agent row. A candidate whose pinned
+            # conversation now lives elsewhere must not be selected - the
+            # delivery would write into the other workspace's transcript.
+            if (conv.get("workspace") or None) != target_ws:
+                continue
             if loop_mod.agent_is_running(int(cid)):
                 continue
             candidates.append({
@@ -1981,6 +2038,25 @@ async def _send_note_cross_workspace(
     except Exception:  # noqa: BLE001 - the agent read only refines the pick
         pass
     if target:
+        # Name-first, then the precision fallback the schema advertises:
+        # an explicit conversation ID resolves through by_id WITHIN the
+        # permitted target workspace. Without this an ID target fell
+        # through to auto-selection (or created a new chat) - the "20"
+        # probe delivered to a different conversation than "A".
+        if target.isdigit() and int(target) in by_id:
+            conv = by_id[int(target)]
+            if int(target) == int(sender_id):
+                return {"error": "a chat cannot send a note to itself"}
+            if (conv.get("workspace") or None) != target_ws:
+                return {
+                    "error": (
+                        f"conversation {target} is not in the target "
+                        "workspace. Cross-workspace notes stay in the "
+                        "named workspace."
+                    )
+                }
+            return await _deliver_peer_note(
+                int(target), text, sender_id, sender_name, target_ws)
         exact = [c for c in candidates if c["name"] == target]
         if len(exact) == 1:
             return await _deliver_peer_note(
@@ -1991,6 +2067,17 @@ async def _send_note_cross_workspace(
                     f"ambiguous target '{target}': {len(exact)} idle agent "
                     "chats in that workspace share the name. Refine with a "
                     "conversation id."
+                )
+            }
+        if target.isdigit():
+            # An ID that matches no permitted conversation is refused -
+            # it must never fall through to the auto-pick or to creating
+            # a new chat (the request named a specific peer).
+            return {
+                "error": (
+                    f"unknown target '{target}': no conversation by that "
+                    "id in the target workspace. Call list_peers for the "
+                    "candidate list."
                 )
             }
     if len(candidates) == 1:
@@ -2009,25 +2096,12 @@ def _resolve_and_deliver(
     target: str, text: str, sender_ws: str | None, sender_id: int,
     sender_name: str, by_id: dict,
 ) -> dict:
-    """Same-workspace resolution: a conversation id is the precision
-    fallback; otherwise the NAME must resolve uniquely (an ambiguous or
-    unknown name is refused with the candidate list)."""
-    if target.isdigit() and int(target) in by_id:
-        conv = by_id[int(target)]
-        if int(target) == int(sender_id):
-            return {"error": "a chat cannot send a note to itself"}
-        if (conv.get("workspace") or None) != sender_ws:
-            return {
-                "error": (
-                    f"conversation {target} is not in the sender's "
-                    "workspace. Same-workspace notes stay in this "
-                    "workspace; name a related workspace explicitly to "
-                    "reach across (the link must exist in both "
-                    "directions)."
-                )
-            }
-        return _deliver_peer_note_sync(
-            int(target), text, sender_id, sender_name)
+    """Same-workspace resolution: the NAME must resolve uniquely first
+    (the name-first contract); a conversation id is the precision
+    fallback ONLY when no title matches (an ambiguous or unknown name is
+    refused with the candidate list). An ID-first order would misroute a
+    numeric target when a chat is literally titled with another chat's
+    id - list_peers advertises titles, so titles win."""
     # Name-first: match the conversation titles in this workspace.
     matches = [
         c for c in by_id.values()
@@ -2048,6 +2122,23 @@ def _resolve_and_deliver(
                 + ". Use a conversation id instead."
             )
         }
+    # No title matched: the id fallback (the schema's precision path).
+    if target.isdigit() and int(target) in by_id:
+        conv = by_id[int(target)]
+        if int(target) == int(sender_id):
+            return {"error": "a chat cannot send a note to itself"}
+        if (conv.get("workspace") or None) != sender_ws:
+            return {
+                "error": (
+                    f"conversation {target} is not in the sender's "
+                    "workspace. Same-workspace notes stay in this "
+                    "workspace; name a related workspace explicitly to "
+                    "reach across (the link must exist in both "
+                    "directions)."
+                )
+            }
+        return _deliver_peer_note_sync(
+            int(target), text, sender_id, sender_name)
     candidates = [
         f"'{c.get('title')}' (id {c['id']})" for c in by_id.values()
         if (c.get("workspace") or None) == sender_ws

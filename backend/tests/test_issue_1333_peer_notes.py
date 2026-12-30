@@ -39,6 +39,19 @@ def _clean_peer_state():
     loop._message_queues.clear()
 
 
+@pytest.fixture(autouse=True)
+async def _drain_detached_fires():
+    """Every test's leaves may include detached fire tasks (an idle
+    receiver's follow-up hand). A fire's aiosqlite thread settles on the
+    test's event loop; a task left unfinished when the loop closes warns
+    (PytestUnhandledThreadException). Drain whatever is left HERE - still
+    inside this test's loop - so no thread ever outlives it."""
+    yield
+    tasks = [t for t in detached._run_tasks if not t.done()]
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 # ------------------------------------------------------------- harness
 # The same fake-model pattern test_queue.py uses: step 1 calls a bash
 # tool (so a step boundary exists to drain the queue at), step 2 answers.
@@ -537,3 +550,128 @@ async def test_dispatch_send_note_with_workspace_argument(patch_model):
                if e["type"] == "tool_result" and e["name"] == "send_note")
     assert "error" not in res["result"], res["result"]
     assert res["result"].get("delivered") is True
+
+
+# ------------------------------------- target resolution (review round)
+
+@pytest.mark.asyncio
+async def test_explicit_default_target_refused(monkeypatch):
+    """An explicit workspace_target of "." or "" (the Default
+    pseudo-workspace) is refused with the reason - it must never be
+    silently rerouted to the sender's own workspace (normalize_workspace
+    maps both to None; `None or sender_ws` used to redirect it)."""
+    sender = await create_conversation("deflt-sender", workspace=WS_A)
+    await create_conversation("deflt-peer", workspace=WS_A)
+    for explicit in (".", ""):
+        res = await tools.send_note(
+            WS_A, target="deflt-peer", text="hi",
+            conversation_id=sender, workspace_target=explicit,
+        )
+        assert "error" in res, res
+        assert "Default pseudo-workspace" in res["error"]
+
+
+@pytest.mark.asyncio
+async def test_refused_sends_release_the_burst_reservation(monkeypatch):
+    """A send refused AFTER the burst reservation (unknown target) gives
+    the stamp back: five refused attempts must not lock out a valid note
+    until the minute window clears."""
+    sender = await create_conversation("refund-sender", workspace=WS_A)
+    await create_conversation("refund-peer", workspace=WS_A)
+    for _ in range(tools.PEER_NOTE_BURST_MAX):
+        res = await tools.send_note(WS_A, target="nope", text="hi",
+                                    conversation_id=sender)
+        assert "unknown target" in res["error"]
+    # The cap was never consumed by the refusals: the real note delivers.
+    res = await tools.send_note(WS_A, target="refund-peer", text="real",
+                                conversation_id=sender)
+    assert res.get("delivered") is True, res
+    # The delivered note's follow-up fire is a background task: drain it
+    # inside this test's loop (its aiosqlite thread must not outlive it).
+    tasks = [t for t in detached._run_tasks if not t.done()]
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_name_beats_id_when_a_chat_is_titled_like_an_id():
+    """Name-first: when conversation 3 is titled "2" and conversation 2
+    exists with another name, target "2" resolves to the chat TITLED "2"
+    (what list_peers advertises), not to conversation id 2."""
+    sender = await create_conversation("nfe-sender", workspace=WS_A)
+    other = await create_conversation("nfe-other", workspace=WS_A)
+    titled = await create_conversation("2", workspace=WS_A)
+    assert titled != other and titled != sender
+    def _fake_run_agent(conv_id, text, workspace, **kw):
+        fired.append((conv_id, text))
+
+        async def _gen():
+            yield {"type": "done"}
+
+        return _gen()
+
+    fired: list = []
+    orig = loop.run_agent
+    loop.run_agent = _fake_run_agent
+    try:
+        res = await tools.send_note(WS_A, target="2", text="hi",
+                                    conversation_id=sender)
+        assert res.get("delivered") is True, res
+        # Drain the fire tasks INSIDE the patched window: the fire's DB
+        # reads complete on this loop, so no aiosqlite thread outlives it.
+        tasks = [t for t in detached._run_tasks if not t.done()]
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+    finally:
+        loop.run_agent = orig
+    assert [cid for cid, _t in fired] == [titled]
+
+
+@pytest.mark.asyncio
+async def test_cross_workspace_id_resolution():
+    """The cross-workspace branch resolves an explicit conversation id
+    through by_id within the permitted workspace (the schema advertises
+    ids); an id that matches nothing there is refused, never auto-picked
+    or newly created."""
+    sender = await create_conversation("xwid-sender", workspace=WS_A)
+    await set_related_workspaces(WS_A, [WS_B])
+    await set_related_workspaces(WS_B, [WS_A])
+    peer = await create_conversation("xwid-peer", workspace=WS_B)
+    res = await tools.send_note(
+        WS_A, target=str(peer), text="by id",
+        conversation_id=sender, workspace_target=WS_B,
+    )
+    assert res.get("delivered") is True, res
+    fired = await _drain_fires()
+    assert fired and fired[0][0] == peer
+    # A nonexistent id in the target workspace is refused.
+    res = await tools.send_note(
+        WS_A, target="999999", text="by id",
+        conversation_id=sender, workspace_target=WS_B,
+    )
+    assert "unknown target" in res["error"]
+
+
+@pytest.mark.asyncio
+async def test_cross_workspace_candidate_must_live_in_target_ws():
+    """An agent-pinned chat whose conversation was PATCHed to another
+    workspace is not a candidate: the agent row's workspace alone must
+    not select it (the delivery would write into the wrong transcript)."""
+    from backend.db.database import update_conversation
+    sender = await create_conversation("cand-sender", workspace=WS_A)
+    await set_related_workspaces(WS_A, [WS_B])
+    await set_related_workspaces(WS_B, [WS_A])
+    agent = await create_conversation("cand-agent", workspace=WS_B,
+                                      chat_type="agent")
+    # Move the pinned conversation away from WS_B (the PATCH endpoint
+    # allows exactly this without touching the agent row).
+    await update_conversation(agent, workspace=WS_A)
+    res = await tools.send_note(
+        WS_A, target="cand-agent", text="hi",
+        conversation_id=sender, workspace_target=WS_B,
+    )
+    # The stale agent chat is not selected; nothing fits in WS_B, so an
+    # ordinary chat is created there (grill ruling 1) - NOT the moved one.
+    assert res.get("delivered") is True, res
+    fired = await _drain_fires()
+    assert fired and fired[0][0] != agent
