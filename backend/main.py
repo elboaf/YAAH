@@ -1446,7 +1446,7 @@ async def api_move_conversation(conversation_id: int, body: ConversationMove):
 
 
 @app.delete("/api/conversations/{conversation_id}")
-async def api_delete_conversation(conversation_id: int):
+async def api_delete_conversation(conversation_id: int, request: Request):
     # #1361 review (minor): capture the pinned agents' ids BEFORE the
     # delete - the FK is ON DELETE SET NULL, so after the commit every
     # agent's conversation_id is NULL and a lookup by the retired
@@ -1454,6 +1454,21 @@ async def api_delete_conversation(conversation_id: int):
     # also answer an already-committed delete with an error, and a
     # repeated DELETE returns 404 before the cleanup ever runs.
     pinned_agent_ids = await list_agents_for_conversation(conversation_id)
+    # #1460 review (CodeRabbit, major/security): a paired LAN browser
+    # must not delete agent definitions - ADR-0033 keeps
+    # scheduled-agent administration desktop-only, and this route's
+    # #1415 remedy A now removes the pinned agent rows with the
+    # conversation. The middleware's /api/agents guard does not cover
+    # this alternate path, so the route enforces the policy itself:
+    # a pinned-agent conversation is refused on the LAN listener;
+    # ordinary chat deletes stay open (the phone deletes its chats).
+    if pinned_agent_ids and request.scope.get("yaah.lan_listener"):
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "lan_agents_desktop_only",
+                    "message": "scheduled agents are administered "
+                                "from the desktop app"},
+        )
     # #1415 (owner ruling, remedy A): the agent's pinned chat IS the
     # agent, so a conversation delete takes the pinned agent rows with it
     # - one transaction covering BOTH deletes (the #1397 shape): the
@@ -1466,12 +1481,19 @@ async def api_delete_conversation(conversation_id: int):
     _delete_committed = False
     try:
         async with open_db() as db:
+            # #1460 review: lock FIRST, cancel SECOND. A cancel before
+            # BEGIN IMMEDIATE stops the active run even when the lease
+            # check then refuses the delete - both rows survive, but
+            # the run was killed for nothing. Under the lock the
+            # cancel only fires once the delete is guaranteed to
+            # proceed, and still runs BEFORE the conversation row
+            # itself is deleted (the #1363/#1397 shape).
+            await db.execute("BEGIN IMMEDIATE")
             if agent_is_running(conversation_id):
                 # #1415, symmetric with the agent-delete route (#1363):
                 # ask an in-flight scheduled run to stop BEFORE its
                 # conversation row is deleted under it.
                 scheduler_mod.cancel_agent_run(conversation_id)
-            await db.execute("BEGIN IMMEDIATE")
             ok = await delete_conversation(conversation_id, db=db)
             if not ok:
                 raise HTTPException(
