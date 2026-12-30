@@ -190,3 +190,39 @@ describe('page prepend reconciles raw rows (#1455 review)', () => {
     expect(buf[0].toolCalls?.[0].id).toBe('c1')
   })
 })
+
+describe('terminal settle keeps the scroll-up window (#1455 review round 2)', () => {
+  beforeEach(() => {
+    useAgent.setState({ messagesByConv: {}, statusByConv: {}, hasMoreByConv: {}, persistedRowsByConv: {} })
+  })
+
+  it('a releaseProtected tail settle unions with the loaded window, never replaces it', () => {
+    // The window: rows 98-103 (the user scrolled up into older pages).
+    useAgent.getState().loadHistory(9, [row(101, 'user', 'a'), row(102, 'assistant', 'b'), row(103, 'user', 'c')], { windowed: true })
+    useAgent.getState().prependHistory(9, [row(98, 'user', 'x'), row(99, 'assistant', 'y'), row(100, 'user', 'z')], true)
+    // The production terminal-settle shape (components.tsx: the mirror's
+    // terminal frame and the reconnect reconcile): a tail-only read PLUS
+    // releaseProtected - the release is the MIRRORED-row verdict, not a
+    // persisted-row replace. The settle's tail (102-105) must UNION with
+    // the window: rows 98-101 survive, 104-105 append.
+    useAgent.getState().loadHistory(
+      9,
+      [row(102, 'assistant', 'b'), row(103, 'user', 'c'), row(104, 'assistant', 'd'), row(105, 'user', 'e')],
+      { releaseProtected: true, windowed: true },
+    )
+    const ids = useAgent.getState().messagesByConv['9'].map((m) => m.id)
+    expect(ids).toEqual(['db98', 'db99', 'db100', 'db101', 'db102', 'db103', 'db104', 'db105'])
+    // The window stays marked: older rows still exist server-side.
+    expect(useAgent.getState().hasMoreByConv['9']).toBe(true)
+  })
+
+  it('an explicit full load still replaces the tracked rows', () => {
+    // The replace contract survives for the caller that carries everything.
+    useAgent.getState().loadHistory(9, [row(101, 'user', 'a'), row(102, 'assistant', 'b')], { windowed: true })
+    useAgent.getState().prependHistory(9, [row(98, 'user', 'x')], true)
+    useAgent.getState().loadHistory(9, [row(101, 'user', 'a'), row(102, 'assistant', 'b'), row(103, 'user', 'c')], { windowed: false })
+    const ids = useAgent.getState().messagesByConv['9'].map((m) => m.id)
+    expect(ids).toEqual(['db101', 'db102', 'db103'])
+    expect(useAgent.getState().hasMoreByConv['9']).toBe(false)
+  })
+})

@@ -2033,18 +2033,26 @@ export const useAgent = create<AgentState>((set, get) => ({
       let mergedRows = rows
       let persistedRowsChanged = false
       if (prevPersisted && prevPersisted.length > 0) {
-        if (opts?.windowed === false || opts?.releaseProtected) {
-          // An explicit full load REPLACES the tracked rows, and so does
-          // the releaseProtected load (the run's terminal settle): the
-          // caller carries the tail the persisted rows NOW are, never
-          // unioned with rows the server has moved past (a transcript
-          // trimmed by compaction would otherwise resurrect deleted rows
-          // forever).
+        if (opts?.windowed === false) {
+          // An explicit full load REPLACES the tracked rows: the caller
+          // carries everything the transcript NOW is.
           mergedRows = rows
           persistedRowsChanged = true
         } else {
           // The windowed (and unstated-shape merge) union: the fetched
           // rows merge into what the buffer already holds by row id.
+          //
+          // #1455 review round 2 (CodeRabbit, "separate mirror-row release
+          // from the persisted-row merge"): `releaseProtected` is NOT a
+          // replace verdict for the persisted rows. The settle's release
+          // is about the MIRRORED rows only - it drops the protection so
+          // the persisted rows replace the live tail and the marker prune
+          // follows. The terminal pulls are tail-only (getMessagePage), so
+          // replacing the tracked rows on a release load dropped the older
+          // rows the user scrolled up into - the same no-shrink violation
+          // the union path fixes, one branch over. The settle UNIONs like
+          // every windowed load; rows the server has truly moved past age
+          // out of the window the client holds.
           const byId = new Map<number, StoredMessage>()
           for (const r of prevPersisted) byId.set(r.id, r)
           for (const r of rows) byId.set(r.id, r)
