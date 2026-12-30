@@ -487,6 +487,35 @@ async def test_peer_rescue_fires_when_receiver_goes_idle(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_steered_drain_persists_peer_meta_not_steer_meta():
+    """Review round 4 (CodeRabbit, thread 1): the steered drain used to
+    store STEER_META even for a peer-note item, while live framing gives
+    the peer frame precedence - replay then reframed the row as a steer
+    and lost the sender identity. Persistence now mirrors the live frame:
+    peer metadata wins; STEER_META stays for items without it."""
+    from backend.agent.loop import STEER_META, _take_injections, peer_note_meta
+
+    cid = await create_conversation("steer-drain", workspace=WS_A)
+    loop._message_queues.pop(cid, None)
+    loop.enqueue_message(cid, "[peer note from 'x'] hello", peer_note={
+        "sender_conv_id": 42, "sender_name": "x",
+    })
+    loop.enqueue_message(cid, "plain steered text")
+    try:
+        items = await _take_injections(cid, steered=True)
+    finally:
+        loop._message_queues.pop(cid, None)
+    assert len(items) == 2
+    rows = await get_messages(cid)
+    user_rows = [r for r in rows if r["role"] == "user"]
+    assert len(user_rows) == 2
+    peer_row = next(r for r in user_rows if "hello" in r["content"])
+    assert peer_row["meta"] == peer_note_meta(42, "x")
+    steer_row = next(r for r in user_rows if "plain steered" in r["content"])
+    assert steer_row["meta"] == STEER_META
+
+
+@pytest.mark.asyncio
 async def test_peer_rescue_silent_when_a_drain_wins(monkeypatch):
     """The race's other side: a running turn drains the queue before the
     rescue polls - remove_queued returns False and nothing fires twice."""

@@ -2748,13 +2748,19 @@ async def _take_injections(
         # the idle follow-up and every test fixture persist the SAME
         # shape the replay frame and the UI read.
         meta = None
-        if steered:
-            meta = STEER_META
-        elif isinstance(pn, dict):
+        # #1333 review round 4 (CodeRabbit): peer metadata takes the SAME
+        # precedence in persistence as in live framing - ``_injection_frame``
+        # frames a peer note with the peer frame even when the drain is
+        # steered, so the persisted row must carry the peer meta or replay
+        # would reframe it as a steer and lose the sender identity.
+        # STEER_META stays for items without peer metadata.
+        if isinstance(pn, dict):
             meta = peer_note_meta(
                 pn.get("sender_conv_id"),
                 str(pn.get("sender_name") or "another chat"),
             )
+        elif steered:
+            meta = STEER_META
         await add_message(
             conversation_id, "user", it["text"], images=it.get("images") or None,
             attachments=it.get("attachments") or None,
