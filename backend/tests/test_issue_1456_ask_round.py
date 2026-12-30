@@ -300,6 +300,41 @@ async def test_ask_round_empty_questions_never_register_a_wait(fake_model, tmp_p
     assert f"{cid}:r-empty" not in loop._pending_answers
 
 
+@pytest.mark.asyncio
+async def test_ask_round_blank_questions_never_register_a_wait(fake_model, tmp_path):
+    """#1456 review round 3: dict-shaped entries WITHOUT a nonblank
+    question string are unusable even though the recommendation list
+    resolves to a truthy shape ([None, None]). The guard must count
+    usable questions, not recommendations - otherwise the run waits
+    while the frontend normalizes every entry away (zero-row card)."""
+    from backend.db.database import create_conversation
+    cid = await create_conversation("ask_round blank questions")
+    fake_model.append(
+        [
+            {"type": "content", "text": "Asking a blank-question round."},
+            {"type": "tool_calls", "tool_calls": [
+                {"id": "r-blank", "type": "function",
+                 "function": {"name": "ask_round",
+                              "arguments": json.dumps({"questions": [{}, {}]})}},
+            ]},
+            {"type": "finish"},
+        ]
+    )
+    fake_model.append([{"type": "content", "text": "Noted."}, {"type": "finish"}])
+    events, _ = await asyncio.gather(
+        collect(loop.run_agent(cid, "go", str(tmp_path))),
+        asyncio.sleep(0.3),
+    )
+    tool_results = [
+        e for e in events
+        if e["type"] == "tool_result" and e.get("call_id") == "r-blank"
+    ]
+    assert tool_results, "expected an ask_round tool_result"
+    assert tool_results[0]["result"].get("error")
+    # No phantom wait was registered for this call.
+    assert f"{cid}:r-blank" not in loop._pending_answers
+
+
 def test_ask_round_gate_lane_excluded():
     """#1456 review: an ask_round registration must not surface as
     pending_gate (the approval lane) - only approval and plan gates do."""

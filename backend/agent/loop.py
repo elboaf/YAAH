@@ -1827,6 +1827,25 @@ def _round_recommendations(args: dict) -> list:
     return [_round_recommended(q) for q in qs if isinstance(q, dict)]
 
 
+def _round_usable_questions(args: dict) -> int:
+    """Count the round's USABLE questions (#1456 review round 3): entries
+    carrying a nonblank question string. The frontend drops exactly these
+    entries (normalizeRoundQuestions), so a round whose usable count is
+    zero normalizes to a zero-row card the wait can never serve. A
+    dict-shaped entry WITHOUT a usable question is not usable even when
+    its recommendation resolves - the card shows no row for it."""
+    qs = args.get("questions") if isinstance(args, dict) else None
+    if not isinstance(qs, list):
+        return 0
+    return sum(
+        1
+        for q in qs
+        if isinstance(q, dict)
+        and isinstance(q.get("question"), str)
+        and q.get("question").strip()
+    )
+
+
 async def _ask_round(
     conversation_id: int, call_id: str, args: dict, cancel_ev: asyncio.Event,
 ) -> dict:
@@ -8361,13 +8380,18 @@ async def _run_agent_claimed(
                                     "questions in your report"
                                 ),
                             }
-                        elif not _round_recommendations(args):
+                        elif not _round_usable_questions(args):
                             # #1456 review: no usable question means no
                             # usable wait - the frontend normalizes an empty
                             # round to zero rows, so the phantom card gets
                             # retired as a 409 and no recovery path can
                             # restore it. Answer the tool instead of
                             # registering a wait the card can never serve.
+                            # Round 3: the guard counts USABLE questions
+                            # (nonblank question string), not resolved
+                            # recommendations - {"questions":[{},{}]} has no
+                            # usable question even though its recommendation
+                            # list ([None, None]) is truthy.
                             result = {
                                 "error": (
                                     "ask_round needs at least one usable "
