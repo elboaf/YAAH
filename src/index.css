@@ -437,6 +437,17 @@ button.lg-row--else { border-top: 1px dashed rgba(51, 51, 51, 0.8); }
 .lg-send--sky:hover { background: #0ea5e9; }
 .lg-send--blue { background: #2563eb; }
 .lg-send--blue:hover { background: #3b82f6; }
+/* #1456 (ez-grill, Variation C): the round card's pieces. The ledger
+   system carries the card - these are only the round-specific rows:
+   the hidden-alternatives count, the inline-expanded options well, the
+   amber `picked` badge (amber = changed state, DESIGN.md), and the
+   changed-count footer with the approve button. */
+.lg-round-more { flex-shrink: 0; margin-left: auto; padding-top: 2px; font-family: "JetBrains Mono", Consolas, monospace; font-size: 10px; color: #555555; }
+.lg-round-options { padding: 2px 0 4px 26px; border-top: 1px dashed rgba(51, 51, 51, 0.8); }
+.lg-round-options .lg-row + .lg-row { border-top: 1px solid rgba(51, 51, 51, 0.35); }
+.lg-picked-badge { display: inline-block; margin-left: 8px; padding: 0 5px; border-radius: 3px; font-family: "JetBrains Mono", Consolas, monospace; font-size: 9px; letter-spacing: 0.08em; text-transform: uppercase; color: #fbbf24; background: rgba(251, 191, 36, 0.12); border: 1px solid rgba(251, 191, 36, 0.35); }
+.lg-round-footer { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 10px 4px; border-top: 1px solid rgba(51, 51, 51, 0.5); }
+.lg-round-hint { font-family: "JetBrains Mono", Consolas, monospace; font-size: 10px; color: #8a8a8a; }
 .lg-plan { margin: 0; padding: 6px 10px 8px 36px; font-size: 12.5px; line-height: 1.55; color: #d4d4d4; }
 .lg-pre { margin: 0; font-family: "JetBrains Mono", Consolas, monospace; font-size: 11px; line-height: 1.5; white-space: pre-wrap; overflow-y: auto; }
 .lg-actions { display: flex; flex-wrap: wrap; gap: 8px; padding: 7px 10px; border-top: 1px solid rgba(51, 51, 51, 0.5); }

@@ -1155,6 +1155,22 @@ def _default_system_prompt(workspace: str = "",
         "spawn_agent (delegate self-contained work to a sub-agent; see the "
         "sub-agents index below)",
         "ask_user",
+        # #1456 review: remote dispatch has no ask_round branch (the schema
+        # is filtered out for remote-owned turns), so the prose omits it
+        # there too - the grilling skill's ask_user fallback covers it.
+        # Mirrors the host resolution above: when the workspace's owning
+        # device is reachable the turn is remote-owned and the schema is
+        # filtered out there (#1456 review), so the prose omits it too -
+        # the grilling skill's ask_user fallback covers remote turns.
+        # #1456 review: the schema filter (_schemas_for drops ask_round
+        # on ANY remote-owned turn) keys off the workspace's owning host,
+        # not the resolved session - so the prose omits it for a
+        # namespaced workspace even when the owning host is offline
+        # (host=None there still executes remotely, mirroring #1428's
+        # workspace_map rule above).
+        ("ask_round (put a whole round of questions to the user at once; "
+         "one approve submits all answers - #1456)"
+         if host is None and remote_mod.parse_ns(workspace) is None else ""),
         "load_skill",
         "branch_select (switch the workspace to a branch, on the user's "
         "request; creates it when missing)",
@@ -1495,6 +1511,8 @@ def note_pending_question(
     """Record a run's pending gate registration for mid-run hydration.
 
     `kind` names the lane: "ask_user" (the default, unchanged),
+    "ask_round" (issue #1456: a whole round on one card - the
+    question-lane snapshot serves it like any ask_user record),
     "approval" (an ask-mode tool approval, `tool` = the tool name), or
     "plan" (an exit_plan plan approval). #1229 review round 16
     (CodeRabbit, main.py:1775): the approval gates never carried a
@@ -1509,7 +1527,9 @@ def note_pending_question(
     rec = {"call_id": call_id, "args": args}
     # The default lane omits the field: the wire shape of an ask_user
     # record stays byte-identical to the pre-round-16 contract (the
-    # 1182 hydration suite pins it by exact equality).
+    # 1182 hydration suite pins it by exact equality). An ask_round
+    # registration carries its kind - the frontend routes it to the
+    # round card (#1456).
     if kind != "ask_user":
         rec["kind"] = kind
     if tool is not None:
@@ -1556,8 +1576,10 @@ def pending_question_snapshot(conversation_id, owner_id: str | None = None) -> d
         return None
     # #1229 review round 16: approval/plan registrations share this
     # dict but ride the snapshot's OWN field - a question card must
-    # never hydrate from an approval record (and vice versa).
-    if rec.get("kind", "ask_user") != "ask_user":
+    # never hydrate from an approval record (and vice versa). #1456:
+    # an ask_round registration IS a question record (the round card
+    # hydrates from it), so it rides the question lane too.
+    if rec.get("kind", "ask_user") not in ("ask_user", "ask_round"):
         return None
     return dict(rec)
 
@@ -1576,7 +1598,12 @@ def pending_gate_record(conversation_id, owner_id: str | None = None) -> dict | 
     )
     if rec is None:
         return None
-    if rec.get("kind", "ask_user") == "ask_user":
+    # #1456 review: an ask_round registration rides ONLY the question
+    # lane - exposing it as a gate too would hydrate a phantom
+    # ApprovalCard whose Approve button submits the bare word
+    # "approve" through the round's raw-answer fallback, completing
+    # the round without answer rows.
+    if rec.get("kind", "ask_user") not in ("approval", "plan"):
         return None
     return dict(rec)
 
@@ -1764,6 +1791,101 @@ async def _ask_user(
             return {"answer": None, "note": "user did not answer (run stopped)"}
         raise exc
     return {"answer": fut.result()}
+
+
+def _round_recommended(q: dict) -> str | None:
+    """The question's recommended answer as a label, or None. `recommended`
+    is a label or an index-as-string (the schema allows both); an unknown
+    value degrades to None (the card then shows no pre-fill) rather than
+    failing the round."""
+    rec = q.get("recommended")
+    if not isinstance(rec, str):
+        return None
+    for o in q.get("options") or []:
+        label = o.get("label") if isinstance(o, dict) else None
+        if isinstance(label, str) and label == rec:
+            return label
+    try:
+        idx = int(rec)
+    except ValueError:
+        return None
+    options = q.get("options") or []
+    if 0 <= idx < len(options):
+        label = options[idx].get("label") if isinstance(options[idx], dict) else None
+        if isinstance(label, str):
+            return label
+    return None
+
+
+def _round_recommendations(args: dict) -> list:
+    """Per-question recommended labels (None entries when unresolvable) -
+    the card's pre-fill, derived from the model's OWN args so the wire
+    shape never carries a second copy."""
+    qs = args.get("questions") if isinstance(args, dict) else None
+    if not isinstance(qs, list):
+        return []
+    return [_round_recommended(q) for q in qs if isinstance(q, dict)]
+
+
+def _round_usable_questions(args: dict) -> int:
+    """Count the round's USABLE questions (#1456 review round 3): entries
+    carrying a nonblank question string. The frontend drops exactly these
+    entries (normalizeRoundQuestions), so a round whose usable count is
+    zero normalizes to a zero-row card the wait can never serve. A
+    dict-shaped entry WITHOUT a usable question is not usable even when
+    its recommendation resolves - the card shows no row for it."""
+    qs = args.get("questions") if isinstance(args, dict) else None
+    if not isinstance(qs, list):
+        return 0
+    return sum(
+        1
+        for q in qs
+        if isinstance(q, dict)
+        and isinstance(q.get("question"), str)
+        and q.get("question").strip()
+    )
+
+
+async def _ask_round(
+    conversation_id: int, call_id: str, args: dict, cancel_ev: asyncio.Event,
+) -> dict:
+    """Block the loop ONCE for a whole round of questions (#1456).
+
+    The user's one submit is a JSON payload (see askRoundPayload in
+    src/store.ts): an array of {question, answer, changed} rows. The
+    result carries the parsed rows under `answers`; a payload that does
+    not parse rides through as the raw `answer` string so the model is
+    never left guessing. Same answer-future machinery as _ask_user -
+    the round card resolves the SAME wait.
+    """
+    try:
+        fut = await _wait_answer(
+            conversation_id, call_id, cancel_ev, kind="ask_round", args=args
+        )
+    except asyncio.CancelledError as exc:
+        if cancel_ev.is_set():
+            return {
+                "answers": None,
+                "note": "user did not answer (run stopped)",
+            }
+        raise exc
+    raw = fut.result()
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return {"answer": raw}
+    if not isinstance(parsed, list):
+        return {"answer": raw}
+    rows = []
+    for item in parsed:
+        if not isinstance(item, dict):
+            continue
+        q = item.get("question")
+        a = item.get("answer")
+        if not isinstance(q, str) or not isinstance(a, str):
+            continue
+        rows.append({"question": q, "answer": a, "changed": bool(item.get("changed"))})
+    return {"answers": rows}
 
 
 # #1223 review (Minor): the per-run cancel reservation. The endpoint
@@ -7893,7 +8015,7 @@ async def _run_agent_claimed(
                 _cn = _c["function"]["name"]
                 return (
                     tool_risk(_cn) == "read"
-                    and _cn not in ("ask_user", "exit_plan", "load_skill")
+                    and _cn not in ("ask_user", "ask_round", "exit_plan", "load_skill")
                     # view_image attaches an image to the tool message
                     # (image_rel plumbing in the serial tail expects
                     # single-call flow); keep it serial.
@@ -8241,6 +8363,44 @@ async def _run_agent_claimed(
                             # renders in the pinned chat (tape → store) and
                             # the answer resolves the wait.
                             result = await _ask_user(
+                                conversation_id, tc.get("id", ""), args, cancel_ev
+                            )
+                    elif name == "ask_round":
+                        # Issue #1456 (ez-grill): a whole grilling round is
+                        # ONE wait - the card renders every question at once
+                        # and one approve submits all answers. Same
+                        # unattended-schedule skip discipline as ask_user (#93).
+                        if policy is not None and not allow_ask_user:
+                            result = {
+                                "answers": None,
+                                "note": (
+                                    "skipped: approval required — no user is "
+                                    "available to answer (scheduled unattended "
+                                    "run); decide yourself or note the open "
+                                    "questions in your report"
+                                ),
+                            }
+                        elif not _round_usable_questions(args):
+                            # #1456 review: no usable question means no
+                            # usable wait - the frontend normalizes an empty
+                            # round to zero rows, so the phantom card gets
+                            # retired as a 409 and no recovery path can
+                            # restore it. Answer the tool instead of
+                            # registering a wait the card can never serve.
+                            # Round 3: the guard counts USABLE questions
+                            # (nonblank question string), not resolved
+                            # recommendations - {"questions":[{},{}]} has no
+                            # usable question even though its recommendation
+                            # list ([None, None]) is truthy.
+                            result = {
+                                "error": (
+                                    "ask_round needs at least one usable "
+                                    "question; send a single ask_user call "
+                                    "instead"
+                                )
+                            }
+                        else:
+                            result = await _ask_round(
                                 conversation_id, tc.get("id", ""), args, cancel_ev
                             )
                     elif name == "exit_plan":

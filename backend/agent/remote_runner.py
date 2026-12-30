@@ -61,6 +61,11 @@ _LOCAL_ONLY_TOOL_NAMES = {
     # Sub-agent delegation is out of scope for Phase 6: sub-agent
     # transcripts persist through local integer-keyed tables.
     "spawn_agent",
+    # #1456 review: remote dispatch handles ask_user explicitly but has
+    # no ask_round branch - offering the schema only leads to "Unknown
+    # tool". Remote round support is deferred; the grilling skill's
+    # ask_user fallback covers remote-owned turns.
+    "ask_round",
 }
 
 _LEASE_RENEW_SECONDS = 45  # owner leases expire at 120s; renew well before

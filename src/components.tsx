@@ -119,6 +119,7 @@ import { hubIsSubscribed, hubSubscribe, hubUnsubscribe, hubOnEvent, hubOnReconne
 import { createDeltaBuffer } from './deltaBuffer'
 import { normalizeAskOptions } from './askOptions'
 import { buildMessages, type TapeGateAction, convWorkspaceCache, lastAssistantId, resolveSendTarget, resolveSendTargetAsync, tapeQuestionAction, gateActionForEvent, selectMessages, goalIterationCount, useAgent, useError, useStatus, type AccessMode, type ChatMessage, type Toast, type PendingApproval, type PendingPlanApproval, type PendingQuestion, type ToolCall, type SubAgentRun, type AgentStatus, type TodoItem } from './store'
+import { normalizeRoundQuestions, resolveRecommended, type RoundQuestion } from './store'
 import { useUpdateCheck } from './update'
 import { remoteConversationKey, useRemoteConversations } from './remoteConversationStore'
 import { useTts, splitSentences, liveProse, spokenLine, setKokoroShaping } from './speech'
@@ -273,7 +274,12 @@ export function matchOptionLabel(
   labels: string[],
   whisperLang?: string | null,
 ): string | null | false {
-  const t = transcript.trim().toLowerCase().replace(/[.!?,:;]+$/g, '').trim()
+  // #1456 review: strip trailing punctuation and whitespace. The
+  // character class must stay single-line: a literal newline inside a
+  // regex class is a syntax error in some transforms, and the previous
+  // form silently left the '?' on the transcript so an exact prefixed
+  // match ("question — label") never fired.
+  const t = transcript.trim().toLowerCase().replace(/[.!?,:;]+$/g, '').replace(/\s+$/, '').trim()
   if (!t || labels.length === 0) return null
   const langOf = (s: string) => {
     const letters = s.match(/\p{L}/gu) ?? []
@@ -296,12 +302,32 @@ export function matchOptionLabel(
     s
       .trim()
       .toLowerCase()
-      .replace(/[^\p{L}\p{N}\s]/gu, '')
+      // #1456 review: keep the em dash - the round router's prefixed
+      // labels ("question — label") normalize WITH it, and stripping it
+      // here made an exact prefixed transcript fall through to the
+      // fuzzy pass (where "? " noise broke the match).
+      // #1456 review round 4: apostrophes are invisible to speech -
+      // "Owner's choice?" dictated comes back as "the owners choice"
+      // or "the owner's choice" alike. Strip them BEFORE the character
+      // filter so an apostrophe never breaks the exact pass (the failure
+      // routed the transcript through the ordinal pass onto the wrong row).
+      .replace(/['\u2018\u2019\u02BC\u02BB\u0022\u201C\u201D]/gu, '')
+      .replace(/[^\p{L}\p{N}\s—-]/gu, '')
       .replace(/\s+/g, ' ')
   const normed = labels.map((l) => ({ raw: l, norm: norm(l) }))
   // 1. Exact (normalized) match.
   const exact = normed.find((x) => x.norm === t)
   if (exact) return exact.raw
+  // #1456 review: the transcript keeps its punctuation (stripping only
+  // the TAIL left the "?" mid-string, e.g. a prefixed "question —
+  // label" phrase), so compare against the punctuations-stripped
+  // transcript before falling through to the fuzzy passes.
+  // #1456 review round 4: tPlain must strip apostrophes too - norm() strips
+  // them from the LABEL side, so a transcript keeping its apostrophe never
+  // equals the label's normalized form ("owner's choice" vs "owners choice").
+  const tPlain = t.replace(/['\u2018\u2019\u02BC\u02BB\u0022\u201C\u201D']/g, '').replace(/[.!?,:;]/g, '').replace(/\s+/g, ' ').trim()
+  const exactPlain = normed.find((x) => x.norm === tPlain)
+  if (exactPlain) return exactPlain.raw
   // 2. Bare letter / ordinal: "b", "option b", "the second one" → position.
   const ordinals = ['first', 'second', 'third', 'fourth', 'fifth', 'sixth']
   const mLetter = t.match(/^(?:option\s+)?([a-z])$/)
@@ -319,6 +345,12 @@ export function matchOptionLabel(
   if (contains) return contains.raw
   // 4. Levenshtein ≤ 1 per word for a single-word label ("Continue" →
   //    "continue" misheard as "continues").
+  // #1456 review: exact matches for short words still win - step 3's
+  // floor (≥4) skips a short label like "Yes", so the fuzzy pass runs
+  // first over the EXACT candidates ("yes" must not become "no" at
+  // edit distance 1).
+  const exactShort = normed.find((x) => x.norm === t && x.norm.length > 0)
+  if (exactShort) return exactShort.raw
   for (const x of normed) {
     if (x.norm.split(' ').length !== 1) continue
     for (const w of t.split(' ')) {
@@ -331,6 +363,108 @@ export function matchOptionLabel(
       if (w.length < 4 && w !== x.norm) continue
       if (levenshtein(w, x.norm) <= 1) return x.raw
     }
+  }
+  return null
+}
+
+/** #1456 review round 4: parse the router's serialized pair ("row:<n>|label:<text>")
+ *  back into {row, label}. Returns null for a plain transcript (the card
+ *  then resolves it itself through resolveRoundHit). */
+export function parseRoundPair(s: string): { row: number; label: string } | null {
+  const m = /^row:(\d+)\|label:(.*)$/.exec(s)
+  if (!m) return null
+  const row = Number(m[1])
+  if (!Number.isInteger(row) || row < 0) return null
+  return { row, label: m[2] }
+}
+
+/** #1456 review round 4: resolve a dictated transcript to a ROW + LABEL
+ *  pair for a round card. Two passes:
+ *  - the prefixed pass ("question — label"): the question prefix up to
+ *    the FIRST em dash names the row, so a shared label pins its row
+ *    exactly and a question that CONTAINS " — " never breaks a split;
+ *  - the bare pass ("Myself"): pins the row only when the label is unique
+ *    across the round - a shared label is ambiguous and resolves to null.
+ *  Returns null when the transcript is not a clean pick; the caller
+ *  decides between staging it as free text or refusing to approve.
+ *
+ *  #1456 review round 5: an ORDINAL transcript ("the fourth one") names a
+ *  POSITION across the round's flattened (question, label) pairs, not a
+ *  label text. matchOptionLabel returns only label TEXT, which collapses
+ *  repeated labels onto their first occurrence - so the ordinal is
+ *  resolved from the transcript directly, never by re-finding the matched
+ *  label text. */
+export function resolveRoundHit(
+  text: string,
+  rows: Array<{ question: string; options: Array<{ label: string; description?: string }> }>,
+): { row: number; label: string } | null {
+  const allLabels = rows.flatMap((q) => q.options.map((o) => `${q.question} — ${o.label}`))
+  const prefixed = matchOptionLabel(text, allLabels)
+  if (typeof prefixed === 'string' && prefixed.includes(' — ')) {
+    // #1456 review round 4: split at the LAST em dash - a question that
+    // CONTAINS " — " would break the first-dash split (the label half
+    // would carry the rest of the question).
+    const sep = prefixed.lastIndexOf(' — ')
+    const qPrefix = prefixed.slice(0, sep)
+    const label = prefixed.slice(sep + 3)
+    // #1456 review round 5: an ordinal ("the fourth one") names a POSITION
+    // across the round's flattened (question, label) pairs, not a label
+    // text - and matchOptionLabel only returns label TEXT, which collapses
+    // repeated labels onto their first occurrence (findIndex), routing the
+    // counted position to the wrong row. The position is resolved directly
+    // from the transcript here; the row identity is exact.
+    // #1456 review round 6: the same position grammar covers the bare
+    // letter / "option X" form ("option d" = position 4). matchOptionLabel's
+    // bare-letter pass returns label TEXT too, so the letter is re-read
+    // from the transcript and resolved by counted position here - never by
+    // re-finding the matched label text.
+    const tOrd = text.trim().toLowerCase().replace(/[.!?,:;]+$/g, '').replace(/\s+$/, '').trim()
+    const mOrdinal = tOrd.match(/^(?:the\s+)?(first|second|third|fourth|fifth|sixth)(?:\s+one)?$/)
+    const mLetterPos = tOrd.match(/^(?:option\s+)?([a-z])$/)
+    const ordinals = ['first', 'second', 'third', 'fourth', 'fifth', 'sixth']
+    let pos = -1
+    if (mOrdinal) pos = ordinals.indexOf(mOrdinal[1])
+    else if (mLetterPos) pos = mLetterPos[1].charCodeAt(0) - 97
+    if (pos >= 0 && pos < allLabels.length) {
+      // Map the counted position to its row through each row's OWN
+      // option count (rows may carry different option counts - a flat
+      // pos/2 would miscount).
+      let row = -1
+      let acc = 0
+      for (let i = 0; i < rows.length; i++) {
+        acc += rows[i].options.length
+        if (pos < acc) { row = i; break }
+      }
+      if (row >= 0) {
+        // #1456 review round 7: recover the label from the row's OWN
+        // option list. Slicing the flattened string at its first — breaks
+        // when the QUESTION contains an em dash ("Test — the
+        // harness?" + "No" -> "the harness? — No"); the row's options
+        // carry the label verbatim.
+        const inRowPos = pos - (acc - rows[row].options.length)
+        return { row, label: rows[row].options[inRowPos].label }
+      }
+    }
+    // Non-positional: the pair's row identity by text. #1456 review
+    // round 6: the split is only trusted when the label half is an actual
+    // label of the named row - a question CONTAINING " — " (e.g.
+    // "Test — the harness?" + label "No") splits into a label that is no
+    // row's label ("the harness? — No"); such a split is rejected and the
+    // bare pass below decides (a unique bare label pins its row, an
+    // ambiguous one resolves to null), instead of the card submitting the
+    // question fragment.
+    const idx = rows.findIndex(
+      (q) => q.question === qPrefix && q.options.some((o) => o.label === label),
+    )
+    if (idx >= 0) return { row: idx, label }
+  }
+  const allBare = rows.flatMap((q) => q.options.map((o) => o.label))
+  const bare = matchOptionLabel(text, allBare)
+  if (typeof bare === 'string') {
+    const hits = rows
+      .map((q, i) => (q.options.some((o) => o.label === bare) ? i : -1))
+      .filter((i) => i >= 0)
+    if (hits.length === 1) return { row: hits[0], label: bare }
   }
   return null
 }
@@ -435,6 +569,373 @@ function AskUserCard({ pending, remote }: { pending: PendingQuestion; remote?: {
       </div>
     </ApprovalCardShell>
   )
+}
+
+/** #1456 (ez-grill, Variation C): the whole grilling round on ONE card.
+ *  Every question row shows only the recommended answer (label + trade-off);
+ *  clicking a row pushes its options open INLINE under it (no flyout); a
+ *  swapped pick carries the amber `picked` badge and moves the row tick;
+ *  the footer counts changed rows and Enter approves the whole round - one
+ *  submit returns every answer (the backend's ask_round wait). */
+export function AskRoundCard({ pending, remote }: { pending: PendingQuestion; remote?: { hostId: string; conversationId: string } }) {
+  const conversationId = useAgent((s) => s.conversationId)
+  const setPendingQuestion = useAgent((s) => s.setPendingQuestion)
+  const sendAnswer = (text: string): Promise<unknown> => {
+    return remote
+      ? submitRemoteAnswer(remote.hostId, remote.conversationId, pending.callId, text)
+      : conversationId === null
+        ? Promise.reject(new Error('no conversation'))
+        : submitAnswer(conversationId, pending.callId, text)
+  }
+  // One submit state for the whole card (the round submits once).
+  const [submitting, setSubmitting] = useState(false)
+  const [err, setErr] = useState<string | null>(null)
+  const rows = pending.round ?? []
+  // Per-row state: the chosen answer label (pre-filled with the
+  // recommendation), the expanded row index, and the free-text rows.
+  const [picks, setPicks] = useState<Array<string | null>>(() =>
+    rows.map((q) => resolveRecommended(q) ?? null),
+  )
+  const [openIdx, setOpenIdx] = useState<number | null>(null)
+  // #1456 review: custom drafts are PER QUESTION (a Map keyed by row
+  // index), not card-wide - a draft typed under question 1 must not
+  // follow focus to question 2 and get Set onto the wrong row.
+  const [customFor, setCustomFor] = useState<Map<number, string>>(new Map())
+  // #1456 review round 4: the router's resolved PAIR (row index + label)
+  // for the voice answer it dispatched - the card pins the row DIRECTLY
+  // from it and never re-matches the transcript. Cleared whenever the
+  // user edits that row by hand (the pin is stale then).
+  const [roundPin, setRoundPin] = useState<{ row: number; label: string } | null>(null)
+  // #1456 review round 4: an ambiguous shared bare label sets this - the
+  // round refuses to approve until the user disambiguates (a hand pick,
+  // a prefixed dictation, or a typed answer clears it).
+  const [ambiguousFor, setAmbiguousFor] = useState<string | null>(null)
+  const custom = openIdx !== null ? customFor.get(openIdx) : undefined
+
+  const changedCount = rows.reduce(
+    (n, q, i) => {
+      const rec = resolveRecommended(q)
+      const pick = picks[i]
+      return n + (pick !== null && pick !== rec ? 1 : 0)
+    },
+    0,
+  )
+
+  const approve = () => {
+    if (submitting) return
+    // Every row must carry an answer; an untouched row without a
+    // recommendation blocks the approve (the model should always
+    // recommend, so this is the model-failure path).
+    for (let i = 0; i < rows.length; i++) {
+      if (picks[i] === null) {
+        setErr(`question ${i + 1} has no answer yet - pick one`)
+        setOpenIdx(i)
+        return
+      }
+    }
+    // #1456 review round 4: a pinned voice answer whose row still shows
+    // no pick means the round never resolved it - never approve past it.
+    if (roundPin !== null && picks[roundPin.row] === null) {
+      setErr(`"${roundPin.label}" needs a row - pick one or say the question and the answer`)
+      setOpenIdx(roundPin.row)
+      return
+    }
+    // #1456 review round 4: an ambiguous shared label was dictated - the
+    // round does not know which row it answered; refuse until the user
+    // disambiguates (the composer's Enter must not submit the picks).
+    if (ambiguousFor !== null) {
+      setErr(`"${ambiguousFor}" answers more than one question - say the question and the answer, or pick a row`)
+      return
+    }
+    setErr(null)
+    setSubmitting(true)
+    const payload = JSON.stringify(
+      rows.map((q, i) => {
+        const rec = resolveRecommended(q)
+        const answer = picks[i] as string
+        return { question: q.question, answer, changed: answer !== rec }
+      }),
+    )
+    sendAnswer(payload)
+      .then(() => {
+        setSubmitting(false)
+        setRoundPin(null)
+        setPendingQuestion((q) => (q && q.callId === pending.callId ? null : q))
+      })
+      .catch((e) => {
+        const msg = e instanceof Error ? e.message : String(e)
+        // #1056 discipline: a 409 means the asking run is gone - retire.
+        if (/^409\s*:/.test(msg)) {
+          setSubmitting(false)
+          setRoundPin(null)
+          setPendingQuestion((q) => (q && q.callId === pending.callId ? null : q))
+          return
+        }
+        setErr(msg)
+        setSubmitting(false)
+      })
+  }
+
+  // Voice: the router resolves the transcript to a ROW + LABEL pair and
+  // dispatches the pair (#1456 review round 4); the card pins that pair
+  // directly - no re-matching in the card (an em-dash question or an
+  // apostrophe in either text can never break a split). A transcript
+  // that matched nothing stages into row 0's free-text draft.
+  useVoiceAnswer('yaah-answer-ask', pending.callId, submitting, (ans) => {
+    const pair = parseRoundPair(ans) ?? resolveRoundHit(ans, rows)
+    if (pair) {
+      setRoundPin(pair)
+      setAmbiguousFor(null)
+      setPicks((prev) => prev.map((p, i) => (i === pair.row ? pair.label : p)))
+      setCustomFor((prev) => { const m = new Map(prev); m.delete(pair.row); return m })
+      setOpenIdx(pair.row)
+      return
+    }
+    // Unmatched transcript: stage into row 0's draft (the voice
+    // answer carries no row identity; the user sees it under the
+    // first row and can Set it there).
+    setRoundPin(null)
+    setOpenIdx(0)
+    setCustomFor((prev) => new Map(prev).set(0, ans))
+  })
+
+  // #1456 review: a dictated transcript can only ever match ONE row,
+  // so the card owns applying it (per-question drafts + the matched
+  // pick), then reports back so the composer's Enter path can approve
+  // only once the card actually reflects the answer. Returns false when
+  // the transcript is NOT a resolved pick (no match, or a shared label
+  // that names more than one row) - the caller must NOT approve then:
+  // the existing picks would submit in the transcript's place.
+  const applyDictated = (text: string): boolean => {
+    // #1456 review round 4: the router carries the matched PAIR as a row
+    // index + label (resolveRoundHit), so the card pins the row directly
+    // and never re-matches a transcript string.
+    const pair = parseRoundPair(text) ?? resolveRoundHit(text, rows)
+    if (pair) {
+      setRoundPin(pair)
+      setAmbiguousFor(null)
+      setPicks((prev) => prev.map((p, i) => (i === pair.row ? pair.label : p)))
+      setCustomFor((prev) => { const m = new Map(prev); m.delete(pair.row); return m })
+      setOpenIdx(pair.row)
+      return true
+    }
+    // A bare label that names MORE THAN ONE row is ambiguous: the round
+    // cannot know which row the user meant, so nothing is applied and
+    // the composer must not approve (#1456 review round 4 - staging it
+    // as row 1's draft would submit the existing picks as the answer).
+    const allBare = rows.flatMap((q) => q.options.map((o) => o.label))
+    const bare = matchOptionLabel(text, allBare)
+    if (typeof bare === 'string' && allBare.filter((l) => l === bare).length > 1) {
+      setErr(`"${bare}" answers more than one question - say the question and the answer, or pick a row`)
+      setAmbiguousFor(bare)
+      return false
+    }
+    // Nothing matched: the transcript stays in the composer untouched
+    // and Enter does not approve (the composer keeps it visible so the
+    // user can edit it into an option label or a question).
+    return false
+  }
+
+  // The composer's Enter dispatches this while the round card is up
+  // (the composer owns the global key handling; the card owns the
+  // approve). A focus inside the free-text input keeps its own Enter.
+  useEffect(() => {
+    const onDictate = (e: Event) => {
+      const { callId, text, requestId } =
+        (e as CustomEvent<{ callId: string; text: string; requestId: number }>).detail ?? {}
+      if (callId !== pending.callId) return
+      const applied = applyDictated(text)
+      // Report back on the next tick: the composer's approve listener
+      // re-subscribes with fresh picks only after this render.
+      queueMicrotask(() => {
+        window.dispatchEvent(
+          new CustomEvent('yaah-round-dictated', {
+            detail: { callId: pending.callId, requestId, applied },
+          }),
+        )
+      })
+    }
+    window.addEventListener('yaah-round-dictate', onDictate)
+    return () => window.removeEventListener('yaah-round-dictate', onDictate)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // rows is a fresh array identity per render - depending on it would
+    // re-subscribe (and churn) every render; the listener reads the
+    // closure fresh each subscribe anyway.
+  }, [pending.callId])
+  useEffect(() => {
+    const onApprove = (e: Event) => {
+      const { callId } = (e as CustomEvent<{ callId: string }>).detail ?? {}
+      if (callId === pending.callId) approve()
+    }
+    window.addEventListener('yaah-round-approve', onApprove)
+    return () => window.removeEventListener('yaah-round-approve', onApprove)
+    // approve closes over the current picks/rows; re-subscribing on
+    // every state change keeps the listener honest. ambiguousFor is in
+    // the deps too: the ambiguous dictation's guard must be live by the
+    // time the composer's approve arrives (#1456 review round 4).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pending.callId, picks, rows, submitting, ambiguousFor])
+
+  return (
+    <ApprovalCardShell
+      color="orange"
+      icon="▾"
+      title="grill round"
+      sub={`#live · ${rows.length} question${rows.length === 1 ? '' : 's'} · pick, then approve`}
+      err={err}
+    >
+      {/* #1456 review: card-level Enter approves the round - Enter on a
+          focused question row otherwise only toggles that row. The
+          free-text input stops propagation (its Enter sets the typed
+          answer); button rows keep their native activation (focusing a
+          row to open its options is a deliberate user action). Enter
+          approves from anywhere else in the card. */}
+      <div
+        className="lg-sheet"
+        style={{ maxHeight: '40vh', overflowY: 'auto' }}
+        onKeyDown={(e) => {
+          if (e.key !== 'Enter' || submitting) return
+          const t = e.target as HTMLElement
+          if (t.closest('.lg-inputrow') || t.closest('button')) return
+          e.preventDefault()
+          approve()
+        }}
+      >
+        {rows.map((q, i) => {
+          const rec = resolveRecommended(q)
+          const pick = picks[i]
+          const changed = pick !== null && pick !== rec
+          return (
+            <div key={i}>
+              <button
+                className={`lg-row ${disabledCls(submitting)}`}
+                disabled={submitting}
+                onClick={() => setOpenIdx(openIdx === i ? null : i)}
+                aria-expanded={openIdx === i}
+              >
+                <span aria-hidden="true" className={`lg-key ${pick !== null ? 'lg-key--chosen' : ''}`}>
+                  {pick !== null ? '✓' : '·'}
+                </span>
+                <span className="lg-val">
+                  <span className="lg-opt-label">{q.question}</span>
+                  {pick !== null && (
+                    <span className="lg-opt-desc">
+                      {pick}
+                      {changed && <span className="lg-picked-badge">picked</span>}
+                    </span>
+                  )}
+                </span>
+                {openIdx !== i && q.options.length > 0 && (
+                  <span aria-hidden="true" className="lg-round-more">+{q.options.length} ›</span>
+                )}
+              </button>
+              {openIdx === i && (
+                <div className="lg-round-options">
+                  {q.options.map((o, j) => (
+                    <AskOptionRow
+                      key={j}
+                      label={o.label}
+                      description={o.description}
+                      chosen={picks[i] === o.label}
+                      disabled={submitting}
+                      onClick={() => {
+                        setPicks((prev) => prev.map((p, k) => (k === i ? o.label : p)))
+                        setCustomFor((prev) => { const m = new Map(prev); m.delete(i); return m })
+                        // #1456 review round 4: a hand pick supersedes the voice pin
+                        // and resolves any ambiguous dictation.
+                        setRoundPin((pin) => (pin && pin.row === i ? null : pin))
+                        setAmbiguousFor(null)
+                      }}
+                    />
+                  ))}
+                  {custom === undefined && (
+                    <button
+                      className="lg-row lg-row--else"
+                      disabled={submitting}
+                      onClick={() => setCustomFor((prev) => new Map(prev).set(i, ''))}
+                    >
+                      <span aria-hidden="true" className="lg-key lg-key--faint">…</span>
+                      <span className="lg-val lg-else">Type your own answer…</span>
+                    </button>
+                  )}
+                  {custom !== undefined && (
+                    <div className="lg-inputrow">
+                      <span aria-hidden="true" className="lg-key lg-key--faint">✎</span>
+                      <input
+                        autoFocus
+                        className="lg-input"
+                        placeholder="Type your own answer…"
+                        value={custom}
+                        onChange={(e) => {
+                          const v = e.target.value
+                          setCustomFor((prev) => new Map(prev).set(i, v))
+                        }}
+                        onKeyDown={(e) => {
+                          // The free-text input keeps its own Enter
+                          // (set the typed answer); it must not bubble
+                          // into the card-level approve.
+                          e.stopPropagation()
+                          if (e.key === 'Enter' && custom.trim()) {
+                            e.preventDefault()
+                            setPicks((prev) => prev.map((p, k) => (k === i ? custom.trim() : p)))
+                            setCustomFor((prev) => { const m = new Map(prev); m.delete(i); return m })
+                            // #1456 review round 4: a hand-set answer supersedes the voice pin
+                            // and resolves any ambiguous dictation.
+                            setRoundPin((pin) => (pin && pin.row === i ? null : pin))
+                            setAmbiguousFor(null)
+                          }
+                        }}
+                      />
+                      <button
+                        className="lg-send lg-send--orange"
+                        disabled={!custom.trim() || submitting}
+                        onClick={() => {
+                          setPicks((prev) => prev.map((p, k) => (k === i ? custom.trim() : p)))
+                          setCustomFor((prev) => { const m = new Map(prev); m.delete(i); return m })
+                          // #1456 review round 4: a hand-set answer supersedes the voice pin
+                          // and resolves any ambiguous dictation.
+                          setRoundPin((pin) => (pin && pin.row === i ? null : pin))
+                          setAmbiguousFor(null)
+                        }}
+                      >
+                        Set
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )
+        })}
+        <div className="lg-round-footer">
+          <span className="lg-round-hint">
+            {/* #1456 review round 4: the pinned voice answer names the row
+                it waits on, so an unresolved dictation is visible, not silent. */}
+            {roundPin !== null && picks[roundPin.row] === null
+              ? `voice: "${roundPin.label}" needs a row - pick one or say the question and the answer`
+              : changedCount > 0
+                ? `${changedCount} of ${rows.length} changed · enter = approve round`
+                : `enter = approve round`}
+          </span>
+          {/* Enter approves the round while the card is up, even with the
+              focus in the composer or an option row (the mockup's contract:
+              "enter = approve round"). A focus inside the free-text input
+              keeps its own Enter (set the typed answer). */}
+          <button
+            className="lg-send lg-send--orange"
+            disabled={submitting}
+            onClick={approve}
+          >
+            {submitting ? '…' : `approve all ${rows.length}`}
+          </button>
+        </div>
+      </div>
+    </ApprovalCardShell>
+  )
+}
+
+function disabledCls(submitting: boolean): string {
+  return submitting ? '' : 'cursor-pointer'
 }
 /** Live approval card: a tool call blocked by the access-mode gate (ask
  *  mode). Approve executes it, Deny returns an error to the model; typed
@@ -670,9 +1171,78 @@ function AskUserTrace({ tc }: { tc: ToolCall }) {
   )
 }
 
+/** #1456: an answered ask_round call as it appears in the trace/history -
+ *  one row per question, the answer carrying the amber `picked` badge when
+ *  it differs from the model's recommendation. */
+function AskRoundTrace({ tc }: { tc: ToolCall }) {
+  const args = (tc.args ?? {}) as { questions?: unknown }
+  const result = (tc.result ?? {}) as {
+    answers?: Array<{ question?: string; answer?: string; changed?: boolean }> | null
+    note?: string
+    answer?: string | null
+  }
+  const questions = normalizeRoundQuestions(args.questions)
+  const answers = Array.isArray(result.answers) ? result.answers : null
+  if (answers === null) {
+    // Not answered (run stopped / scheduled skip) - or a payload that did
+    // not parse (the backend rode the raw string through as `answer`).
+    const raw = typeof result.answer === 'string' && result.answer ? result.answer : null
+    return (
+      <div>
+        {questions.map((q, i) => (
+          <div className="lg-row" key={i}>
+            <span aria-hidden="true" className="lg-key">Q</span>
+            <p className="lg-val lg-val--q">{q.question}</p>
+          </div>
+        ))}
+        <div className="lg-row">
+          <span aria-hidden="true" className="lg-key lg-key--faint">…</span>
+          <p className="lg-val lg-val--mono">{raw ?? result.note ?? 'not answered'}</p>
+        </div>
+      </div>
+    )
+  }
+  return (
+    <div>
+      {questions.map((q, i) => {
+        // #1456 review: associate by POSITION, not question text - the
+        // schema and normalizer permit repeated question text, and a
+        // find() by text would show the FIRST row's answer (and changed
+        // badge) on every identical row. The submit payload is built
+        // row-by-row, so positions always align.
+        const row = answers[i]
+        const answer = row && typeof row.answer === 'string' ? row.answer : null
+        const changed = Boolean(row?.changed)
+        const rec = resolveRecommended(q)
+        return (
+          <div key={i}>
+            <div className="lg-row">
+              <span aria-hidden="true" className={`lg-key ${answer !== null ? 'lg-key--chosen' : ''}`}>
+                {answer !== null ? '✓' : '·'}
+              </span>
+              <p className="lg-val lg-val--q">
+                {q.question}
+                {answer !== null && (
+                  <span className="lg-opt-desc">
+                    {answer}
+                    {changed && <span className="lg-picked-badge">picked</span>}
+                  </span>
+                )}
+                {answer === null && rec !== undefined && (
+                  <span className="lg-opt-desc">no answer (recommended: {rec})</span>
+                )}
+              </p>
+            </div>
+          </div>
+        )
+      })}
+    </div>
+  )
+}
+
 /** Icon + color identity per tool, so rows read at a glance. */
 function toolGlyph(name: string): string {
-  if (name === 'ask_user') return '?'
+  if (name === 'ask_user' || name === 'ask_round') return '?'
   if (name === 'exit_plan') return '▸'
   if (name === 'spawn_agent') return '⧉'
   if (name === 'read_file') return '▤'
@@ -689,7 +1259,7 @@ function toolGlyph(name: string): string {
 }
 
 function toolGlyphColor(name: string): string {
-  if (name === 'ask_user') return 'text-orange-400'
+  if (name === 'ask_user' || name === 'ask_round') return 'text-orange-400'
   if (name === 'exit_plan') return 'text-sky-400'
   if (name === 'spawn_agent') return 'text-fuchsia-400'
   if (name === 'read_file') return 'text-sky-400'
@@ -1251,6 +1821,10 @@ export function ToolCallRow({ tc }: { tc: ToolCall }) {
   const body = open ? (() => {
     if (tc.name === 'ask_user') {
       return <AskUserTrace tc={tc} />
+    }
+    if (tc.name === 'ask_round') {
+      // #1456: the answered round renders one row per question.
+      return <AskRoundTrace tc={tc} />
     }
     if (tc.name === 'exit_plan') {
       const result = (tc.result ?? {}) as { decision?: string; feedback?: string; note?: string }
@@ -3913,10 +4487,11 @@ export function RemoteTranscriptDialog({
         // #308 follow-up: a remote ask_user call parks the turn on the same
         // answer future the local loop uses; render the card against the
         // remote key so the user can answer and the row shows the yellow bar.
-        if (ev.name === 'ask_user') {
+        if (ev.name === 'ask_user' || ev.name === 'ask_round') {
           const a = (ev.args ?? {}) as {
             question?: string
             options?: Array<{ label: string; description?: string }>
+            questions?: unknown
           }
           openedQuestionCallIds.add(ev.call_id ?? '')
           useAgent.getState().setPendingQuestion({
@@ -3924,6 +4499,10 @@ export function RemoteTranscriptDialog({
             question: a.question ?? '',
             // #564: normalize the model-owned payload (see askOptions.ts).
             options: normalizeAskOptions(a.options),
+            // #1456: an ask_round frame carries the round rows.
+            ...(ev.name === 'ask_round'
+              ? { round: normalizeRoundQuestions(a.questions) }
+              : {}),
             convKey: remoteKey,
             // #1229 review round 6: the hub frame's tape sequence rides
             // the card - a later tape recovery must never regress it.
@@ -3961,7 +4540,7 @@ export function RemoteTranscriptDialog({
             useAgent.getState().bumpChecklistRevision(remoteKey)
           }
         }
-        if (ev.name === 'ask_user') {
+        if (ev.name === 'ask_user' || ev.name === 'ask_round') {
           openedQuestionCallIds.delete(ev.call_id ?? '')
           useAgent.getState().setPendingQuestion((q) => (q && q.convKey === remoteKey && q.callId === (ev.call_id ?? '') ? null : q))
         }
@@ -4250,10 +4829,16 @@ export function RemoteTranscriptDialog({
                         && tapeSeq <= existingSeq) {
                       // The hub's question is newer: keep it.
                     } else if (!existing || existing.callId !== pq.call_id) {
+                      // #1456: a round registration (kind "ask_round")
+                      // hydrates the round card from its questions.
+                      const isRound = (pq as { kind?: string }).kind === 'ask_round'
                       useAgent.getState().setPendingQuestion({
                         callId: pq.call_id,
                         question: pq.args?.question ?? '',
                         options: normalizeAskOptions(pq.args?.options),
+                        ...(isRound
+                          ? { round: normalizeRoundQuestions((pq.args as { questions?: unknown })?.questions) }
+                          : {}),
                         convKey: remoteKey,
                         // (omitted, not undefined, when the tape
                         // registration carries no sequence - a
@@ -4493,7 +5078,28 @@ export function RemoteTranscriptDialog({
           surface (ledger redesign, 2026-11-05). */}
       {pendingRemoteQuestion && (
         <div className="border-t border-orange-800/60 px-4 pb-3 pt-3">
-          <AskUserCard key={pendingRemoteQuestion.callId} pending={pendingRemoteQuestion} remote={{ hostId, conversationId }} />
+          {pendingRemoteQuestion.round && pendingRemoteQuestion.round.length > 0 ? (
+            // #1456: the remote viewer has no round card - fall back to
+            // the single-question card so the run never dead-ends (the
+            // issue's out-of-scope call: remote surface revisited later).
+            <AskUserCard
+              key={pendingRemoteQuestion.callId}
+              pending={{
+                ...pendingRemoteQuestion,
+                question: 'Grill round - answer each question below, one at a time.',
+                round: undefined,
+                options: pendingRemoteQuestion.round.flatMap((q) =>
+                  q.options.map((o) => ({
+                    label: `${q.question} — ${o.label}`,
+                    description: o.description,
+                  })),
+                )
+              }}
+              remote={{ hostId, conversationId }}
+            />
+          ) : (
+            <AskUserCard key={pendingRemoteQuestion.callId} pending={pendingRemoteQuestion} remote={{ hostId, conversationId }} />
+          )}
         </div>
       )}
       {!editing && (
@@ -7790,15 +8396,20 @@ export function RunHubMirror() {
           const chunk = tapeChunkForEvent(ev)
           if (chunk) st.appendTape(key, chunk)
         }
-        if (!answered && ev.name === 'ask_user') {
+        if (!answered && (ev.name === 'ask_user' || ev.name === 'ask_round')) {
           const a = (ev.args ?? {}) as {
             question?: string
             options?: Array<{ label: string; description?: string }>
+            questions?: unknown
           }
           st.setPendingQuestion({
             callId: ev.call_id ?? '',
             question: a.question ?? '',
             options: normalizeAskOptions(a.options),
+            // #1456: an ask_round frame carries the round rows.
+            ...(ev.name === 'ask_round'
+              ? { round: normalizeRoundQuestions(a.questions) }
+              : {}),
             convKey: key,
           })
         }
@@ -7832,7 +8443,7 @@ export function RunHubMirror() {
           const chunk = tapeChunkForEvent(ev)
           if (chunk) st.appendTape(key, chunk)
         }
-        if (ev.name === 'ask_user') {
+        if (ev.name === 'ask_user' || ev.name === 'ask_round') {
           st.setPendingQuestion((q) => (q && q.callId === ev.call_id ? null : q))
         }
         if (ev.name === 'exit_plan') {
@@ -8263,13 +8874,18 @@ export function RunHubMirror() {
               const a = (pq.args ?? {}) as {
                 question?: string
                 options?: Array<{ label: string; description?: string }>
+                questions?: unknown
               }
               const existing = useAgent.getState().pendingQuestions[key]
               if ((!existing || existing.callId !== pq.call_id) && !questionSnapshotStale) {
+                // #1456: a round registration (kind "ask_round")
+                // hydrates the round card from its questions.
+                const isRound = (pq as { kind?: string }).kind === 'ask_round'
                 st2.setPendingQuestion({
                   callId: pq.call_id,
                   question: a.question ?? '',
                   options: normalizeAskOptions(a.options),
+                  ...(isRound ? { round: normalizeRoundQuestions(a.questions) } : {}),
                   convKey: key,
                 })
               }
@@ -10468,13 +11084,27 @@ export function ChatPanel() {  const conversationId = useAgent((s) => s.conversa
       messages.find((m) => m.id === lastAssistantId)?.say,
     )
   }, [streaming, lastAssistantId, lastAssistantContent, messages, ttsEnabled, ttsReady, speakMessage, mirroredAssistantIds, runLiveByConv, conversationId])
-  // ask_user appears → speak the question (options stay visual).
+  // ask_user appears → speak the question (options stay visual). #1456:
+  // a round card speaks its questions in order (one utterance each, the
+  // player queues them); the card itself stays visual.
   const spokenQuestionRef = useRef<string | null>(null)
   useEffect(() => {
     if (pendingQuestion && ttsEnabled && ttsReady) {
       if (spokenQuestionRef.current !== pendingQuestion.callId) {
         spokenQuestionRef.current = pendingQuestion.callId
-        speakQuestion(pendingQuestion.callId, pendingQuestion.question)
+        if (pendingQuestion.round && pendingQuestion.round.length > 0) {
+          // #1456 review: ONE utterance for the whole round - the
+          // player keeps only 3 pending emissions and drops the
+          // oldest, so enqueueing 8 separate utterances would never
+          // speak questions 2-5. Concatenating keeps the complete
+          // batch in the queue.
+          speakQuestion(
+            pendingQuestion.callId,
+            pendingQuestion.round.map((rq) => rq.question).join(' '),
+          )
+        } else {
+          speakQuestion(pendingQuestion.callId, pendingQuestion.question)
+        }
       }
     }
   }, [pendingQuestion, ttsEnabled, ttsReady, speakQuestion])
@@ -10626,7 +11256,7 @@ export function ChatPanel() {  const conversationId = useAgent((s) => s.conversa
         {messages.map((m) => (
           <MessageView key={m.id} msg={m} live={m.id === liveId} />
         ))}
-        {pendingQuestion && (
+        {pendingQuestion && (!pendingQuestion.round || pendingQuestion.round.length === 0) && (
           <div className="lg-card">
             <div className="lg-head">
               <span aria-hidden="true" className="run-pulse lg-caret">?</span>
@@ -10678,8 +11308,14 @@ export function ChatPanel() {  const conversationId = useAgent((s) => s.conversa
               (above); only the answer affordances render here. key: each
               question mounts a FRESH card — without it React reuses the
               instance across consecutive questions and any stuck local
-              state (submitting, custom text) wedges every later ask. */}
-          <AskUserCard key={pendingQuestion.callId} pending={pendingQuestion} />
+              state (submitting, custom text) wedges every later ask.
+              #1456: a round card carries its own questions - the
+              transcript annotation above stays single-question only. */}
+          {pendingQuestion.round && pendingQuestion.round.length > 0 ? (
+            <AskRoundCard key={pendingQuestion.callId} pending={pendingQuestion} />
+          ) : (
+            <AskUserCard key={pendingQuestion.callId} pending={pendingQuestion} />
+          )}
         </div>
       )}
       {pendingApproval && pendingApproval.convKey === (useAgent.getState().bufferKey()) && (
@@ -10913,6 +11549,40 @@ export function Composer({
   // Composer editor handle for focus (Lexical composer replaces the old
   // textarea; focus targets the editor root element).
   const composerRef = useRef<ComposerHandle | null>(null)
+  // #1456 review: dictate-before-approve handshake for the round card.
+  // Enter routes the composer's dictated text to the card (yaah-round-
+  // dictate); the card applies it and reports back (yaah-round-
+  // dictated). Only an APPLIED transcript may approve - an unmatched
+  // one leaves the transcript in the composer and does not submit.
+  const roundDictateReq = useRef(0)
+  const roundAwaited = useRef<number | null>(null)
+  useEffect(() => {
+    const onDictated = (e: Event) => {
+      const { callId, requestId, applied } =
+        (e as CustomEvent<{ callId: string; requestId: number; applied: boolean }>).detail ?? {}
+      if (roundAwaited.current !== requestId || requestId === 0) return
+      roundAwaited.current = null
+      if (!applied) {
+        // #1456 review round 4: the card owns the user-facing message
+        // (an ambiguous shared label explains itself on the card and in
+        // the footer); the composer adds no toast - the transcript stays
+        // in the composer and nothing is submitted.
+        return
+      }
+      // The card re-rendered with the answer applied; approve after the
+      // render flush so the card's approve listener re-subscribes with
+      // the fresh picks (not the ones from before the dictation).
+      setTimeout(() => {
+        window.dispatchEvent(new CustomEvent('yaah-round-approve', { detail: { callId } }))
+      }, 0)
+    }
+    window.addEventListener('yaah-round-dictated', onDictated)
+    return () => window.removeEventListener('yaah-round-dictated', onDictated)
+    // The card's report lands in a microtask; the React re-render that
+    // applies it may not have flushed yet, so the approve rides a
+    // macrotask - by then the card's approve listener has re-subscribed
+    // with the fresh picks (not the pre-dictation ones).
+  }, [])
 
   // ---- voice dictation (click-to-toggle; text lands in the input) ----
   const [voiceState, setVoiceState] = useState<'idle' | 'recording' | 'transcribing'>('idle')
@@ -11052,6 +11722,15 @@ export function Composer({
   useEffect(() => {
     anyQuestionRef.current = anyQuestion
   }, [anyQuestion])
+  // #1456 review: sync the conversation-scoped pending question into
+  // the PTT ref too - before this the ref was never assigned, so the
+  // round-router branch below could never fire and a dictated answer
+  // fell through to steering (whose pending-question guard then
+  // dropped it).
+  const pendingQuestionForPtt = useAgent((s) => s.pendingQuestions[s.bufferKey()] ?? null)
+  useEffect(() => {
+    pendingQuestionRef.current = pendingQuestionForPtt
+  }, [pendingQuestionForPtt])
   const anyApprovalRef = useRef<PendingApproval | null>(null)
   const anyApproval = useAgent((s) => Object.values(s.pendingApprovals)[0] ?? null)
   useEffect(() => {
@@ -11177,6 +11856,43 @@ export function Composer({
       }
       const q = pendingQuestionRef.current
       if (q) {
+        // #1456: a round card's voice answer routes to the row whose
+        // labels match ("question — label" prefixed labels are unique
+        // across the round); a transcript matching nothing stages into
+        // the card's free text through the same event.
+        if (q.round && q.round.length > 0) {
+          // #1456 review round 4: the router resolves the transcript to a
+          // ROW + LABEL pair (resolveRoundHit) and dispatches the PAIR as
+          // an object; the card pins the row directly - no re-matching in
+          // the card, so an em-dash question or an apostrophe can never
+          // break a split. An ambiguous shared bare label resolves to no
+          // pair, and the transcript stages as free text on the card.
+          const hit = resolveRoundHit(text, q.round)
+          if (!hit) {
+            // Language gate (the matcher's own rejection) or no clean
+            // pair: keep the free-text staging path below.
+            const allLabels = q.round.flatMap((rq) =>
+              rq.options.map((o) => `${rq.question} — ${o.label}`),
+            )
+            const picked = matchOptionLabel(text, allLabels, language)
+            if (picked === false) {
+              clearOrphanedDraftPin()
+              pushReject(
+                `Heard "${text.trim().slice(0, 40)}" — dictated in a different language than the options; use one of the labels or Something else…`,
+              )
+              return
+            }
+          }
+          clearOrphanedDraftPin()
+          window.dispatchEvent(
+            new CustomEvent('yaah-answer-ask', {
+              detail: hit
+                ? { callId: q.callId, roundHit: hit }
+                : { callId: q.callId, answer: text.trim() },
+            }),
+          )
+          return
+        }
         const picked = matchOptionLabel(text, q.options.map((o) => o.label), language)
         if (picked === false) {
           clearOrphanedDraftPin()
@@ -11670,16 +12386,21 @@ export function Composer({
       // Telemetry tape: every tool event of the turn flows into one
       // per-conversation line that survives gaps and turn boundaries.
       if (!skipTape) appendTape(bufKey, tapeChunkForEvent(ev) ?? '')
-      if (ev.name === 'ask_user') {
+      if (ev.name === 'ask_user' || ev.name === 'ask_round') {
         const a = (ev.args ?? {}) as {
           question?: string
           options?: Array<{ label: string; description?: string }>
+          questions?: unknown
         }
         setPendingQuestion({
           callId: ev.call_id ?? '',
           question: a.question ?? '',
           // #564: normalize the model-owned payload (see askOptions.ts).
           options: normalizeAskOptions(a.options),
+          // #1456: an ask_round frame carries the round rows.
+          ...(ev.name === 'ask_round'
+            ? { round: normalizeRoundQuestions(a.questions) }
+            : {}),
           convKey: bufKey,
         })
       }
@@ -11728,7 +12449,7 @@ export function Composer({
               : undefined
         if (!skipTape) appendTape(bufKey, tapeChunkForEvent(ev, elapsed) ?? '')
       }
-      if (ev.name === 'ask_user') {
+      if (ev.name === 'ask_user' || ev.name === 'ask_round') {
         setPendingQuestion((q) => (q && q.callId === ev.call_id ? null : q))
       }
       // #855: TodoWrite carries the updated checklist in its result. Keep the
@@ -12122,10 +12843,16 @@ export function Composer({
         // the newer live card (see the pre-drain guard above).
         if (pq && typeof pq.call_id === 'string' && pq.call_id) {
           if ((!existing || existing.callId !== pq.call_id) && !questionSnapshotStale) {
+            // #1456: a round registration (kind "ask_round") hydrates
+            // the round card from its questions.
+            const isRound = (pq as { kind?: string }).kind === 'ask_round'
             useAgent.getState().setPendingQuestion({
               callId: pq.call_id,
               question: pq.args?.question ?? '',
               options: normalizeAskOptions(pq.args?.options),
+              ...(isRound
+                ? { round: normalizeRoundQuestions((pq.args as { questions?: unknown })?.questions) }
+                : {}),
               convKey: key,
             })
           }
@@ -13526,6 +14253,26 @@ export function Composer({
                   if (streaming && conversationId !== null) {
 
                     if (!pendingQuestion && !pendingApproval && !pendingPlanApproval) void steerInput()
+                else if (pendingQuestion?.round && pendingQuestion.round.length > 0 && !pendingQuestion.question) {
+                  // #1456: Enter approves a live grill round (the round
+                  // card's contract); a single question keeps steering.
+                  // #1456 review: dictated composer text goes to the CARD
+                  // (which owns per-question matching and drafts) and the
+                  // approve fires only after the card reports the answer
+                  // was applied - otherwise the transcript stays in the
+                  // composer while the existing picks submit in its place,
+                  // and an unmatched transcript must never approve at all.
+                  const dictated = input.trim()
+                  if (dictated) {
+                    const requestId = ++roundDictateReq.current
+                    roundAwaited.current = requestId
+                    window.dispatchEvent(new CustomEvent('yaah-round-dictate', {
+                      detail: { callId: pendingQuestion.callId, text: dictated, requestId },
+                    }))
+                  } else {
+                    window.dispatchEvent(new CustomEvent('yaah-round-approve', { detail: { callId: pendingQuestion.callId } }))
+                  }
+                }
 
                   } else {
 
@@ -13566,6 +14313,26 @@ export function Composer({
               if (streaming && conversationId !== null) {
 
                 if (!pendingQuestion && !pendingApproval && !pendingPlanApproval) void steerInput()
+                else if (pendingQuestion?.round && pendingQuestion.round.length > 0 && !pendingQuestion.question) {
+                  // #1456: Enter approves a live grill round (the round
+                  // card's contract); a single question keeps steering.
+                  // #1456 review: dictated composer text goes to the CARD
+                  // (which owns per-question matching and drafts) and the
+                  // approve fires only after the card reports the answer
+                  // was applied - otherwise the transcript stays in the
+                  // composer while the existing picks submit in its place,
+                  // and an unmatched transcript must never approve at all.
+                  const dictated = input.trim()
+                  if (dictated) {
+                    const requestId = ++roundDictateReq.current
+                    roundAwaited.current = requestId
+                    window.dispatchEvent(new CustomEvent('yaah-round-dictate', {
+                      detail: { callId: pendingQuestion.callId, text: dictated, requestId },
+                    }))
+                  } else {
+                    window.dispatchEvent(new CustomEvent('yaah-round-approve', { detail: { callId: pendingQuestion.callId } }))
+                  }
+                }
 
                 return
 
@@ -14034,3 +14801,5 @@ export function LanHostingSettingsCard() {
     </SettingsCard>
   )
 }
+
+
