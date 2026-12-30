@@ -176,6 +176,12 @@ export interface PendingQuestion {
   callId: string
   question: string
   options: Array<{ label: string; description?: string }>
+  /** #1456 (ez-grill): set when this card is an ask_round - a whole
+   *  grilling round on one card. `question`/`options` stay empty for a
+   *  round; the rows live in `round`. The backend registration carries
+   *  kind:"ask_round" (hydration) and the live tool_start frame carries
+   *  the tool name; both land here. */
+  round?: RoundQuestion[]
   /** Buffer the asking turn streams into; the card renders only when that
    *  conversation is on screen (a hidden turn's question must not leak). */
   convKey: string
@@ -189,6 +195,59 @@ export interface PendingQuestion {
    *  carries no sequence - the card's own recency is the guard: a
    *  card opened after the read started is newer by definition. */
   openedAt?: number
+}
+
+/** #1456 (ez-grill): one question of an ask_round, as the model emitted
+ *  it. `recommended` is a label or an index-as-string; the card resolves
+ *  it to a label (resolveRecommended) for the pre-fill. */
+export interface RoundQuestion {
+  question: string
+  options: Array<{ label: string; description?: string }>
+  recommended?: string
+}
+
+/** #1456: resolve a round question's `recommended` to an option label.
+ *  A label matches directly; a numeric string matches by position; an
+ *  unknown value degrades to undefined (the row shows no pre-fill) -
+ *  never a throw (the model owns this payload, #564 discipline). */
+export function resolveRecommended(q: RoundQuestion): string | undefined {
+  const rec = q.recommended
+  if (typeof rec !== 'string') return undefined
+  const hit = q.options.find((o) => o.label === rec)
+  if (hit) return hit.label
+  const idx = Number(rec)
+  if (Number.isInteger(idx) && idx >= 0 && idx < q.options.length) {
+    return q.options[idx].label
+  }
+  return undefined
+}
+
+/** #1456: normalize a model-owned `questions` payload (ask_round args).
+ *  Mirrors normalizeAskOptions' discipline: a non-array is [], entries
+ *  without a string question are dropped, options go through
+ *  normalizeAskOptions, `recommended` survives only as a string. */
+export function normalizeRoundQuestions(raw: unknown): RoundQuestion[] {
+  if (!Array.isArray(raw)) return []
+  const out: RoundQuestion[] = []
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') continue
+    const e = entry as Record<string, unknown>
+    if (typeof e.question !== 'string' || !e.question.trim()) continue
+    out.push({
+      question: e.question,
+      options: normalizeAskOptions(e.options),
+      ...(typeof e.recommended === 'string' ? { recommended: e.recommended } : {}),
+    })
+  }
+  return out
+}
+
+/** #1456: the tool result's answer rows (the backend's ask_round result:
+ *  {answers: [{question, answer, changed}]} or a not-answered note). */
+export interface RoundAnswerRow {
+  question: string
+  answer: string
+  changed?: boolean
 }
 
 /** Access modes for the global tool-approval gate (PLAN-access-modes.md). */
@@ -632,7 +691,11 @@ const genId = () => `m${nextId++}`
 function isPhantomQuestion(q: {
   question?: unknown
   options?: unknown
+  round?: unknown
 }): boolean {
+  // #1456: a round card's rows are the card - the empty question/options
+  // fields are not a phantom.
+  if (Array.isArray(q.round) && q.round.length > 0) return false
   return (
     'question' in q &&
     !String(q.question ?? '').trim() &&
@@ -670,7 +733,7 @@ function applyPending<T extends { convKey: string }>(
 
 /** The store write a tape event translates to (null = ignore the event). */
 export type TapeQuestionAction =
-  | { op: 'set'; callId: string; question: string; options: Array<{ label: string; description?: string }>; convKey: string }
+  | { op: 'set'; callId: string; question: string; options: Array<{ label: string; description?: string }>; round?: RoundQuestion[]; convKey: string }
   | { op: 'clear'; convKey: string }
 
 /** #1229 review round 16: the tape event a missed approval or plan gate
@@ -701,8 +764,22 @@ export function tapeQuestionAction(
   if (ev.type === 'done' || ev.type === 'stopped' || ev.type === 'error') {
     return { op: 'clear', convKey }
   }
-  if (ev.name !== 'ask_user') return null
+  // #1456: ask_round rides the same lane - its tool_start installs the
+  // round card, its tool_result clears it.
+  if (ev.name !== 'ask_user' && ev.name !== 'ask_round') return null
   if (ev.type === 'tool_start') {
+    if (ev.name === 'ask_round') {
+      const a = (ev.args ?? {}) as { questions?: unknown }
+      return {
+        op: 'set',
+        callId: ev.call_id ?? '',
+        question: '',
+        options: [],
+        // #564 discipline: the model owns this payload - normalize hard.
+        round: normalizeRoundQuestions(a.questions),
+        convKey,
+      }
+    }
     const a = (ev.args ?? {}) as {
       question?: string
       options?: Array<{ label: string; description?: string }>
@@ -1003,6 +1080,8 @@ export const useAgent = create<AgentState>((set, get) => ({
           callId: action.callId,
           question: action.question,
           options: action.options,
+          // #1456: the round rows ride the card when present.
+          ...(action.round ? { round: action.round } : {}),
           convKey: action.convKey,
         }),
       }))

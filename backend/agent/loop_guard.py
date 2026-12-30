@@ -64,7 +64,7 @@ MUTATING_TOOLS = frozenset(
 
 #: Never counted regardless of shape (a repeated question is a retry
 #: against a human, not a machine loop).
-EXEMPT_TOOLS = frozenset({"ask_user", "exit_plan"})
+EXEMPT_TOOLS = frozenset({"ask_user", "ask_round", "exit_plan"})
 
 #: Keys understood in the ``loop_guard`` config block (and mergeable
 #: per-model via ``model_loop_guard``).

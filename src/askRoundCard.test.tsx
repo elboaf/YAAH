@@ -1,0 +1,148 @@
+// #1456 (ez-grill, Variation C): the ask_round card - a whole grilling
+// round on one card. Pins: recommended-only rows, click-to-expand inline
+// options, the amber `picked` badge on swaps, the changed-count footer,
+// one approve submitting every answer as a JSON payload, and the tape
+// ingestion of an ask_round tool_start.
+
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import React from 'react'
+import { useAgent, tapeQuestionAction, normalizeRoundQuestions, resolveRecommended } from './store'
+import { AskRoundCard } from './components'
+
+const fetchMock = vi.fn()
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  fetchMock.mockReset()
+  cleanup()
+  useAgent.setState({ conversationId: null, pendingQuestions: {} })
+})
+
+const jsonResponse = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+
+const ROUND = {
+  callId: 'r1',
+  question: '',
+  options: [],
+  round: [
+    {
+      question: 'Test on the VM harness?',
+      options: [{ label: 'VM harness', description: 'isolated' }, { label: 'Myself', description: 'fast' }],
+      recommended: 'VM harness',
+    },
+    {
+      question: 'Commit directly?',
+      options: [{ label: 'Yes' }, { label: 'No' }],
+      recommended: '1',
+    },
+  ],
+  convKey: '7',
+}
+
+function setup() {
+  useAgent.setState({ conversationId: 7 })
+  fetchMock.mockResolvedValue(jsonResponse({ ok: true }))
+  vi.stubGlobal('fetch', fetchMock)
+}
+
+describe('resolveRecommended / normalizeRoundQuestions', () => {
+  it('resolves a label recommendation', () => {
+    expect(resolveRecommended(ROUND.round[0])).toBe('VM harness')
+  })
+  it('resolves an index-as-string recommendation', () => {
+    expect(resolveRecommended(ROUND.round[1])).toBe('No')
+  })
+  it('degrades an unknown recommendation to undefined', () => {
+    expect(resolveRecommended({ question: 'q', options: [{ label: 'A' }], recommended: 'ZZZ' })).toBeUndefined()
+  })
+  it('normalizes a malformed questions payload to []', () => {
+    expect(normalizeRoundQuestions('nope')).toEqual([])
+    expect(normalizeRoundQuestions([null, { question: '' }, { question: 'q', options: 'bad', recommended: 5 }]))
+      .toEqual([{ question: 'q', options: [] }])
+  })
+})
+
+describe('AskRoundCard', () => {
+  it('shows only the recommended answer per row, with the hidden count', () => {
+    setup()
+    render(<AskRoundCard pending={ROUND} />)
+    expect(screen.getByText('VM harness')).toBeTruthy()
+    expect(screen.getByText('No')).toBeTruthy()
+    // Alternatives stay hidden until the row is clicked.
+    expect(screen.queryByText('Myself')).toBeNull()
+    expect(screen.getAllByText(/\+2 ›/).length).toBe(2)
+  })
+
+  it('click expands the row inline; picking an alternative carries the amber picked badge and updates the footer', async () => {
+    setup()
+    render(<AskRoundCard pending={ROUND} />)
+    fireEvent.click(screen.getByText('Test on the VM harness?'))
+    fireEvent.click(screen.getByText('Myself'))
+    expect(screen.getByText('picked')).toBeTruthy()
+    expect(screen.getByText(/1 of 2 changed/)).toBeTruthy()
+  })
+
+  it('approve submits ONE request carrying every answer as a JSON payload', async () => {
+    setup()
+    render(<AskRoundCard pending={ROUND} />)
+    fireEvent.click(screen.getByText('Commit directly?'))
+    fireEvent.click(screen.getByText('Yes')) // swap the recommendation ("No")
+    fireEvent.click(screen.getByText(/approve all 2/))
+    await waitFor(() => expect(fetchMock).toHaveBeenCalled())
+    const [url, init] = fetchMock.mock.calls[0]
+    expect(String(url)).toContain('/api/conversations/7/answer')
+    const body = JSON.parse((init as RequestInit).body as string)
+    expect(body.call_id).toBe('r1')
+    const payload = JSON.parse(body.answer)
+    expect(payload).toEqual([
+      { question: 'Test on the VM harness?', answer: 'VM harness', changed: false },
+      { question: 'Commit directly?', answer: 'Yes', changed: true },
+    ])
+  })
+
+  it('a 409 retires the card (the asking run is gone)', async () => {
+    setup()
+    fetchMock.mockResolvedValue(jsonResponse({ detail: 'no pending question' }, 409))
+    render(<AskRoundCard pending={ROUND} />)
+    fireEvent.click(screen.getByText(/approve all 2/))
+    await waitFor(() => expect(fetchMock).toHaveBeenCalled())
+    await waitFor(() =>
+      expect(useAgent.getState().pendingQuestions['7'] ?? null).toBeNull(),
+    )
+  })
+})
+
+describe('tapeQuestionAction (#1456 ingestion)', () => {
+  it('installs a round card from an ask_round tool_start', () => {
+    const act = tapeQuestionAction(
+      {
+        type: 'tool_start',
+        name: 'ask_round',
+        call_id: 'r1',
+        args: {
+          questions: [
+            { question: 'q1', options: [{ label: 'A' }], recommended: 'A' },
+          ],
+        },
+      },
+      '42',
+    )
+    expect(act).toEqual({
+      op: 'set',
+      callId: 'r1',
+      question: '',
+      options: [],
+      round: [{ question: 'q1', options: [{ label: 'A' }], recommended: 'A' }],
+      convKey: '42',
+    })
+  })
+
+  it('clears on the ask_round tool_result and on terminal events', () => {
+    expect(tapeQuestionAction({ type: 'tool_result', name: 'ask_round' }, '42'))
+      .toEqual({ op: 'clear', convKey: '42' })
+    expect(tapeQuestionAction({ type: 'done' }, '42'))
+      .toEqual({ op: 'clear', convKey: '42' })
+  })
+})
