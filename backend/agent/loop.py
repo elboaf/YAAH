@@ -5149,7 +5149,15 @@ async def _run_agent_claimed(
     # one.
     conv = await get_conversation(conversation_id)
     conv = conv or {}
-    system_prompt = (conv.get("system_prompt_override")
+    # #1333 review round 5 (CodeRabbit): a per-conversation override is
+    # posture-independent bytes - the freeze validity gate below scopes
+    # only the GENERATED head (which carries the posture-shaped peer-tool
+    # guidance). An override replays under any posture; the freeze never
+    # wins over one anyway (this read's precedence), so stamping an
+    # override turn's posture is meaningless - the freeze-write is
+    # skipped for override turns (below).
+    _override_prompt = conv.get("system_prompt_override")
+    system_prompt = (_override_prompt
                      or _default_system_prompt(workspace, scheduled=scheduled))
 
     # Static system prompt is now unconditional for all providers
@@ -5169,12 +5177,29 @@ async def _run_agent_claimed(
     # Kokoro-family-only - a freeze is valid only for the voice gate it was
     # made under, so a voice change refreezes instead of replaying stale
     # coaching. Byte-stable replay is untouched while the voice stays.
+    # #1333 review round 5 (CodeRabbit): posture is a third validity gate.
+    # The head names the peer-note tools for INTERACTIVE turns only (the
+    # scheduled schema set strips both), so a freeze made under one
+    # posture must never replay under the other: an interactive freeze in
+    # a chat with a scheduled fire would name tools the fire's schemas do
+    # not carry (the #181 prose/schema posture the freeze itself was built
+    # to keep). The stamp holds "scheduled" / "interactive"; NULL (rows
+    # frozen before the gate) reads as interactive - the legacy shape.
     frozen_gate = conv.get("frozen_voice_gate")
+    frozen_posture = conv.get("frozen_system_prompt_posture")
+    # NULL (rows frozen before the gate) reads as INTERACTIVE: the legacy
+    # freeze shape was built by an interactive turn, so it replays for
+    # interactive turns and refreezes for a scheduled fire.
+    _posture_ok = (
+        (frozen_posture or "interactive")
+        == ("scheduled" if scheduled else "interactive")
+    )
     frozen_prompt = (
         conv.get("frozen_system_prompt")
         if static_mode
         and frozen_ws == (workspace or "")
         and frozen_gate == ("1" if _kokoro_ear() else "0")
+        and _posture_ok
         else None
     )
     frozen_turn = static_mode and bool(frozen_prompt)
@@ -5677,6 +5702,10 @@ async def _run_agent_claimed(
                 frozen_system_prompt=system_prompt,
                 frozen_system_prompt_ws=workspace or "",
                 frozen_voice_gate="1" if _kokoro_ear() else "0",
+                # #1333 review round 5: the posture the head was built
+                # under - the validity read above refreezes across it.
+                frozen_system_prompt_posture=(
+                    "scheduled" if scheduled else "interactive"),
             )
         except Exception as e:  # noqa: BLE001 — freezing must not break the turn
             log.warning("frozen_system_prompt_write_failed: %s", e)

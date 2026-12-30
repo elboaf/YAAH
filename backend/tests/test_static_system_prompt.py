@@ -846,6 +846,64 @@ async def test_workspace_move_drops_persisted_tail(
     assert "ws1" not in (conv["persisted_skill_tail"] or "")
 
 @pytest.mark.asyncio
+async def test_frozen_head_posture_gate_refreezes_across_postures(
+    monkeypatch, static_provider
+):
+    """#1333 review round 5 (CodeRabbit): the frozen head names the
+    peer-note tools for interactive turns only. A freeze made under one
+    posture must never replay under the other - a scheduled fire in a
+    chat an interactive turn froze would get prose naming tools its
+    schema set strips. The posture stamp gates replay; each posture
+    refreezes its own head once, then replays byte-stably."""
+    from backend.agent import speak as speak_mod
+
+    monkeypatch.setattr(speak_mod, "kokoro_voice", lambda: False)
+    cid = await create_conversation("posture-gate")
+    chat = HeadCapture()
+    monkeypatch.setattr(agent_loop.model_client, "chat", chat)
+
+    # Interactive turn 1: freezes the interactive head (peer tools named).
+    await run_turn(cid)
+    conv = await get_conversation(cid)
+    interactive_head = conv["frozen_system_prompt"]
+    assert conv["frozen_system_prompt_posture"] == "interactive"
+    assert "list_peers" in interactive_head
+
+    # Scheduled fire in the SAME chat: posture mismatch -> refreeze.
+    out = []
+    async for line in agent_loop.run_agent(
+        cid, "hello", ".", scheduled=True,
+    ):
+        out.append(json.loads(line))
+    for e in out:
+        if e.get("type") == "error":
+            raise AssertionError(f"scheduled fire errored: {e}")
+    conv = await get_conversation(cid)
+    scheduled_head = conv["frozen_system_prompt"]
+    assert conv["frozen_system_prompt_posture"] == "scheduled"
+    assert scheduled_head != interactive_head
+    core = scheduled_head.split("Guidelines:")[0]
+    assert "list_peers" not in core
+    assert "send_note" not in core
+
+    # Byte-stable replay under the scheduled posture.
+    out = []
+    async for line in agent_loop.run_agent(
+        cid, "hello", ".", scheduled=True,
+    ):
+        out.append(json.loads(line))
+    conv = await get_conversation(cid)
+    assert conv["frozen_system_prompt"] == scheduled_head
+
+    # Back to interactive: posture mismatch -> refreeze the interactive
+    # bytes, then byte-stable replay.
+    await run_turn(cid)
+    conv = await get_conversation(cid)
+    assert conv["frozen_system_prompt_posture"] == "interactive"
+    assert conv["frozen_system_prompt"] == interactive_head
+
+
+@pytest.mark.asyncio
 async def test_voice_change_refreezes_head(static_provider, monkeypatch):
     """#451 (review): the frozen head embeds the ear-writing rules, which
     are Kokoro-family-only. A voice flip must refreeze (gate mismatch),
