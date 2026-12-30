@@ -659,6 +659,119 @@ async def test_mixed_batch_note_beside_plain_item_never_labels_the_plain(
 
 
 @pytest.mark.asyncio
+async def test_claim_release_sweeps_queued_peer_notes(monkeypatch):
+    """Review round 5 (CodeRabbit, MAJOR - thread tools.py:2079): a note
+    queued AFTER the receiver's final drain sits in the queue when the
+    claim releases. The bounded poll watcher alone stranded it when the
+    finalization window outlasted its polls; the release hook is the
+    deterministic delivery: the sweep claims the item back at release and
+    fires it with its sender meta - no polling limit involved."""
+    monkeypatch.setattr(tools, "_PEER_RESCUE_POLLS", 0)  # watcher OFF
+    cid = 9109
+    loop._message_queues.pop(cid, None)
+    item = loop.enqueue_message(cid, "[peer note from 'x'] hello",
+                                peer_note={"sender_conv_id": 42,
+                                           "sender_name": "x"})
+    fired: list = []
+
+    def _fake_deliver(conv_id, items, **kw):
+        fired.append((conv_id, items, kw))
+
+    monkeypatch.setattr(detached, "deliver_notices", _fake_deliver)
+    # The receiver is NOT running (claim released) - the sweep is the
+    # only delivery path left with the watcher neutered.
+    batch = tools._peer_notes_at_claim_release(cid)
+    assert len(batch) == 1
+    assert fired, "the release sweep must deliver the stranded note"
+    got_cid, items, kw = fired[0]
+    assert got_cid == cid
+    assert items[0]["peer_note"] == {"sender_conv_id": 42,
+                                     "sender_name": "x"}
+    assert kw["user_meta"] == {"peer_note": {"sender_conv_id": 42,
+                                             "sender_name": "x"}}
+    # The sweep consumed the queue entry (no duplicate delivery).
+    assert loop.queue_items(cid) == []
+    # A second sweep finds nothing left (idempotent, no double fire).
+    assert tools._peer_notes_at_claim_release(cid) == []
+    assert len(fired) == 1
+
+
+@pytest.mark.asyncio
+async def test_claim_release_sweep_holds_under_a_hard_stop(monkeypatch):
+    """A hard Stop holds the queue on purpose: the release sweep must
+    NOT deliver - the note stays queued for the next real run (the
+    watcher's hold discipline, mirrored at the release hook)."""
+    monkeypatch.setattr(tools, "_PEER_RESCUE_POLLS", 0)
+    cid = 9110
+    loop._message_queues.pop(cid, None)
+    detached._convs[cid] = 7
+    item = loop.enqueue_message(cid, "[peer note from 'x'] hello",
+                                peer_note={"sender_conv_id": 42,
+                                           "sender_name": "x"})
+    fired: list = []
+
+    def _fake_deliver(conv_id, items, **kw):
+        fired.append((conv_id, items, kw))
+
+    monkeypatch.setattr(detached, "deliver_notices", _fake_deliver)
+    # Stamp the hard-Stop hold on the conversation's generation.
+    loop._stopped_generations[cid] = 7
+    try:
+        batch = tools._peer_notes_at_claim_release(cid)
+        # Held: the sweep reports the held items but delivers nothing.
+        assert len(batch) == 1
+        assert fired == []
+        assert loop.queue_items(cid)  # the note stays queued
+    finally:
+        loop._stopped_generations.pop(cid, None)
+    assert not fired
+
+
+@pytest.mark.asyncio
+async def test_release_sweep_mixed_batch_stays_sender_separated(monkeypatch):
+    """The release sweep hands a MIXED queue batch (two senders) to the
+    same metadata-preserving path: the fire carries ``peer_rows`` and
+    ``_followup_turn`` splits it - one row per sender, never one joined
+    row under the first sender's stamp (the round-5 mixed-batch rule,
+    applied at the claim-release hook too)."""
+    monkeypatch.setattr(tools, "_PEER_RESCUE_POLLS", 0)
+    cid = 9111
+    loop._message_queues.pop(cid, None)
+    detached._convs[cid] = 5
+    loop.enqueue_message(cid, "[peer note from 'A'] first",
+                         peer_note={"sender_conv_id": 11,
+                                    "sender_name": "A"})
+    loop.enqueue_message(cid, "[peer note from 'B'] second",
+                         peer_note={"sender_conv_id": 22,
+                                    "sender_name": "B"})
+    fires: list[tuple] = []
+
+    def _fake_run_agent(conv_id, text, workspace, **kw):
+        fires.append((conv_id, text, kw.get("user_meta")))
+
+        async def _gen():
+            yield {"type": "done"}
+
+        return _gen()
+
+    orig = loop.run_agent
+    loop.run_agent = _fake_run_agent
+    try:
+        batch = tools._peer_notes_at_claim_release(cid)
+        assert len(batch) == 2
+        tasks = [t for t in detached._run_tasks if not t.done()]
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+    finally:
+        loop.run_agent = orig
+    assert len(fires) == 2, fires
+    by_sender = {meta["peer_note"]["sender_name"]: txt
+                 for _, txt, meta in fires}
+    assert by_sender == {"A": "[peer note from 'A'] first",
+                         "B": "[peer note from 'B'] second"}
+
+
+@pytest.mark.asyncio
 async def test_protocol_boundary_inject_labeled_row(patch_model, monkeypatch):
     """Protocol-level: send -> boundary inject -> labeled transcript row,
     in-process, no network. The queued peer note drains at the receiver's

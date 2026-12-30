@@ -4838,6 +4838,22 @@ async def run_agent(
                     # #1441: the releasing run's posture rides the flush.
                     scheduled=scheduled,
                 )
+                # #1333 review round 5 (CodeRabbit, MAJOR): the claim
+                # release is the deterministic delivery point for a QUEUED
+                # peer note the run's final drain never reached (it landed
+                # in the finalization window - file-change accounting and
+                # the done event sit between the last drain and here). The
+                # bounded poll watcher is the backstop; this hook covers a
+                # finalization window of ANY length. Best-effort: a
+                # failure leaves the note to the watcher / a later drain.
+                try:
+                    from backend.agent import tools as tools_mod
+                    tools_mod._peer_notes_at_claim_release(
+                        int(conversation_id))
+                except Exception:  # noqa: BLE001
+                    log.exception(
+                        "claim-release peer-note sweep on %s failed",
+                        conversation_id)
 
 
 async def _run_agent_claimed(

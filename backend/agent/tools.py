@@ -1800,8 +1800,18 @@ def _peer_burst_release(sender_id: int, stamp: float) -> None:
 # last drain passed before the enqueue). Once the receiver is idle again
 # the rescue claims the item back and delivers it as the labeled
 # follow-up; a boundary drain that wins the race makes it silent.
+# Review round 5 (CodeRabbit): the bound is the FINALIZATION window,
+# not a guess at typical timing - the run's last drain passed before
+# the enqueue and the claim only releases after the file-change
+# accounting, the done event and the pending-notice flush. 15 polls
+# (30 seconds) stranded a note whenever that window ran long; 450
+# polls (15 minutes) covers any realistic finalization (a hung run
+# is the busy case - the watcher just keeps polling while it runs).
+# The watcher is one cheap sleep loop per QUEUED note, and the
+# claim-release hook below is the deterministic delivery for the
+# natural end.
 _PEER_RESCUE_POLL_SECONDS = 2.0
-_PEER_RESCUE_POLLS = 15
+_PEER_RESCUE_POLLS = 450
 
 
 def _schedule_peer_rescue(conversation_id: int, item_id: int, text: str,
@@ -1844,6 +1854,42 @@ def _schedule_peer_rescue(conversation_id: int, item_id: int, text: str,
     task = asyncio.create_task(_rescue())
     detached_mod._run_tasks.add(task)
     task.add_done_callback(detached_mod._run_tasks.discard)
+
+
+def _peer_notes_at_claim_release(conversation_id: int) -> list[dict]:
+    """The QUEUED peer-note items still in a conversation's queue when a
+    run's claim releases (review round 5, CodeRabbit): the deterministic
+    twin of the bounded poll watcher. The run-end drain hands peer items
+    to the server continuation, but a note enqueued AFTER the final drain
+    (the finalization window) sits in the queue when the claim releases -
+    the poll watcher alone stranded it when the window outlasted its
+    polls. Called from run_agent's release hook; each item is claimed
+    back (a concurrent drain wins and it stays silent) and delivered
+    through the same metadata-preserving path. A hard-Stop hold keeps the
+    queue on purpose: those items stay for the next real run."""
+    from backend.agent import loop as loop_mod
+    from backend.agent import detached as detached_mod
+
+    items = [it for it in loop_mod.queue_items(conversation_id)
+             if isinstance(it.get("peer_note"), dict)]
+    if not items:
+        return []
+    # The hold check is the STOP marker itself: a hard Stop holds the
+    # queue on purpose, whatever generation the conversation last read.
+    # (hold_after_stop's generation argument matches the stopped run's
+    # OWN stamp, which the release hook's generation no longer carries.)
+    if conversation_id in loop_mod._stopped_generations:
+        return items  # a hard Stop holds the queue; nothing auto-fires
+    batch = []
+    for it in items:
+        if loop_mod.remove_queued(conversation_id, int(it["id"])):
+            batch.append(it)
+    if batch:
+        detached_mod.deliver_notices(
+            conversation_id, batch, workspace="",
+            user_meta=loop_mod._server_batch_user_meta(batch),
+        )
+    return batch
 
 
 def _peer_note_header(sender_name: str, sender_id: int | None) -> str:
