@@ -579,6 +579,27 @@ interface AgentState {
   settleSubAgents: (key: string, msgId: string) => void
 
   /** Load a conversation's persisted history into its local-owner buffer. */
+  /** #1455: transcript windowing state. ``hasMoreByConv`` marks a buffer
+   *  whose rows are a TAIL window (older rows exist server-side); the
+   *  scroll-up effect clears it when a page returns empty. */
+  hasMoreByConv: Record<string, boolean>
+  /** #1455: PREPEND an older page (the scroll-up cursor result) to the
+   *  conversation's window. The page is already ASC; the raw rows merge
+   *  by row id FIRST and the display messages rebuild from the combined
+   *  rows - coalesced emissions are not duplicated and a tool result
+   *  finds its assistant caller even across a page boundary. The fold
+   *  marker (if the buffer carries one) stays at the head: the page's
+   *  rows are older than every row the buffer holds. */
+  prependHistory: (convId: number, rows: StoredMessage[], hasMore: boolean) => void
+  /** #1455: the RAW persisted rows the conversation's buffer was built
+   *  from, keyed like `messagesByConv`. The display buffer coalesces
+   *  emissions and absorbs tool results, so its ids do not identify every
+   *  source row; polls and pages merge raw rows by row id and rebuild the
+   *  display messages from the combined rows. Absent entry = the buffer's
+   *  persisted rows are unknown (a live-only buffer): a windowed merge
+   *  cannot reconstruct them and keeps the fetched rows alone. */
+  persistedRowsByConv: Record<string, StoredMessage[]>
+  /** Load a conversation's persisted history into its local-owner buffer. */
   /** #1182 review round 11: `preserveIds` carries mirrored placeholder
    *  ids that must SURVIVE the rebuild - a live mirrored run's rows are
    *  not persisted yet, and a wholesale replace would drop them and
@@ -594,6 +615,11 @@ interface AgentState {
        *  reconstructs the fold marker row from it so the marker survives a
        *  conversation reload. Absent = no reconstruction (never guessed). */
       compaction?: { watermark?: number | null; summary?: string | null } | null
+      /** #1455: the rows are a bounded TAIL window - mark the buffer so the
+       *  scroll-up effect can fetch older pages. Absent/false = the load
+       *  carried the full transcript (or is a merge whose window state the
+       *  caller does not know); the flag is then left untouched. */
+      windowed?: boolean
     },
   ) => void
 }
@@ -859,6 +885,14 @@ export const useAgent = create<AgentState>((set, get) => ({
     return id === null ? 'draft' : String(id)
   },
   statusByConv: {},
+  // #1455: conversations whose transcript buffer is a bounded tail window
+  // (older rows exist server-side). Set by a windowed history load, cleared
+  // when a scroll-up page comes back empty (the oldest row was reached).
+  hasMoreByConv: {},
+  // #1455 review: the raw persisted rows each buffer was built from -
+  // the merge surface for windowed polls and scroll-up pages (see the
+  // persistedRowsByConv doc on the interface).
+  persistedRowsByConv: {},
   modelCallByConv: {},
   setModelCall: (key, mc) =>
     set((s) => {
@@ -1979,7 +2013,51 @@ export const useAgent = create<AgentState>((set, get) => ({
       if ((st === 'thinking' || st === 'running-tool') && opts?.preserveIds === undefined) {
         return {}
       }
-      let next = buildMessages(rows)
+      // #1455 review (CodeRabbit, "Merge bounded tails without discarding
+      // previously loaded rows"): the buffer's raw persisted rows ride
+      // across loads. `buildMessages` coalesces emissions and absorbs tool
+      // results, so the display ids do not identify every source row -
+      // the merge happens on the RAW rows by row id, and the display
+      // messages rebuild from the combined rows. A windowed tail poll's
+      // rows are a TAIL of the transcript (older rows exist server-side),
+      // so they UNION with what the buffer already holds: a tail poll
+      // that stops before the window's head must not drop the older rows
+      // (the no-shrink objective). An explicit full load (windowed ===
+      // false) REPLACES the tracked rows - the caller carries everything.
+      // An absent flag (merge callers that do not state the window shape)
+      // unions like the windowed shape: dropping rows on a shape the
+      // caller did not state would be the same loss. A conversation with
+      // no tracked rows yet (live-only buffer) takes the fetched rows
+      // alone - nothing older is known.
+      const prevPersisted = s.persistedRowsByConv[key]
+      let mergedRows = rows
+      let persistedRowsChanged = false
+      if (prevPersisted && prevPersisted.length > 0) {
+        if (opts?.windowed === false || opts?.releaseProtected) {
+          // An explicit full load REPLACES the tracked rows, and so does
+          // the releaseProtected load (the run's terminal settle): the
+          // caller carries the tail the persisted rows NOW are, never
+          // unioned with rows the server has moved past (a transcript
+          // trimmed by compaction would otherwise resurrect deleted rows
+          // forever).
+          mergedRows = rows
+          persistedRowsChanged = true
+        } else {
+          // The windowed (and unstated-shape merge) union: the fetched
+          // rows merge into what the buffer already holds by row id.
+          const byId = new Map<number, StoredMessage>()
+          for (const r of prevPersisted) byId.set(r.id, r)
+          for (const r of rows) byId.set(r.id, r)
+          mergedRows = Array.from(byId.values()).sort((a, b) => a.id - b.id)
+          persistedRowsChanged = true
+        }
+      } else if (rows.length > 0) {
+        // First persisted load for this conversation (or the buffer was
+        // reset): the fetched rows ARE the tracked rows - without this
+        // write the next poll would have nothing to union with.
+        persistedRowsChanged = true
+      }
+      let next = buildMessages(mergedRows)
       // #1217: the persistent fold marker is a local buffer row only - the
       // engine persists the fold as conversation metadata (summary +
       // watermark), never as a message row, so a reload rebuilt the buffer
@@ -2177,7 +2255,22 @@ export const useAgent = create<AgentState>((set, get) => ({
         mirroredPatch.mirroredOwnerByConv = keptOwner
       }
       if (!prev) {
-        return { messagesByConv: { ...s.messagesByConv, [key]: next }, ...mirroredPatch }
+        const patch: Partial<AgentState> = {
+          messagesByConv: { ...s.messagesByConv, [key]: next },
+          ...mirroredPatch,
+        }
+        if (persistedRowsChanged) {
+          patch.persistedRowsByConv = { ...s.persistedRowsByConv, [key]: mergedRows }
+        }
+        // #1455: a windowed tail load marks the buffer as "older rows
+        // exist"; an explicit full load (windowed === false) clears any
+        // stale mark. An absent flag leaves the mark untouched.
+        if (opts?.windowed) {
+          patch.hasMoreByConv = { ...s.hasMoreByConv, [key]: true }
+        } else if (opts?.windowed === false && s.hasMoreByConv[key]) {
+          patch.hasMoreByConv = { ...s.hasMoreByConv, [key]: false }
+        }
+        return patch
       }
       // Reuse by id: when a row is appended or a coalesced block grows, the
       // messages whose content did not change keep their object identity
@@ -2202,8 +2295,118 @@ export const useAgent = create<AgentState>((set, get) => ({
         if (old.implementsPlan && !patched.implementsPlan) patched.implementsPlan = old.implementsPlan
         return patched
       })
-      if (!changed && prev.length === next.length) return mirroredPatch
-      return { messagesByConv: { ...s.messagesByConv, [key]: reused }, ...mirroredPatch }
+      if (!changed && prev.length === next.length) {
+        // #1455: a windowed tail load re-arms the "older rows exist" mark
+        // even when nothing changed (the buffer was already the same tail);
+        // an explicit full load (windowed === false) clears a stale mark.
+        // An ABSENT flag (merge callers that do not state the window shape)
+        // leaves the mark untouched.
+        const patch: Partial<AgentState> = { ...mirroredPatch }
+        if (persistedRowsChanged) {
+          patch.persistedRowsByConv = { ...s.persistedRowsByConv, [key]: mergedRows }
+        }
+        if (opts?.windowed && !s.hasMoreByConv[key]) {
+          patch.hasMoreByConv = { ...s.hasMoreByConv, [key]: true }
+          return patch
+        }
+        if (opts?.windowed === false && s.hasMoreByConv[key]) {
+          patch.hasMoreByConv = { ...s.hasMoreByConv, [key]: false }
+          return patch
+        }
+        return patch
+      }
+      {
+        const patch: Partial<AgentState> = {
+          messagesByConv: { ...s.messagesByConv, [key]: reused },
+          ...mirroredPatch,
+        }
+        if (persistedRowsChanged) {
+          patch.persistedRowsByConv = { ...s.persistedRowsByConv, [key]: mergedRows }
+        }
+        if (opts?.windowed) {
+          patch.hasMoreByConv = { ...s.hasMoreByConv, [key]: true }
+        } else if (opts?.windowed === false && s.hasMoreByConv[key]) {
+          patch.hasMoreByConv = { ...s.hasMoreByConv, [key]: false }
+        }
+        return patch
+      }
+    }),
+
+  // #1455: prepend one older page (the scroll-up cursor result) to the
+  // conversation's window. The page rows are ASC and older than every
+  // persisted row the buffer holds (the cursor is the oldest row id in
+  // the window); the merge is by display id (`db<row id>`): a row already
+  // in the buffer is not duplicated, and live-only rows (ids `m*`, the
+  // fold marker `compaction-*`) are never in a persisted page - the page
+  // lands at the HEAD, the fold marker (if any) stays first because it
+  // only exists after a full load whose watermark covers everything.
+  prependHistory: (convId, rows, hasMore) =>
+    set((s) => {
+      const key = String(convId)
+      const prev = s.messagesByConv[key] ?? []
+      // #1455 review (CodeRabbit, "Reconcile raw rows before building
+      // display messages"): the merge happens on the RAW persisted rows
+      // by row id FIRST - a per-page buildMessages duplicates coalesced
+      // assistant emissions (the overlap re-emits what the buffer's block
+      // already absorbed) and leaves a tool result rendered orphan when
+      // its assistant caller lands in an older page. The page rows and
+      // the buffer's tracked rows merge by id, the display messages
+      // rebuild from the combined rows, and the fold marker + live-only
+      // rows stay separate.
+      const prevPersisted = s.persistedRowsByConv[key]
+      if (!prevPersisted || prevPersisted.length === 0) {
+        // The buffer's persisted rows are unknown (a live-only buffer):
+        // nothing to reconcile against - the page rows are the window.
+        const built = buildMessages(rows)
+        const head = prev.findIndex((m) => !m.id.startsWith('compaction-'))
+        const marker = head > 0 ? prev.slice(0, head) : null
+        const rest = marker ? prev.slice(head) : prev
+        const seen = new Set(rest.map((m) => m.id))
+        const fresh = built.filter((m) => !seen.has(m.id))
+        if (fresh.length === 0 && !hasMore) {
+          if (!s.hasMoreByConv[key]) return {}
+          return {
+            hasMoreByConv: { ...s.hasMoreByConv, [key]: false },
+            persistedRowsByConv: { ...s.persistedRowsByConv, [key]: rows },
+          }
+        }
+        const next = marker ? [...marker, ...fresh, ...rest] : [...fresh, ...rest]
+        return {
+          messagesByConv: { ...s.messagesByConv, [key]: next },
+          hasMoreByConv: { ...s.hasMoreByConv, [key]: hasMore },
+          persistedRowsByConv: { ...s.persistedRowsByConv, [key]: rows },
+        }
+      }
+      // The marker sits at the head (reconstructed or live); the page's
+      // rows are older than the window's oldest persisted row.
+      const head = prev.findIndex((m) => !m.id.startsWith('compaction-'))
+      const marker = head > 0 ? prev.slice(0, head) : null
+      const byId = new Map<number, StoredMessage>()
+      for (const r of prevPersisted) byId.set(r.id, r)
+      for (const r of rows) byId.set(r.id, r)
+      const merged = Array.from(byId.values()).sort((a, b) => a.id - b.id)
+      // Live-only rows (ids `m*`) and the marker are not persisted rows:
+      // they ride across the rebuild - the marker at the head, the live
+      // rows after the rebuilt persisted rows (their previous position).
+      const markerRowsOut = marker ?? []
+      const liveRows = prev.filter(
+        (m) => !m.id.startsWith('compaction-') && !m.id.startsWith('db'),
+      )
+      const built = buildMessages(merged)
+      if (built.length === 0 && !hasMore) {
+        // Nothing persisted AND the oldest row was reached: only the mark
+        // clears (a live-only buffer keeps its rows).
+        if (!s.hasMoreByConv[key] && liveRows.length === 0 && markerRowsOut.length === 0) {
+          return {}
+        }
+        return { hasMoreByConv: { ...s.hasMoreByConv, [key]: hasMore } }
+      }
+      const next = [...markerRowsOut, ...built, ...liveRows]
+      return {
+        messagesByConv: { ...s.messagesByConv, [key]: next },
+        hasMoreByConv: { ...s.hasMoreByConv, [key]: hasMore },
+        persistedRowsByConv: { ...s.persistedRowsByConv, [key]: merged },
+      }
     }),
 }))
 

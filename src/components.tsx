@@ -6,6 +6,7 @@ import {
   createConversation,
   getConversation,
   getMessages,
+  getMessagePage,
   getConfig,
   updateConfig,
   listLanSessions,
@@ -909,6 +910,11 @@ function AgentTelemetry({ tape, compact = false }: { tape: string; compact?: boo
  *  turns amber past 30s ("still waiting") to distinguish a hung/slow
  *  provider from a paused run. */
 const MODEL_CALL_GRACE_MS = 5_000
+
+// #1455: the transcript window size — the newest N rows on open and each
+// scroll-up page. A named constant (not a magic number): the backend bound
+// and the UI window agree on this value.
+const TRANSCRIPT_PAGE = 200
 
 function ModelCallWaiting() {
   const mc = useAgent((s) => s.modelCallByConv[s.bufferKey()] ?? null)
@@ -5164,15 +5170,25 @@ export function ConversationList({
     // history load so the persistent fold marker survives the reload (the
     // marker row itself is never persisted). The row read is best-effort -
     // a failure degrades to today's no-marker behavior, never blocks open.
-    // The two reads run in parallel; the history load waits on both.
-    Promise.all([getMessages(c.id), getConversation(c.id).catch(() => null)])
+    // #1455: the history read is TAIL-ONLY - the newest TRANSCRIPT_PAGE
+    // rows; the fold watermark (when the row read succeeds) bounds the
+    // window: the fold covers everything at/below the watermark, so a
+    // tail window that reaches it holds every unfolded row. A failed row
+    // read loads the plain tail (no marker reconstruction, as today).
+    Promise.all([
+      getMessagePage(c.id, TRANSCRIPT_PAGE),
+      getConversation(c.id).catch(() => null),
+    ])
       .then(([rows, conv]) =>
         loadHistory(
           c.id,
           rows,
           conv
-            ? { compaction: { watermark: conv.compaction_watermark, summary: conv.compaction_summary } }
-            : undefined,
+            ? {
+                compaction: { watermark: conv.compaction_watermark, summary: conv.compaction_summary },
+                windowed: true,
+              }
+            : { windowed: true },
         ),
       )
       .catch(() => {})
@@ -6276,9 +6292,9 @@ export function Sidebar() {
         // #1217: carry the durable fold metadata for the marker rebuild
         // (same shape as openConversation; absent when the row is old).
         foldMeta = { watermark: conv.compaction_watermark, summary: conv.compaction_summary }
-        return getMessages(convId)
+        return getMessagePage(convId, TRANSCRIPT_PAGE)
       })
-      .then((rows) => loadHistory(convId, rows, foldMeta ? { compaction: foldMeta } : undefined))
+      .then((rows) => loadHistory(convId, rows, { compaction: foldMeta ?? undefined, windowed: true }))
       .catch((e) =>
         setNotice({
           title: 'Failed to open conversation',
@@ -7563,7 +7579,9 @@ export function RunHubMirror() {
       if (mirrorPromptPulled) return
       mirrorPromptPulled = true
       const promptRow = curId
-      getMessages(conversationId)
+      // #1455: tail-only - the triggering prompt is one of the newest rows
+      // of a long transcript; the pull merges it into the window.
+      getMessagePage(conversationId, TRANSCRIPT_PAGE)
         .then((rows) => {
           const st = useAgent.getState()
           if (st.runLiveByConv[key] || curId !== promptRow) return
@@ -7582,7 +7600,10 @@ export function RunHubMirror() {
           const marked = st.mirroredAssistantIds.filter(
             (id) => st.mirroredOwnerByConv[id] === key
           )
-          st.loadHistory(conversationId, rows, { preserveIds: marked })
+          st.loadHistory(conversationId, rows, {
+            preserveIds: marked,
+            ...(st.hasMoreByConv[key] ? { windowed: true } : {}),
+          })
         })
         .catch(() => {})
     }
@@ -7636,10 +7657,12 @@ export function RunHubMirror() {
         // carries the mirror's settle verdict - the run ended, the
         // persisted rows replace the mirrored tail, and the marker
         // prune follows (the protection every other history load keeps).
-        getMessages(conversationId)
+        // #1455: tail-only - the terminal rows are the newest rows.
+        getMessagePage(conversationId, TRANSCRIPT_PAGE)
           .then((rows) =>
             useAgent.getState().loadHistory(conversationId, rows, {
               releaseProtected: true,
+              ...(useAgent.getState().hasMoreByConv[key] ? { windowed: true } : {}),
             }),
           )
           .catch(() => {})
@@ -8001,8 +8024,14 @@ export function RunHubMirror() {
 
         readInFlight = true
         readStartedMs = performance.now()
+        // #1455: the reconcile's history read is TAIL-ONLY - the newest
+        // TRANSCRIPT_PAGE rows. The buffer merge below (preserveIds /
+        // releaseProtected) keeps the window's existing rows by id; the
+        // tail rows land at the end. A terminal reconcile's full-transcript
+        // need is covered by the same window (the newest rows are the
+        // terminal ones); older rows ride in the buffer untouched.
         Promise.all([
-          getMessages(conversationId),
+          getMessagePage(conversationId, TRANSCRIPT_PAGE),
           pull,
         ])
           .then(async ([rows0, tape]) => {
@@ -8038,7 +8067,9 @@ export function RunHubMirror() {
               // verdict is in hand; the existing stale-reconciliation
               // guards below (generation, activity epoch) recheck
               // AFTER this fetch and a superseding start aborts it.
-              rows = await getMessages(conversationId)
+              // #1455: the re-fetch is tail-only too - the terminal rows
+              // are the newest rows.
+              rows = await getMessagePage(conversationId, TRANSCRIPT_PAGE)
               if (disposed || gen !== reconcileGen) return
             }
             const events = tape?.events ?? []
@@ -8200,8 +8231,11 @@ export function RunHubMirror() {
               // buffer, drop the placeholder, and leave curId pointing
               // at a removed row (every later text/tool update lost).
               // Carry the live mirrored rows across the merge instead.
+              // #1455: the reconcile's read is tail-only; when the buffer
+              // is already a windowed one the merge keeps it windowed.
               st2.loadHistory(conversationId, rows, {
                 preserveIds: kept,
+                ...(st2.hasMoreByConv[key] ? { windowed: true } : {}),
               })
               // Merge history before setting a fresh viewer active: the
               // running guard would otherwise reject its initial rows.
@@ -8253,7 +8287,12 @@ export function RunHubMirror() {
             // #1182 review round 14: the finished verdict's load carries
             // the release - the run ended, the persisted rows replace
             // the mirrored tail, and the marker prune below follows.
-            st2.loadHistory(conversationId, rows, { releaseProtected: true })
+            // #1455: the read is tail-only; a windowed buffer stays marked
+            // windowed across the settle.
+            st2.loadHistory(conversationId, rows, {
+              releaseProtected: true,
+              ...(st2.hasMoreByConv[key] ? { windowed: true } : {}),
+            })
             // #1204 (rounds 2+3): terminal state is reconciled AND the
             // persisted rows have been issued - only NOW does the wake
             // loop's recovery goal count as met (round 3: the settle
@@ -8371,13 +8410,25 @@ export function AgentChatLiveFollow() {
         )
       }
     }
+    // #1455: the live-follow poll fetches TAIL-ONLY (the newest
+    // TRANSCRIPT_PAGE rows) - the win that matters while a run streams.
+    // The load is a MERGE (preserveIds): the store's reuse pass keeps the
+    // window's existing rows by id, and the tail rows append at the end -
+    // the user's scroll-up window never shrinks (no buffer-trim logic).
+    // The final pull (unmount) keeps the same shape: a windowed buffer is
+    // re-armed as windowed; the windowed flag is absent for full loads so
+    // the store leaves the mark untouched.
     const pull = (final = false) =>
-      getMessages(conversationId)
+      getMessagePage(conversationId, TRANSCRIPT_PAGE)
         .then((rows) => {
           const st = useAgent.getState()
           if ((!alive && !final) || st.runLiveByConv[key]) return
           const preserveIds = st.mirroredAssistantIds.filter((id) => st.mirroredOwnerByConv[id] === key)
-          st.loadHistory(conversationId, rows, { preserveIds })
+          const hasMore = st.hasMoreByConv[key] ?? false
+          st.loadHistory(conversationId, rows, {
+            preserveIds,
+            ...(hasMore ? { windowed: true } : {}),
+          })
         })
         .catch(() => {})
     void pull()
@@ -9917,6 +9968,82 @@ export function ChatPanel() {  const conversationId = useAgent((s) => s.conversa
     Boolean(pendingQuestion || pendingApproval || pendingPlanApproval),
     [messages],
   )
+  // #1455: scroll-up pagination. The buffer may be a bounded TAIL window
+  // (hasMoreByConv): when the reader is within ~1 viewport of the top and
+  // older rows exist, fetch the next older page (cursor = the oldest row
+  // id in the window), prepend it, and pin the scroll position so the row
+  // being read does not jump. The fetch is guarded (one in flight at a
+  // time); the pin runs in a layout effect once the prepended rows land
+  // in the DOM.
+  const hasMore = useAgent((s) =>
+    s.conversationId === null ? false : (s.hasMoreByConv[String(s.conversationId)] ?? false),
+  )
+  const prependHistory = useAgent((s) => s.prependHistory)
+  const [loadingOlder, setLoadingOlder] = useState(false)
+  const olderFetchInFlight = useRef(false)
+  // The anchor for the pin: the scrollTop and the container height BEFORE
+  // the prepend; after the rows land, scrollTop += (newHeight - oldHeight).
+  const pinRef = useRef<{ scrollTop: number; height: number } | null>(null)
+  const fetchOlder = useCallback(() => {
+    const cid = conversationId
+    if (cid === null || olderFetchInFlight.current) return
+    const buf = useAgent.getState().messagesByConv[String(cid)] ?? []
+    // Cursor = the oldest PERSISTED row id in the window (`db<row id>`);
+    // a fold marker or live row at the head is skipped.
+    let cursor: number | null = null
+    for (let i = buf.length - 1; i >= 0; i--) {
+      const m = buf[i]
+      if (m.id.startsWith('db')) {
+        const n = Number(m.id.slice(2))
+        if (Number.isFinite(n)) cursor = n
+        break
+      }
+    }
+    if (cursor === null) {
+      // Nothing persisted in the buffer yet (or only live rows): the
+      // window state is unknown — mark exhausted, never spin.
+      prependHistory(cid, [], false)
+      return
+    }
+    olderFetchInFlight.current = true
+    setLoadingOlder(true)
+    const el = transcriptRef.current
+    pinRef.current = el ? { scrollTop: el.scrollTop, height: el.scrollHeight } : null
+    getMessagePage(cid, TRANSCRIPT_PAGE, cursor)
+      .then((rows) => {
+        // #1455: a page that comes back SHORT of the page size means the
+        // oldest row was reached - the window is exhausted (no more pages
+        // server-side). A full page keeps the mark armed.
+        prependHistory(cid, rows, rows.length === TRANSCRIPT_PAGE)
+      })
+      .catch(() => {
+        // A failed page fetch leaves the mark armed (the reader can retry
+        // by scrolling again); the indicator clears either way.
+      })
+      .finally(() => {
+        olderFetchInFlight.current = false
+        setLoadingOlder(false)
+      })
+  }, [conversationId, prependHistory, transcriptRef])
+  // The pin: after the prepended rows render, shift scrollTop by the added
+  // height so the anchored row stays under the reader's eyes.
+  useLayoutEffect(() => {
+    const pin = pinRef.current
+    const el = transcriptRef.current
+    if (!pin || !el) return
+    pinRef.current = null
+    el.scrollTop = pin.scrollTop + (el.scrollHeight - pin.height)
+  }, [messages])
+  const onTranscriptScrollWithOlder = useCallback(
+    () => {
+      onTranscriptScroll()
+      const el = transcriptRef.current
+      if (!hasMore || loadingOlder || !el) return
+      // Within ~1 viewport of the top: fetch the next older page.
+      if (el.scrollTop <= el.clientHeight) fetchOlder()
+    },
+    [onTranscriptScroll, transcriptRef, hasMore, loadingOlder, fetchOlder],
+  )
   const streaming = status === 'thinking' || status === 'running-tool'
   // #201/#276: right-click on an active transcript selection -> ONE custom
   // menu AT THE CURSOR with Copy + "Search on Google". When there is a
@@ -10323,7 +10450,7 @@ export function ChatPanel() {  const conversationId = useAgent((s) => s.conversa
           (session c7914de2) — rendered by Composer now. */}
       <div
         ref={transcriptRef}
-        onScroll={onTranscriptScroll}
+        onScroll={onTranscriptScrollWithOlder}
         onContextMenu={onTranscriptContextMenu}
         className="min-w-0 flex-1 space-y-4 overflow-y-auto p-4"
       >
@@ -10408,6 +10535,13 @@ export function ChatPanel() {  const conversationId = useAgent((s) => s.conversa
             <p className="mt-5 text-[11px] text-zinc-600">
               Tool calls stream live as chips, then collapse to an expandable trace.
             </p>
+          </div>
+        )}
+        {/* #1455: the scroll-up loading indicator — the next older page is
+            in flight. Sits above the newest rows (the window's head). */}
+        {loadingOlder && (
+          <div className="py-1 text-center text-[11px] text-zinc-500" role="status">
+            loading older messages…
           </div>
         )}
         {/* #892: the inline goal card is gone — the goal surface is the
@@ -12018,7 +12152,9 @@ export function Composer({
         // the fold marker survives only if the row read succeeds
       }
       if (optsCancelled?.()) return false
-      const rows = await getMessages(cid)
+      // #1455: tail-only - the terminal rows the settle reconciles are
+      // the newest rows; a windowed buffer stays windowed across it.
+      const rows = await getMessagePage(cid, TRANSCRIPT_PAGE)
       if (optsCancelled?.()) return false
       // #1229 review round 5: `releaseProtected` is the documented
       // escape for the live-ownership guard (store.ts): the send's
@@ -12029,6 +12165,7 @@ export function Composer({
         preserveIds: useAgent.getState().mirroredAssistantIds,
         releaseProtected: true,
         ...(compactionMeta ? { compaction: compactionMeta } : {}),
+        ...(useAgent.getState().hasMoreByConv[String(cid)] ? { windowed: true } : {}),
       })
       // #1229 review round 16 (CodeRabbit, components.tsx:10738): the
       // custody record SURVIVES the run's retirement, so a handoff

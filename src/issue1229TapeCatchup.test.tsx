@@ -14,7 +14,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react'
 import { useAgent, tapeQuestionAction, type ChatMessage } from './store'
-import { getAgentTape, getMessages } from './api'
+import { getAgentTape, getMessages, getMessagePage } from './api'
 import { ChatPanel, drainTapeEvents } from './components'
 import { hubDeliverForTests, hubResetForTests } from './runHub'
 
@@ -24,6 +24,9 @@ vi.mock('./api', async (importOriginal) => {
     ...actual,
     getAgentTape: vi.fn(),
     getMessages: vi.fn(),
+    // #1455: the tail-only read the components use; the terminal
+    // catch-up's row assertions program this mock like getMessages.
+    getMessagePage: vi.fn(),
     getConfig: vi.fn(async () => ({})),
     getContext: vi.fn(async () => ({ context_tokens: null, context_window: null, context_model: null })),
     getGitInfo: vi.fn(async () => ({ info: {} })),
@@ -100,7 +103,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     hubResetForTests()
     vi.useRealTimers()
     vi.mocked(getAgentTape).mockReset()
-    vi.mocked(getMessages).mockReset()
+    vi.mocked(getMessagePage).mockReset()
   })
 
   it('hydrates a missed ask_user card from the tape snapshot while the run is live', async () => {
@@ -148,7 +151,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
       events: [],
       outcome: { type: 'done' },
     })
-    vi.mocked(getMessages).mockResolvedValue(TERMINAL_ROWS as never)
+    vi.mocked(getMessagePage).mockResolvedValue(TERMINAL_ROWS as never)
     await until(() => useAgent.getState().statusByConv['9'] === 'idle', 8000)
   }, 30000)
 
@@ -234,7 +237,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
       outcome: { type: 'done' },
       pending_question: null,
     }))
-    vi.mocked(getMessages).mockResolvedValue(TERMINAL_ROWS as never)
+    vi.mocked(getMessagePage).mockResolvedValue(TERMINAL_ROWS as never)
 
     const box = document.querySelector('[role="textbox"]') as HTMLElement
     await typeIntoComposer(box, 'do the thing')
@@ -380,7 +383,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
       outcome: { type: 'done' },
       pending_question: null,
     }))
-    vi.mocked(getMessages).mockResolvedValue(TERMINAL_ROWS as never)
+    vi.mocked(getMessagePage).mockResolvedValue(TERMINAL_ROWS as never)
     // #1229 review round 16 (CodeRabbit minor): the click must land
     // on an ENABLED button - the first send's cleanup (its stalled
     // terminal catch-up, now settleable against the mocks above)
@@ -478,7 +481,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     // retries) through the late-frame delivery - the send is still in
     // flight, its listener still registered. The third attempt lands
     // the rows and settles the wait.
-    vi.mocked(getMessages)
+    vi.mocked(getMessagePage)
       .mockRejectedValueOnce(new Error('history fetch down'))
       .mockRejectedValueOnce(new Error('history fetch down'))
       .mockRejectedValueOnce(new Error('history fetch down'))
@@ -636,10 +639,10 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     // and the reconcile failed silently while the status pin passed
     // (done had already set idle). Recovery completion, not just the
     // terminal status, is the contract.
-    vi.mocked(getMessages).mockResolvedValue(TERMINAL_ROWS as never)
+    vi.mocked(getMessagePage).mockResolvedValue(TERMINAL_ROWS as never)
     // The first getMessages FAILS (the rows never land); the retry
     // succeeds.
-    vi.mocked(getMessages)
+    vi.mocked(getMessagePage)
       .mockRejectedValueOnce(new Error('history fetch down'))
       .mockResolvedValue(TERMINAL_ROWS as never)
 
@@ -664,7 +667,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
       const msgs = useAgent.getState().messagesByConv['9'] ?? []
       return msgs.some((m) => m.content === 'terminal text')
     }, 12000)
-    expect(vi.mocked(getMessages).mock.calls.length).toBeGreaterThanOrEqual(2)
+    expect(vi.mocked(getMessagePage).mock.calls.length).toBeGreaterThanOrEqual(2)
   }, 30000)
 
   // #1229 review round 12 (bot follow-up, repeated failure): the
@@ -697,7 +700,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
         pending_question: null,
       }
     })
-    vi.mocked(getMessages).mockResolvedValue(TERMINAL_ROWS as never)
+    vi.mocked(getMessagePage).mockResolvedValue(TERMINAL_ROWS as never)
 
     const box = document.querySelector('[role="textbox"]') as HTMLElement
     await typeIntoComposer(box, 'do the thing')
@@ -747,7 +750,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
       outcome: { type: 'done' },
       pending_question: null,
     })
-    vi.mocked(getMessages).mockResolvedValue(TERMINAL_ROWS as never)
+    vi.mocked(getMessagePage).mockResolvedValue(TERMINAL_ROWS as never)
     const box = document.querySelector('[role="textbox"]') as HTMLElement
     await typeIntoComposer(box, 'do the thing')
     fireEvent.keyDown(box, { key: 'Enter' })
@@ -881,7 +884,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     // The settle path reloads the persisted transcript BEFORE the
     // custody install - an unmocked history read throws and the
     // reconcile never reaches the handoff lane.
-    vi.mocked(getMessages).mockResolvedValue(TERMINAL_ROWS as never)
+    vi.mocked(getMessagePage).mockResolvedValue(TERMINAL_ROWS as never)
 
     const box = document.querySelector('[role="textbox"]') as HTMLElement
     await typeIntoComposer(box, 'do the thing')
@@ -960,7 +963,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
       pending_question: null,
       pending_gate: null,
     } as never)
-    vi.mocked(getMessages).mockResolvedValue(TERMINAL_ROWS as never)
+    vi.mocked(getMessagePage).mockResolvedValue(TERMINAL_ROWS as never)
     await until(() => useAgent.getState().statusByConv['9'] === 'idle', 8000)
     await until(() => useAgent.getState().pendingApprovals['9'] === undefined, 8000)
     expect(useAgent.getState().pendingApprovals['9']).toBeUndefined()
@@ -980,7 +983,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
       events: [{ type: 'error', message: 'provider exploded mid-run', fatal: true, tape_seq: 1 } as never],
       outcome: { type: 'error', message: 'provider exploded mid-run' },
     } as never)
-    vi.mocked(getMessages).mockResolvedValue(TERMINAL_ROWS as never)
+    vi.mocked(getMessagePage).mockResolvedValue(TERMINAL_ROWS as never)
 
     const box = document.querySelector('[role="textbox"]') as HTMLElement
     await typeIntoComposer(box, 'do the thing')
@@ -1006,7 +1009,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     // The reconcile's reads hang FOREVER: the terminal catch-up can
     // never settle on its own.
     vi.mocked(getAgentTape).mockImplementation(() => new Promise(() => {}))
-    vi.mocked(getMessages).mockImplementation(() => new Promise(() => {}))
+    vi.mocked(getMessagePage).mockImplementation(() => new Promise(() => {}))
 
     const box = document.querySelector('[role="textbox"]') as HTMLElement
     await typeIntoComposer(box, 'do the thing')
@@ -1107,7 +1110,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
       events: [],
       outcome: { type: 'done' },
     } as never)
-    vi.mocked(getMessages).mockResolvedValue(TERMINAL_ROWS as never)
+    vi.mocked(getMessagePage).mockResolvedValue(TERMINAL_ROWS as never)
     await until(() => useAgent.getState().statusByConv['9'] === 'idle', 8000)
     // Re-check once the run has SETTLED: the terminal retire (#1245,
     // the terminal branch's post-drain question-lane clear) retires the
@@ -1233,7 +1236,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
       events: [],
       outcome: { type: 'done' },
     } as never)
-    vi.mocked(getMessages).mockResolvedValue(TERMINAL_ROWS as never)
+    vi.mocked(getMessagePage).mockResolvedValue(TERMINAL_ROWS as never)
     await until(() => useAgent.getState().statusByConv['9'] === 'idle', 8000)
   }, 30000)
 
@@ -1304,7 +1307,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     // events already drained), so nothing the drain syncs clears the
     // lane - the settle's post-drain question-lane clear must retire
     // the card. The poll's cadence fires the second read after 5s.
-    vi.mocked(getMessages).mockResolvedValue(TERMINAL_ROWS as never)
+    vi.mocked(getMessagePage).mockResolvedValue(TERMINAL_ROWS as never)
     vi.advanceTimersByTime(5100)
     await until(() => vi.mocked(getAgentTape).mock.calls.length >= 2, 8000)
     await act(async () => {
@@ -1345,7 +1348,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
         }) as never,
     )
     const msgReleases: Array<(v: unknown) => void> = []
-    vi.mocked(getMessages).mockImplementation(
+    vi.mocked(getMessagePage).mockImplementation(
       () =>
         new Promise((resolve) => {
           msgReleases.push(resolve)
@@ -1380,7 +1383,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     // LIVE by conversation while they are in flight (the live-frame
     // equivalent: another client admitted a new run and its card is
     // installed with a DIFFERENT callId).
-    await until(() => vi.mocked(getMessages).mock.calls.length >= 1, 8000)
+    await until(() => vi.mocked(getMessagePage).mock.calls.length >= 1, 8000)
     act(() => {
       useAgent.getState().setPendingQuestion({
         callId: 'successor-1',

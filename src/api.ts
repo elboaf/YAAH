@@ -304,6 +304,18 @@ export interface StoredMessage {
 export const getMessages = (id: number) =>
   api<StoredMessage[]>(`/api/conversations/${id}/messages`)
 
+/** #1455: one page of the newest transcript rows. ``before`` is the
+ *  scroll-up cursor (the oldest row id currently in the buffer): the
+ *  response holds the newest ``limit`` rows strictly older than it,
+ *  ascending. Param-less ``getMessages`` stays the full-transcript read
+ *  (export, search, remote sync untouched). */
+export const getMessagePage = (id: number, limit: number, before?: number | null) => {
+  const qs = new URLSearchParams()
+  qs.set("limit", String(limit))
+  if (before !== null && before !== undefined) qs.set("before_id", String(before))
+  return api<StoredMessage[]>(`/api/conversations/${id}/messages?${qs.toString()}`)
+}
+
 /** URL for a stored image (rel path under the backend's image store:
  * backend/data/images in dev, ~/.yaah/images in packaged builds). */
 export const imageUrl = (rel: string) =>
