@@ -163,7 +163,7 @@ def _translate_tools(names: list[str]) -> list[str]:
 # Tool sets for the built-ins. Sub-agents never get ask_user (they cannot
 # block on the user) or spawn_agent (no nesting).
 _ALWAYS_EXCLUDED = {
-    "ask_user", "spawn_agent", "search_conversation_history",
+    "ask_user", "ask_round", "spawn_agent", "search_conversation_history",
     # Image generation is a main-chat capability: the parent generates and
     # hands files down, keeping one generation queue on the sd-server.
     "generate_image",

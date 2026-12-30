@@ -541,6 +541,17 @@ HELP_DOCS: dict = {
         "text. Never use it to ask for facts you can look up with "
         "tools (file contents, command output, web pages)."
     ),
+    "ask_round": (
+        "Blocks the turn ONCE for a whole round of questions: every "
+        "question renders on one card, each pre-filled with your "
+        "`recommended` answer, and one approve submits all of them. "
+        "The tool result is an array of {question, answer, changed} "
+        "rows - `changed` is true when the user's answer differs from "
+        "your recommendation, so you know they deliberated. Use it for "
+        "several questions askable now (a grilling frontier round); "
+        "keep one ask_user call for a single decision. Never use it "
+        "for facts you can look up yourself with tools."
+    ),
     "read_file": (
         "Returns JSON with content, truncated and total_lines. When "
         "truncated is true, page with start_line/end_line rather than "
@@ -1120,6 +1131,72 @@ TOOLS_SCHEMA += [
                     },
                 },
                 "required": ["question", "options"],
+            },
+        },
+    },
+    {
+        # Issue #1456 (ez-grill, Variation C): a whole grilling round is
+        # ONE call - N questions in, one tool result with N answers out.
+        # ask_user stays untouched for every single-question flow.
+        "type": "function",
+        "function": {
+            "name": "ask_round",
+            "description": (
+                "Put a whole round of related questions to the user at once "
+                "and wait - the user sees one card with every question, each "
+                "pre-filled with your recommendation, and one approve "
+                "submits all answers. Use it when you have several questions "
+                "that can be asked NOW (a grilling frontier round); keep one "
+                "ask_user call for a single decision. Never use it for facts "
+                "you can look up yourself with tools."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "questions": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "question": {
+                                    "type": "string",
+                                    "description": "One short plain-text question sentence",
+                                },
+                                "options": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "label": {"type": "string"},
+                                            "description": {
+                                                "type": "string",
+                                                "description": "What this choice means / its trade-offs",
+                                            },
+                                        },
+                                        "required": ["label"],
+                                    },
+                                    "description": "2-4 concrete answer options",
+                                },
+                                "recommended": {
+                                    "type": "string",
+                                    "description": (
+                                        "Your recommended answer: an option's "
+                                        "label (or its index as a string)."
+                                    ),
+                                },
+                            },
+                            "required": ["question", "options", "recommended"],
+                        },
+                        "description": "The round's questions (2-8)",
+                        # #1456 review: encode the advertised count in the
+                        # schema too. The runtime guard (loop.py) still has
+                        # the last word - it rejects a round whose USABLE
+                        # question count is zero regardless of these bounds.
+                        "minItems": 2,
+                        "maxItems": 8,
+                    },
+                },
+                "required": ["questions"],
             },
         },
     },

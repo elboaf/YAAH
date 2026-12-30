@@ -84,6 +84,11 @@
       "sha256": "c0add842fd95e8c286d64988f1e4a817e24e417fea2bf301c869e47fca5b4ce1"
     },
     {
+      "name": "ask_round",
+      "bytes": 1223,
+      "sha256": "7420d3176f4166bda3f6126262eb905a265f163c9affae6a8914f7b5e8ff1b53"
+    },
+    {
       "name": "read_file",
       "bytes": 663,
       "sha256": "6504d95710a15095b77772d3257e0fd717fe8b643341f2d3f224e53c61396298"
