@@ -405,8 +405,8 @@ describe('RunHubMirror (#1182)', () => {
     })
     const msgs = useAgent.getState().messagesByConv['42'] ?? []
     const row = msgs.find((m) => m.role === 'user')
-    expect(row.content).toContain('schema changed')
-    expect(row.meta.peer_note.sender_name).toBe('chat A')
+    expect(row?.content).toContain('schema changed')
+    expect(row?.meta?.peer_note?.sender_name).toBe('chat A')
     // A plain (non-peer) injection carries no row on the mirror: the
     // queued-echo promotion is the initiating client's path.
     const before = msgs.length
