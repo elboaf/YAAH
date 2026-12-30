@@ -303,6 +303,37 @@ describe('round dictate-before-approve (#1456 review round 2)', () => {
     expect(resolveRoundHit('Test — the harness? — Myself', rows)).toEqual({ row: 0, label: 'Myself' })
   })
 
+  // #1456 review round 5: an ordinal ("the fourth one") names a POSITION
+  // across the flattened pairs. When rows repeat question text AND labels,
+  // matching the pair by TEXT collapsed repeats onto the first occurrence
+  // and routed the ordinal to the wrong row.
+  it('resolveRoundHit: an ordinal routes by matched position, not by repeated text', () => {
+    const rows = [
+      { question: 'Yes or No?', options: [{ label: 'Yes' }, { label: 'No' }] },
+      { question: 'Yes or No?', options: [{ label: 'Yes' }, { label: 'No' }] },
+    ]
+    // "the fourth one" = position 3 of [Yes, No, Yes, No] = row 1's "No".
+    // The pair text "Yes or No? — No" also matches row 0's second option,
+    // so only the matched position separates them.
+    expect(resolveRoundHit('the fourth one', rows)).toEqual({ row: 1, label: 'No' })
+    expect(resolveRoundHit('the second one', rows)).toEqual({ row: 0, label: 'No' })
+  })
+
+  // #1456 review round 5: ordinal positions span rows of DIFFERENT option
+  // counts - position arithmetic on a pair index would miscount rows; the
+  // counted position must map through each row's own option list.
+  it('resolveRoundHit: an ordinal spans rows with different option counts', () => {
+    const rows = [
+      { question: 'Where does it run?', options: [{ label: 'VM harness' }, { label: 'Myself' }, { label: 'Both' }] },
+      { question: 'Commit directly?', options: [{ label: 'Yes' }, { label: 'No' }] },
+    ]
+    // position 3 = row 1's first option ("Yes"); a flat pos/2 map would
+    // say row 1 only by luck here - pos 2 would be row 0's "Both", pos 3
+    // must be row 1's "Yes" through the row's own option list.
+    expect(resolveRoundHit('the fourth one', rows)).toEqual({ row: 1, label: 'Yes' })
+    expect(resolveRoundHit('the third one', rows)).toEqual({ row: 0, label: 'Both' })
+  })
+
   it('a shared bare label ("No") reports applied=false: no pick, no approve, and the card explains', async () => {
     setup()
     render(<AskRoundCard pending={SHARED} />)

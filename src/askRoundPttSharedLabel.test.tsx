@@ -6,7 +6,7 @@
 //
 // Run: npx vitest run src/askRoundPttSharedLabel.test.tsx
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, render, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, waitFor } from '@testing-library/react'
 
 let submittedBody: string | undefined
 
@@ -28,6 +28,7 @@ vi.mock('./api', async (importOriginal) => {
 import { ChatPanel } from './components'
 import { useAgent } from './store'
 import { transcribeAudio } from './api'
+import { typeIntoComposer } from './composer/testUtils'
 
 const ROUND = {
   callId: 'r-ptt',
@@ -54,6 +55,12 @@ async function until(pred: () => boolean, ms = 3000): Promise<void> {
     if (Date.now() - t0 > ms) throw new Error('until(): condition not met')
     await new Promise((r) => setTimeout(r, 4))
   }
+}
+
+/** The composer editor root: Lexical renders a contentEditable div
+ *  ([role="textbox"]), not a <textarea> - see composer/testUtils.ts. */
+function composerBox(): HTMLElement {
+  return document.querySelector('[role="textbox"]') as unknown as HTMLElement
 }
 
 describe('#1456 round 3: PTT routes a shared label to the paired row', () => {
@@ -119,5 +126,42 @@ describe('#1456 round 3: PTT routes a shared label to the paired row', () => {
       { question: 'Commit directly?', answer: 'Yes', changed: false },
       { question: 'Push after commit?', answer: 'No', changed: true },
     ])
+  })
+
+  // #1456 review round 5: the bot asked for a REAL composer-Enter test -
+  // not an event dispatched straight at the card, but the composer's own
+  // Enter path against a shared bare label. Rows carry NO recommendations
+  // (picks start null), so the only way a submission can happen at all is
+  // the handshake wrongly approving after an ambiguous dictation.
+  it('an ambiguous bare "No" typed in the composer and pressed Enter submits nothing', async () => {
+    const SHARED_NO_REC = {
+      ...ROUND,
+      callId: 'r-ambiguous',
+      round: ROUND.round.map(({ recommended: _rec, ...q }) => q),
+    }
+    useAgent.setState({
+      pendingQuestions: { '7': SHARED_NO_REC },
+    })
+
+    render(<ChatPanel />)
+    await waitFor(() => expect(composerBox()).toBeTruthy())
+
+    // Drive the composer the way a user does: type the bare shared label,
+    // then press Enter (the composer's real key handler dispatches
+    // yaah-round-dictate and only approves after the card reports applied).
+    const box = composerBox()
+    await typeIntoComposer(box, 'No')
+    fireEvent.keyDown(box, { key: 'Enter' })
+
+    // The card reports the shared label ambiguous: wait past the
+    // handshake's approve macrotask, then a settle window - nothing may
+    // reach the answer endpoint.
+    await waitFor(() =>
+      expect(document.body.textContent).toContain('answers more than one question'),
+    )
+    await new Promise((r) => setTimeout(r, 50))
+    expect(submittedBody).toBeUndefined()
+    // No pick was staged either: the badge only appears on a swap.
+    expect(document.body.textContent).not.toContain('picked')
   })
 })

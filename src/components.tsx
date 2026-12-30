@@ -386,7 +386,14 @@ export function parseRoundPair(s: string): { row: number; label: string } | null
  *  - the bare pass ("Myself"): pins the row only when the label is unique
  *    across the round - a shared label is ambiguous and resolves to null.
  *  Returns null when the transcript is not a clean pick; the caller
- *  decides between staging it as free text or refusing to approve. */
+ *  decides between staging it as free text or refusing to approve.
+ *
+ *  #1456 review round 5: an ORDINAL transcript ("the fourth one") names a
+ *  POSITION across the round's flattened (question, label) pairs, not a
+ *  label text. matchOptionLabel returns only label TEXT, which collapses
+ *  repeated labels onto their first occurrence - so the ordinal is
+ *  resolved from the transcript directly, never by re-finding the matched
+ *  label text. */
 export function resolveRoundHit(
   text: string,
   rows: Array<{ question: string; options: Array<{ label: string; description?: string }> }>,
@@ -400,6 +407,35 @@ export function resolveRoundHit(
     const sep = prefixed.lastIndexOf(' — ')
     const qPrefix = prefixed.slice(0, sep)
     const label = prefixed.slice(sep + 3)
+    // #1456 review round 5: an ordinal ("the fourth one") names a POSITION
+    // across the round's flattened (question, label) pairs, not a label
+    // text - and matchOptionLabel only returns label TEXT, which collapses
+    // repeated labels onto their first occurrence (findIndex), routing the
+    // counted position to the wrong row. The position is resolved directly
+    // from the transcript here; the row identity is exact.
+    const tOrd = text.trim().toLowerCase().replace(/[.!?,:;]+$/g, '').replace(/\s+$/, '').trim()
+    const mOrdinal = tOrd.match(/^(?:the\s+)?(first|second|third|fourth|fifth|sixth)(?:\s+one)?$/)
+    if (mOrdinal) {
+      const ordinals = ['first', 'second', 'third', 'fourth', 'fifth', 'sixth']
+      const pos = ordinals.indexOf(mOrdinal[1])
+      if (pos >= 0 && pos < allLabels.length) {
+        // Map the counted position to its row through each row's OWN
+        // option count (rows may carry different option counts - a flat
+        // pos/2 would miscount).
+        let row = -1
+        let acc = 0
+        for (let i = 0; i < rows.length; i++) {
+          acc += rows[i].options.length
+          if (pos < acc) { row = i; break }
+        }
+        if (row >= 0) {
+          // Recover the label half from the counted pair (a label may
+          // itself contain the em-dash separator).
+          return { row, label: allLabels[pos].slice(allLabels[pos].indexOf(' — ') + 3) }
+        }
+      }
+    }
+    // Non-ordinal: the pair's row identity by text.
     const idx = rows.findIndex(
       (q) => q.question === qPrefix && q.options.some((o) => o.label === label),
     )
