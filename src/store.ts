@@ -468,7 +468,12 @@ interface AgentState {
   agents: ScheduledAgent[]
   /** conversation id (string key) -> agent id, for agent-chat composer gating. */
   agentChatByConv: Record<string, string>
-  refreshAgents: () => Promise<void>
+  /** Reports success/failure to the caller (#1460 review): the delete
+   *  dialog must not treat a failed lookup as 'no pinned agent'. */
+  refreshAgents: () => Promise<boolean>
+  /** True while the last /api/agents load failed - the delete dialog
+   *  refuses an agent-chat delete until the lookup succeeds (#1460). */
+  agentsLoadFailed: boolean
   /** Per-agent last_finished_at already toasted, so the poller fires once. */
   agentsToastedThrough: Record<string, string>
   setAgentsToastedThrough: (agentId: string, iso: string) => void
@@ -1270,11 +1275,17 @@ export const useAgent = create<AgentState>((set, get) => ({
       const { agents } = await listAgents()
       const byConv: Record<string, string> = {}
       for (const a of agents) byConv[String(a.conversation_id)] = a.id
-      useAgent.setState({ agents, agentChatByConv: byConv })
+      useAgent.setState({ agents, agentChatByConv: byConv, agentsLoadFailed: false })
+      return true
     } catch {
-      /* transient backend hiccup — the poller retries */
+      // #1460 review: report the failure - the poller keeps retrying, but
+      // callers with a destructive decision (the delete dialog) must not
+      // read a failed lookup as 'no pinned agent'.
+      useAgent.setState({ agentsLoadFailed: true })
+      return false
     }
   },
+  agentsLoadFailed: false,
   agentsToastedThrough: {},
   setAgentsToastedThrough: (agentId, iso) =>
     set((s) => ({ agentsToastedThrough: { ...s.agentsToastedThrough, [agentId]: iso } })),

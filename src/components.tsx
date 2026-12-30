@@ -2927,12 +2927,19 @@ export function ConfirmDialog({
   title,
   body,
   confirmLabel = 'Delete',
+  confirmDisabled = false,
+  confirmHint,
   onConfirm,
   onCancel,
 }: {
   title: string
   body: string
   confirmLabel?: string
+  /** #1460 review: a destructive action whose precondition is not yet met
+   *  (e.g. the pinned agent's name is still loading) cannot run. */
+  confirmDisabled?: boolean
+  /** Why the confirm is disabled - shown above the buttons. */
+  confirmHint?: string
   onConfirm: () => void
   onCancel: () => void
 }) {
@@ -2941,6 +2948,9 @@ export function ConfirmDialog({
       <div className="p-4">
         <h2 className="mb-1 text-sm font-semibold text-zinc-100">{title}</h2>
         <p className="mb-4 break-words text-xs leading-relaxed text-zinc-400">{body}</p>
+        {confirmHint && (
+          <p className="mb-3 break-words text-xs leading-relaxed text-amber-300">{confirmHint}</p>
+        )}
         <div className="flex justify-end gap-2">
           <button
             // autoFocus lands on Cancel, never on the destructive button:
@@ -2953,7 +2963,8 @@ export function ConfirmDialog({
             Cancel
           </button>
           <button
-            className="rounded border border-red-700 px-3 py-1.5 text-xs text-red-300 hover:bg-red-950"
+            className="rounded border border-red-700 px-3 py-1.5 text-xs text-red-300 hover:bg-red-950 disabled:opacity-40 disabled:hover:bg-transparent"
+            disabled={confirmDisabled}
             onClick={onConfirm}
           >
             {confirmLabel}
@@ -5033,7 +5044,14 @@ export function ConversationList({
   const [extra, setExtra] = useState<Record<string, number>>({})
   const [notice, setNotice] = useState<{ title: string; message: string } | null>(null)
   const [sysTarget, setSysTarget] = useState<{ id: number; title: string } | null>(null)
-  const [deleteTarget, setDeleteTarget] = useState<{ id: number; title: string } | null>(null)
+  // #1460 review: the target carries the row's own chat_type, and the
+  // dialog's agent-lookup status ('loading' until the pre-delete refresh
+  // settles, 'failed' when /api/agents refuses) - an agent chat's Delete
+  // cannot run until the pinned agent's name is known.
+  const [deleteTarget, setDeleteTarget] = useState<
+    { id: number; title: string; isAgent: boolean } | null
+  >(null)
+  const [deleteAgentLookup, setDeleteAgentLookup] = useState<'loading' | 'ok' | 'failed'>('ok')
   // Move chat (issue #8): the row being relocated — the picker dialog reads
   // the workspace registry and POSTs /move, then this list refreshes.
   const [moveTarget, setMoveTarget] = useState<{ id: number; title: string; workspace: string | null } | null>(null)
@@ -5288,7 +5306,19 @@ export function ConversationList({
         )
       }
       onSys={() => setSysTarget({ id: c.id, title: c.title })}
-      onDelete={() => setDeleteTarget({ id: c.id, title: c.title })}
+      onDelete={() => {
+        // #1460 review: agent chats gate their confirm on the pinned
+        // agent's name - open the dialog, then re-refresh the agent list
+        // so a newly created agent (or a failed lookup) is caught before
+        // Delete can run.
+        setDeleteTarget({ id: c.id, title: c.title, isAgent })
+        if (isAgent) {
+          setDeleteAgentLookup('loading')
+          void refreshAgents().then((ok) =>
+            setDeleteAgentLookup(ok ? 'ok' : 'failed'),
+          )
+        }
+      }}
       onMove={
         isAgent
           ? undefined
@@ -5541,6 +5571,20 @@ export function ConversationList({
               ? ` This chat is the pinned agent "${agentByConv.get(deleteTarget.id)!.name}" - deleting it deletes the agent too.`
               : ''
           }`}
+          // #1460 review: on an agent chat, Delete stays disabled until the
+          // pre-delete lookup succeeded AND the pinned agent is named -
+          // a failed /api/agents read must not look like "no pinned agent".
+          confirmDisabled={
+            deleteTarget.isAgent &&
+            (deleteAgentLookup !== 'ok' || !agentByConv.get(deleteTarget.id))
+          }
+          confirmHint={
+            deleteTarget.isAgent && deleteAgentLookup !== 'ok'
+              ? deleteAgentLookup === 'loading'
+                ? 'Checking the pinned agent - please wait a moment.'
+                : 'Could not load the agent list. Close this dialog and retry once the connection is back.'
+              : undefined
+          }
           onCancel={() => setDeleteTarget(null)}
           onConfirm={() => {
             deleteConversation(deleteTarget.id)
