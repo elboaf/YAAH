@@ -8,15 +8,18 @@ export function useVoiceAnswer(
   event: string,
   callId: string,
   submitting: boolean,
-  onAnswer: (answer: string, detail?: { roundIdx?: number }) => void
+  onAnswer: (answer: string) => void
 ) {
   useEffect(() => {
     const onVoiceAnswer = (e: Event) => {
-      const d = ((e as CustomEvent<{ callId: string; answer: string; roundIdx?: number }>).detail ?? {}) as {
-        callId?: string; answer?: string; roundIdx?: number
+      // #1456 review round 3: the round router carries the matched
+      // PAIR inside the answer string ("question — label"); the old
+      // roundIdx detail is gone - the card resolves the pair directly.
+      const d = ((e as CustomEvent<{ callId: string; answer: string }>).detail ?? {}) as {
+        callId?: string; answer?: string
       }
       if (d.callId !== callId || !d.answer || submitting) return
-      onAnswer(d.answer, { roundIdx: d.roundIdx })
+      onAnswer(d.answer)
     }
     window.addEventListener(event, onVoiceAnswer)
     return () => window.removeEventListener(event, onVoiceAnswer)

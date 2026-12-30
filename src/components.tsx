@@ -545,24 +545,23 @@ export function AskRoundCard({ pending, remote }: { pending: PendingQuestion; re
   // same shape the PTT router dispatches); a transcript matching nothing
   // stages into the free text (same forgiving matcher as the
   // single-question card).
-  useVoiceAnswer('yaah-answer-ask', pending.callId, submitting, (ans, detail) => {
+  useVoiceAnswer('yaah-answer-ask', pending.callId, submitting, (ans) => {
     const allLabels = rows.flatMap((q) =>
       q.options.map((o) => `${q.question} — ${o.label}`),
     )
     const picked = matchOptionLabel(ans, allLabels)
-    if (typeof picked === 'string') {
-      const target = picked.includes(' — ') ? picked.split(' — ').slice(1).join(' — ') : picked
-      // #1456 review: when the router already resolved the row (PTT
-      // carries roundIdx), trust it - shared labels (Yes/No) must not
-      // collapse to the first matching row.
-      const byRouter = detail?.roundIdx
-      const idx = typeof byRouter === 'number' && byRouter >= 0 && byRouter < rows.length
-        ? byRouter
-        : rows.findIndex((q) => q.options.some((o) => o.label === target))
+    if (typeof picked === 'string' && picked.includes(' — ')) {
+      // #1456 review round 3: a prefixed hit carries its row identity -
+      // the prefix up to the FIRST em dash is the question, the rest is
+      // the label. Trust that pair: re-finding the row by bare label
+      // collapsed shared labels (Yes/No repeats) to the first row.
+      const sep = picked.indexOf(' — ')
+      const qPrefix = picked.slice(0, sep)
+      const label = picked.slice(sep + 3)
+      const idx = rows.findIndex((q) =>
+        q.question === qPrefix && q.options.some((o) => o.label === label),
+      )
       if (idx >= 0) {
-        const label = typeof byRouter === 'number'
-          ? (rows[idx].options.find((o) => o.label === target)?.label ?? target)
-          : rows[idx].options.find((o) => o.label === target)!.label
         setPicks((prev) => prev.map((p, i) => (i === idx ? label : p)))
         setOpenIdx(idx)
         return
@@ -585,30 +584,50 @@ export function AskRoundCard({ pending, remote }: { pending: PendingQuestion; re
     const allLabels = rows.flatMap((q) =>
       q.options.map((o) => `${q.question} — ${o.label}`),
     )
-    const picked = matchOptionLabel(text, allLabels)
-    // #1456 review: the router matches the PREFIXED labels ("question —
-    // label"), so its hit carries the question prefix - strip it here
-    // exactly like the voice lane does; otherwise a bare transcript
-    // ("Myself") never re-finds its row and the pick silently no-ops.
-    const target = typeof picked === 'string'
-      ? (picked.includes(' — ') ? picked.split(' — ').slice(1).join(' — ') : picked)
-      : null
-    if (target === null) return false
-    let idx = rows.findIndex((q) => q.options.some((o) => o.label === target))
-    if (idx < 0) {
-      // Nothing matched cleanly (an ordinal phrase like "second" resolves
-      // to a label the row map cannot re-find): stage it as question 1's
-      // custom answer instead of dropping it.
-      setCustomFor((prev) => new Map(prev).set(0, target))
-      setOpenIdx(0)
-      return true
+    // #1456 review round 3: match in two passes. The prefixed pass
+    // carries the row identity (question prefix up to the FIRST em dash
+    // + label) - a shared label on two rows pins the row exactly. The
+    // bare-label pass catches transcripts that say only the label
+    // ("Myself"), which the prefixed pass never matches; it pins the
+    // row only when the label is unique across the round.
+    const prefixed = matchOptionLabel(text, allLabels)
+    if (typeof prefixed === 'string' && prefixed.includes(' — ')) {
+      const sep = prefixed.indexOf(' — ')
+      const label = prefixed.slice(sep + 3)
+      const idx = rows.findIndex((q) =>
+        q.question === prefixed.slice(0, sep) && q.options.some((o) => o.label === label),
+      )
+      if (idx >= 0) {
+        setPicks((prev) => prev.map((p, i) => (i === idx ? label : p)))
+        setCustomFor((prev) => { const m = new Map(prev); m.delete(idx); return m })
+        setOpenIdx(idx)
+        return true
+      }
     }
-    setPicks((prev) => prev.map((p, i) => (i === idx ? target : p)))
-    // #1456 review: staging a custom transcript explicitly SELECTS its
-    // row - an unmatched-elsewhere transcript stays visible, and the
-    // approve no longer submits picks that ignore it.
-    setCustomFor((prev) => { const m = new Map(prev); m.delete(idx); return m })
-    setOpenIdx(idx)
+    const bare = matchOptionLabel(text, rows.flatMap((q) => q.options.map((o) => o.label)))
+    if (typeof bare === 'string') {
+      const hits = rows
+        .map((q, i) => (q.options.some((o) => o.label === bare) ? i : -1))
+        .filter((i) => i >= 0)
+      if (hits.length === 1) {
+        setPicks((prev) => prev.map((p, i) => (i === hits[0] ? bare : p)))
+        setCustomFor((prev) => { const m = new Map(prev); m.delete(hits[0]); return m })
+        setOpenIdx(hits[0])
+        return true
+      }
+    }
+    // Nothing matched cleanly (an ordinal phrase like "second" resolves
+    // to a label the row map cannot re-find, or a shared label is
+    // ambiguous): stage it as question 1's custom answer instead of
+    // dropping it.
+    const target = typeof prefixed === 'string'
+      ? (prefixed.includes(' — ') ? prefixed.slice(prefixed.indexOf(' — ') + 3) : prefixed)
+      : typeof bare === 'string' ? bare : null
+    if (target === null) return false
+    // Stage as question 1's custom draft: the transcript stays visible
+    // and the user can Set it on the right row.
+    setCustomFor((prev) => new Map(prev).set(0, target))
+    setOpenIdx(0)
     return true
   }
 
@@ -11731,22 +11750,13 @@ export function Composer({
             return
           }
           clearOrphanedDraftPin()
-          // #1456 review: carry the matched row's identity so the card
-          // never re-resolves a shared label (Yes/No repeats) back to
-          // the wrong question.
-          const rowIdx = typeof picked === 'string'
-            ? (() => {
-                const target = picked.includes(' — ')
-                  ? picked.split(' — ').slice(1).join(' — ')
-                  : picked
-                return q.round.findIndex((rq) =>
-                  rq.options.some((o) => o.label === target),
-                )
-              })()
-            : -1
+          // #1456 review round 3: carry the matched PAIR (question +
+          // label), not a bare label the card would re-find by row
+          // scan - a shared label (Yes/No repeats) collapsed to the
+          // first matching row. The card trusts the pair directly.
           window.dispatchEvent(
             new CustomEvent('yaah-answer-ask', {
-              detail: { callId: q.callId, answer: picked ?? text.trim(), roundIdx: rowIdx },
+              detail: { callId: q.callId, answer: picked ?? text.trim() },
             }),
           )
           return

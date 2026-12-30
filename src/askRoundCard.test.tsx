@@ -187,6 +187,75 @@ describe('round dictate-before-approve (#1456 review round 2)', () => {
     expect(screen.getByText('VM harness')).toBeTruthy()
   })
 
+  // #1456 review round 3: shared labels across rows. The router carries
+  // the matched PAIR (question — label); the card resolves the pair
+  // directly instead of re-finding the row by bare label.
+  const SHARED = {
+    callId: 'r2',
+    question: '',
+    options: [],
+    round: [
+      {
+        question: 'Commit directly?',
+        options: [{ label: 'Yes' }, { label: 'No' }],
+        recommended: 'Yes',
+      },
+      {
+        question: 'Push after commit?',
+        options: [{ label: 'Yes' }, { label: 'No' }],
+        recommended: 'Yes',
+      },
+    ],
+    convKey: '7',
+  }
+
+  it('a shared label routes to the row the router paired it with (card path)', async () => {
+    setup()
+    render(<AskRoundCard pending={SHARED} />)
+    // The router's prefixed hit names BOTH rows' labels - only the pair
+    // resolves which row was meant; a bare-label re-find would collapse
+    // to row 1.
+    const dictated = onceDictated()
+    window.dispatchEvent(new CustomEvent('yaah-round-dictate', {
+      detail: { callId: 'r2', text: 'Push after commit? — No', requestId: 10 },
+    }))
+    expect(await dictated).toBe(true)
+    // Wait for the applied render before approving - the approve
+    // listener re-subscribes with the fresh picks on that render.
+    await waitFor(() => expect(screen.getByText('picked')).toBeTruthy())
+    window.dispatchEvent(new CustomEvent('yaah-round-approve', { detail: { callId: 'r2' } }))
+    await waitFor(() => expect(fetchMock).toHaveBeenCalled())
+    const [, init] = fetchMock.mock.calls[0]
+    const payload = JSON.parse((init as RequestInit).body as string).answer
+    expect(JSON.parse(payload as string)).toEqual([
+      { question: 'Commit directly?', answer: 'Yes', changed: false },
+      { question: 'Push after commit?', answer: 'No', changed: true },
+    ])
+  })
+
+  it('a bare label ("Myself") through the composer Enter path applies to its row', async () => {
+    setup()
+    render(<AskRoundCard pending={ROUND} />)
+    // The composer's Enter dispatches the dictated text as-is (a bare
+    // transcript, no question prefix) and waits for the applied report
+    // before approving - the exact handshake the real composer wires.
+    const dictated = onceDictated()
+    window.dispatchEvent(new CustomEvent('yaah-round-dictate', {
+      detail: { callId: 'r1', text: 'Myself', requestId: 11 },
+    }))
+    expect(await dictated).toBe(true)
+    // The applied pick re-renders the row - wait for the badge.
+    await waitFor(() => expect(screen.getByText('picked')).toBeTruthy())
+    window.dispatchEvent(new CustomEvent('yaah-round-approve', { detail: { callId: 'r1' } }))
+    await waitFor(() => expect(fetchMock).toHaveBeenCalled())
+    const [, init] = fetchMock.mock.calls[0]
+    const payload = JSON.parse((init as RequestInit).body as string).answer
+    expect(JSON.parse(payload as string)).toEqual([
+      { question: 'Test on the VM harness?', answer: 'Myself', changed: true },
+      { question: 'Commit directly?', answer: 'No', changed: false },
+    ])
+  })
+
   it('an ordinal transcript ("the second one") lands on the labeled row, not a shared-label collapse', async () => {
     setup()
     render(<AskRoundCard pending={ROUND} />)
