@@ -1894,10 +1894,16 @@ def _peer_notes_at_claim_release(conversation_id: int) -> list[dict]:
 
 def _peer_note_header(sender_name: str, sender_id: int | None) -> str:
     """The one-line header naming the sender, shared by the queue text and
-    the follow-up prompt so both delivery shapes carry the same label."""
+    the follow-up prompt so both delivery shapes carry the same label.
+    Review round 5 (CodeRabbit): the name rides a conversation TITLE, so
+    line breaks and quote characters are stripped before formatting - a
+    title carrying a newline plus a header-like string must not forge a
+    second "[peer note from ...]" attribution line in the receiver's
+    text. The authoritative sender ID stays in the peer_note metadata."""
+    safe = " ".join(str(sender_name).split()).replace("'", "")
     if sender_id is None:
-        return f"[peer note from '{sender_name}']"
-    return f"[peer note from '{sender_name}' (conversation {sender_id})]"
+        return f"[peer note from '{safe}']"
+    return f"[peer note from '{safe}' (conversation {sender_id})]"
 
 
 async def _peer_sender_name(conversation_id: int | None) -> str:
