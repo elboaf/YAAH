@@ -4118,6 +4118,73 @@ def _clip_result_str(result, limit: int = MAX_TOOL_RESULT_CHARS) -> str:
     return json.dumps({"note": "output truncated", "head": s[:limit]})
 
 
+# #1469: the live-tail overflow prune. When the prompt overflows because
+# the CURRENT turn's own tool results filled the window (the tail-
+# dominant death shape - the AA loop runs memory-off and folds have
+# nothing to fold), the oldest tool results are replaced with a stub in
+# place: the assistant/tool pairing stays intact (only the content shrinks,
+# every tool_call_id keeps its answer), the full results stay persisted in
+# the database (review/export untouched), and the newest results are kept
+# whole. One estimator only (#1209's rule): the same chars/token measure
+# the fold budget uses.
+TOOL_RESULT_PRUNE_TARGET_CHARS = 4_000
+PRUNE_STUB_NOTE = (
+    "[pruned: older tool result replaced to fit the context window - "
+    "the full result is persisted in the conversation]"
+)
+
+
+def _prune_old_tool_results(
+    messages: list,
+    keep_chars: int = TOOL_RESULT_PRUNE_TARGET_CHARS,
+) -> int:
+    """Replace the OLDEST tool-result contents in `messages` with stubs
+    until the prompt's estimated size is at or under `keep_chars`.
+
+    Returns the number of results pruned (0 = nothing pruned). The
+    newest tool results stay whole; a result already at or under the
+    target is not stubbed. Image parts are dropped with the stub (the
+    full result, images included, is persisted). Callers must invalidate
+    any cached measurement afterwards - the prompt just changed size.
+    """
+    def _content_chars(c) -> int:
+        if isinstance(c, str):
+            return len(c)
+        if isinstance(c, list):
+            return sum(
+                len(str(p.get("text") or "")) for p in c if isinstance(p, dict)
+            )
+        return len(str(c or ""))
+
+    total = sum(
+        _content_chars(m.get("content")) + len(json.dumps(m.get("tool_calls") or []))
+        for m in messages
+    )
+    if total <= keep_chars:
+        return 0
+    pruned = 0
+    for m in messages:
+        if total <= keep_chars:
+            break
+        if m.get("role") != "tool":
+            continue
+        content = m.get("content")
+        chars = _content_chars(content)
+        if chars <= TOOL_RESULT_PRUNE_TARGET_CHARS:
+            continue
+        saved = chars - len(PRUNE_STUB_NOTE)
+        m["content"] = PRUNE_STUB_NOTE
+        total -= saved
+        pruned += 1
+    if pruned:
+        log.info(
+            "tail prune (#1469): stubbed %d older tool result(s), "
+            "prompt estimate now ~%d chars",
+            pruned, total,
+        )
+    return pruned
+
+
 def _image_part(data_url: str) -> dict:
     return {"type": "image_url", "image_url": {"url": data_url}}
 
@@ -6650,6 +6717,58 @@ async def _run_agent_claimed(
                             yield _ev
                         return
                     if not include_history:
+                        # #1469: memory off means folds have nothing to
+                        # fold, but the TAIL itself is prunable - the
+                        # overflow source in this mode is the turn's own
+                        # tool output. Stub the oldest live tool results
+                        # (full results stay persisted in the database) and
+                        # retry the step. Bounded by the same per-step/
+                        # per-turn counters the folds use: a prune that
+                        # cannot shrink the prompt (no tool results left,
+                        # or one result too large) falls through to the
+                        # memory-off settle below instead of looping.
+                        if (
+                            _reactive_folds_this_step >= 2
+                            or _reactive_folds_this_turn >= 3
+                        ):
+                            async for _ev in _settle_overflow_error(
+                                "turn stopped: the request exceeds the "
+                                "model's context window and the live-tail "
+                                "prune budget was exhausted (memory off).",
+                                "The request exceeds the model's context "
+                                "window and pruning this turn's older tool "
+                                "results could not free enough space. The "
+                                "turn was stopped.",
+                            ):
+                                yield _ev
+                            return
+                        _n_pruned = _prune_old_tool_results(messages)
+                        if _n_pruned:
+                            _reactive_folds_this_step += 1
+                            _reactive_folds_this_turn += 1
+                            # The prompt just changed size: no measurement
+                            # survives a mutation (the fold sites' rule).
+                            _last_measured = None
+                            _measured_row_count = 0
+                            yield _ndjson({
+                                "type": "note",
+                                "text": (
+                                    "Context overflow with memory off - "
+                                    f"{_n_pruned} older tool result(s) "
+                                    "pruned from context (full results "
+                                    "persisted), retrying."
+                                ),
+                            })
+                            log.info(
+                                "tail-prune retry: conv %s memory-off "
+                                "overflow (%s) - pruned %d result(s), "
+                                "retrying",
+                                conversation_id, e, _n_pruned,
+                            )
+                            attempt = 0
+                            continue
+                        # Nothing prunable: fall through to the memory-off
+                        # settle (the #1040 watermark ban still holds).
                         # Memory-off (fresh context): nothing to fold, and
                         # the #1040 rule forbids the watermark write in that
                         # mode. One step was too large for the window.
