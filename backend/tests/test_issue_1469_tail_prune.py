@@ -130,34 +130,49 @@ def _tool_contents(messages):
 
 
 def test_prune_stubs_oldest_first_and_keeps_pairing():
-    """Oldest results stub first; every tool_call_id keeps an answer
-    (the assistant/tool pairing is untouched); the newest stays whole."""
+    """Oldest results stub first; the newest round (oversized results
+    included) stays whole; the ordered result ids exactly match the
+    original assistant calls (review #1470: the fixture is validly
+    paired across rounds, and the assertion is an exact match - not a
+    nonempty check)."""
     big = "x" * 50_000
     messages = [
         {"role": "system", "content": "sys"},
         {"role": "user", "content": "go"},
+        # Round 1: two big results, both prunable.
         {"role": "assistant", "content": None, "tool_calls": [
             _tool_call("bash", {"cmd": "a"}, "c1")]},
         {"role": "tool", "tool_call_id": "c1", "content": big},
+        {"role": "assistant", "content": None, "tool_calls": [
+            _tool_call("bash", {"cmd": "b"}, "c2")]},
         {"role": "tool", "tool_call_id": "c2", "content": big},
-        {"role": "tool", "tool_call_id": "c3", "content": "tiny result"},
+        # Round 2 (the newest): parallel calls, OVERSIZED results - the
+        # size guard alone would stub them; only the newest-round rule
+        # keeps them whole.
+        {"role": "assistant", "content": None, "tool_calls": [
+            _tool_call("bash", {"cmd": "c"}, "c3"),
+            _tool_call("bash", {"cmd": "d"}, "c4")]},
+        {"role": "tool", "tool_call_id": "c3", "content": big},
+        {"role": "tool", "tool_call_id": "c4", "content": "tiny result"},
     ]
     n = agent_loop._prune_old_tool_results(messages, keep_chars=1_000)
-    assert n >= 2
+    assert n == 2
     contents = _tool_contents(messages)
-    # The newest (tiny) result is never stubbed; the oldest two are.
-    assert contents[-1] == "tiny result"
+    # The oldest two are stubbed; the newest round is untouched.
     assert contents[0] == agent_loop.PRUNE_STUB_NOTE
     assert contents[1] == agent_loop.PRUNE_STUB_NOTE
-    # Pairing: every tool result still answers its call id.
+    assert contents[2] == big
+    assert contents[3] == "tiny result"
+    # Pairing: the ordered result ids exactly match the assistant calls.
     call_ids = [
         tc["id"] for m in messages if m.get("role") == "assistant"
         for tc in (m.get("tool_calls") or [])
     ]
-    for m in messages:
-        if m.get("role") == "tool":
-            assert m.get("tool_call_id")
-    assert len(contents) == 3
+    result_ids = [
+        m.get("tool_call_id") for m in messages if m.get("role") == "tool"
+    ]
+    assert result_ids == call_ids
+    assert len(contents) == 4
 
 
 def test_prune_noop_under_target():
@@ -209,17 +224,19 @@ async def test_memory_off_overflow_prunes_tail_and_completes(monkeypatch):
     await add_message(cid, "user", "GOAL")
     await set_conversation_usage(cid, 200_000, "m")
 
-    # The AA-loop shape at test scale: several BIG tool results fill the
-    # window; the first overflow finds them prunable.
-    # The AA-loop shape: tool results accumulate first, THEN the provider
-    # overflows - the prune fires on the accumulated tail.
+    # The AA-loop shape: tool results accumulate over TWO rounds, then
+    # the provider overflows on the third call - the first round's
+    # results are older-round candidates, the newest round stays whole.
     client = StepClient([
         ("tool", "read_file", {"path": "a " + "x" * 60_000}, "c0"),
         ("tool", "read_file", {"path": "b " + "x" * 60_000}, "c1"),
-        ("tool", "read_file", {"path": "c " + "x" * 60_000}, "c2"),
         ("overflow", 262_197, 262_144),
         ("text", "done"),
     ])
+    # The scripted window resolves to a derived target; pin the fixed
+    # one so this slice tests the prune mechanics, not the derivation
+    # (the derivation gets its own test below).
+    monkeypatch.setattr(agent_loop, "TOOL_RESULT_PRUNE_TARGET_CHARS", 4_000)
     monkeypatch.setattr(agent_loop.model_client, "chat", client.chat)
 
     out = [
@@ -242,16 +259,13 @@ async def test_memory_off_overflow_prunes_tail_and_completes(monkeypatch):
         agent_loop.PRUNE_STUB_NOTE in str(m.get("content") or "")
         for m in retry if m.get("role") == "tool"
     ), "the retry prompt kept the full tool results"
-    # And it is smaller than the rejected one (the overflow call).
+    # And the STUBBED round-1 result shrank: the rejected prompt held
+    # the full 60k body, the retry holds the stub in its place.
     def _chars(msgs):
         return sum(
             len(str(m.get("content") or "")) for m in msgs
         )
-    rejected = next(
-        c for c in client.calls
-        if any(agent_loop.PRUNE_STUB_NOTE not in str(m.get("content") or "")
-               for m in c if m.get("role") == "tool")
-    )
+    rejected = client.calls[2]  # the call the overflow fired on
     assert _chars(retry) < _chars(rejected)
     # #1040 holds: memory off never writes a watermark, and no summary
     # call ran (the prune is free - no LLM involved).
@@ -361,3 +375,109 @@ async def test_full_results_stay_persisted(monkeypatch):
         assert agent_loop.PRUNE_STUB_NOTE not in str(r.get("content") or ""), (
             "the pruned stub leaked into the persisted row"
         )
+
+# ------------------------------- slice 1b: review #1470 round additions
+
+
+def test_prune_newest_round_oversized_stays_whole():
+    """Review #1470 (the Major finding): a prompt that overflows before
+    any tool output must NOT stub the newest round. An 8k system prompt
+    plus one round of 20k results: the prune returns 0 and both newest
+    results keep their full content."""
+    messages = [
+        {"role": "system", "content": "s" * 8_000},
+        {"role": "user", "content": "go"},
+        {"role": "assistant", "content": None, "tool_calls": [
+            _tool_call("read_file", {"path": "a"}, "c1"),
+            _tool_call("read_file", {"path": "b"}, "c2")]},
+        {"role": "tool", "tool_call_id": "c1", "content": "x" * 20_000},
+        {"role": "tool", "tool_call_id": "c2", "content": "y" * 20_000},
+    ]
+    n = agent_loop._prune_old_tool_results(messages)
+    assert n == 0
+    assert messages[3]["content"] == "x" * 20_000
+    assert messages[4]["content"] == "y" * 20_000
+
+
+def test_prune_image_bearing_result_is_a_candidate():
+    """Review #1470 (Minor): a view_image result (short text + a large
+    image_url part) is prunable even though its TEXT is under the
+    target - and the image counts in the estimate, so pruning it is
+    progress the stop condition sees."""
+    img = [{"type": "text", "text": "look"},
+           {"type": "image_url",
+            "image_url": {"url": "data:image/png;base64," + "A" * 200_000}}]
+    messages = [
+        {"role": "tool", "tool_call_id": "c1", "content": img},
+        {"role": "assistant", "content": None, "tool_calls": [
+            _tool_call("read_file", {"path": "b"}, "c2")]},
+        {"role": "tool", "tool_call_id": "c2", "content": "newest"},
+    ]
+    n = agent_loop._prune_old_tool_results(messages)
+    assert n == 1
+    assert messages[0]["content"] == agent_loop.PRUNE_STUB_NOTE
+    assert messages[2]["content"] == "newest"
+
+
+def test_prune_skips_existing_stubs():
+    """Review #1470: a result already stubbed is never re-stubbed (its
+    saved chars would go negative and inflate the progress estimate)."""
+    messages = [
+        {"role": "tool", "tool_call_id": "c1",
+         "content": agent_loop.PRUNE_STUB_NOTE},
+        {"role": "assistant", "content": None, "tool_calls": [
+            _tool_call("read_file", {"path": "b"}, "c2")]},
+        {"role": "tool", "tool_call_id": "c2", "content": "q" * 50_000},
+    ]
+    n = agent_loop._prune_old_tool_results(messages)
+    assert n == 0  # only the newest (untouchable) result is over target
+
+
+@pytest.mark.asyncio
+async def test_memory_off_budget_exhausted_reports_prune_not_folds(monkeypatch):
+    """Review #1470 (Minor): after three prune recoveries the outer
+    bound guard fires - with memory off it must report the PRUNE budget
+    exhausted, never 'the automatic folds could not free enough space'
+    (memory off never folds)."""
+    _small_window(monkeypatch, window=256_000)
+    cid = await create_conversation("1469-memoff-msg", ".")
+    await add_message(cid, "user", "GOAL")
+    await set_conversation_usage(cid, 200_000, "m")
+
+    # The bound-guard shape: two big rounds accumulate, then every
+    # call overflows while fresh results keep arriving - the prune keeps
+    # succeeding (each retry's newest round is protected, the round
+    # before it is stubbed), the turn counters reach the bound, and the
+    # outer guard settles. With memory off it must report the PRUNE
+    # budget (memory off never folds; the old code reported 'folds could
+    # not free space').
+    client = StepClient([
+        ("tool", "read_file", {"path": "a " + "x" * 60_000}, "c0"),
+        ("tool", "read_file", {"path": "b " + "x" * 60_000}, "c1"),
+        ("overflow", 262_197, 262_144),   # prune 1 (stub c0; c1 protected)
+        ("tool", "read_file", {"path": "c " + "x" * 60_000}, "c2"),
+        ("overflow", 262_197, 262_144),   # prune 2 (stub c1; c2 protected)
+        ("tool", "read_file", {"path": "d " + "x" * 60_000}, "c3"),
+        ("overflow", 262_197, 262_144),   # prune 3 (stub c2) - turn bound
+        ("tool", "read_file", {"path": "e " + "x" * 60_000}, "c4"),
+        ("overflow", 262_197, 262_144),   # bound guard fires (turn = 3)
+    ])
+    # Pin the fixed target: the derived ceiling (window * rate) sits
+    # ABOVE the scripted prompt's char size, so the derivation's
+    # early-out would mask the bound path this slice exists to test.
+    monkeypatch.setattr(agent_loop, "TOOL_RESULT_PRUNE_TARGET_CHARS", 4_000)
+    monkeypatch.setattr(agent_loop.model_client, "chat", client.chat)
+
+    out = [
+        json.loads(l)
+        async for l in agent_loop.run_agent(
+            cid, "GOAL", ".", include_history=False
+        )
+    ]
+    errors = [e for e in out if e["type"] == "error"]
+    assert errors, "the turn never settled"
+    msg = errors[0]["message"].lower()
+    assert "pruning" in msg or "prune" in msg, (
+        f"the settle reported folds, not the prune budget: {msg}"
+    )
+    assert "folds" not in msg, msg

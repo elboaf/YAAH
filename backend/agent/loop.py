@@ -4132,30 +4132,58 @@ PRUNE_STUB_NOTE = (
     "[pruned: older tool result replaced to fit the context window - "
     "the full result is persisted in the conversation]"
 )
+# #1470 review: a result is prunable when it exceeds the target OR it
+# carries an image part. Without the image branch a view_image result
+# (short text + a large image_url) is never a candidate - and the bot's
+# isolated run showed a long tool loop accumulating many moderate
+# results (99 x 3,900 chars) prunes NOTHING under a text-only cutoff.
+# The estimate counts an image part at a flat proxy cost so pruning an
+# image registers as progress. Deliberately rough - it only orders
+# candidates and gates the stop condition.
+IMAGE_PART_EST_CHARS = 4_000
 
 
 def _prune_old_tool_results(
     messages: list,
-    keep_chars: int = TOOL_RESULT_PRUNE_TARGET_CHARS,
+    keep_chars: int | None = None,
 ) -> int:
     """Replace the OLDEST tool-result contents in `messages` with stubs
-    until the prompt's estimated size is at or under `keep_chars`.
+    until the prompt's estimated size is at or under `keep_chars`
+    (default: the fixed target constant).
 
     Returns the number of results pruned (0 = nothing pruned). The
-    newest tool results stay whole; a result already at or under the
-    target is not stubbed. Image parts are dropped with the stub (the
-    full result, images included, is persisted). Callers must invalidate
-    any cached measurement afterwards - the prompt just changed size.
+    newest round - every tool result after the last assistant message
+    with tool_calls - is never stubbed (review #1470: stubbing it asks
+    the model to continue without output it has not yet seen). A
+    result is prunable when it exceeds `TOOL_RESULT_PRUNE_TARGET_CHARS`
+    or carries an image part; existing stubs are skipped. Image parts
+    are dropped with the stub (the full result, images included, is
+    persisted). Callers must invalidate any cached measurement
+    afterwards - the prompt just changed size.
     """
     def _content_chars(c) -> int:
         if isinstance(c, str):
             return len(c)
         if isinstance(c, list):
-            return sum(
+            n = sum(
                 len(str(p.get("text") or "")) for p in c if isinstance(p, dict)
             )
+            n += IMAGE_PART_EST_CHARS * sum(
+                1 for p in c
+                if isinstance(p, dict) and p.get("type") == "image_url"
+            )
+            return n
         return len(str(c or ""))
 
+    if keep_chars is None:
+        keep_chars = TOOL_RESULT_PRUNE_TARGET_CHARS
+    # The newest-round boundary: results after the last assistant
+    # message that carries tool_calls stay whole (parallel results
+    # included).
+    newest_round_start = len(messages)
+    for i, m in enumerate(messages):
+        if m.get("role") == "assistant" and m.get("tool_calls"):
+            newest_round_start = i + 1
     total = sum(
         _content_chars(m.get("content")) + len(json.dumps(m.get("tool_calls") or []))
         for m in messages
@@ -4163,16 +4191,22 @@ def _prune_old_tool_results(
     if total <= keep_chars:
         return 0
     pruned = 0
-    for m in messages:
+    for i, m in enumerate(messages):
         if total <= keep_chars:
             break
-        if m.get("role") != "tool":
+        if m.get("role") != "tool" or i >= newest_round_start:
             continue
         content = m.get("content")
+        if isinstance(content, str) and content == PRUNE_STUB_NOTE:
+            continue  # already pruned
         chars = _content_chars(content)
-        if chars <= TOOL_RESULT_PRUNE_TARGET_CHARS:
+        has_image = isinstance(content, list) and any(
+            isinstance(p, dict) and p.get("type") == "image_url"
+            for p in content
+        )
+        if chars <= TOOL_RESULT_PRUNE_TARGET_CHARS and not has_image:
             continue
-        saved = chars - len(PRUNE_STUB_NOTE)
+        saved = max(0, chars - len(PRUNE_STUB_NOTE))
         m["content"] = PRUNE_STUB_NOTE
         total -= saved
         pruned += 1
@@ -6705,16 +6739,35 @@ async def _run_agent_claimed(
                         _reactive_folds_this_step >= 2
                         or _reactive_folds_this_turn >= 3
                     ):
-                        async for _ev in _settle_overflow_error(
-                            "turn stopped: the request exceeds the model's "
-                            "context window and the reactive folds could not "
-                            "free enough space (retry bound reached).",
-                            "The request exceeds the model's context window "
-                            "and the automatic folds could not free enough "
-                            "space. The turn was stopped. Try a smaller "
-                            "request or a model with a larger context window.",
-                        ):
-                            yield _ev
+                        # #1470 review: the outer guard runs BEFORE the
+                        # memory-off branch, so the counters can have been
+                        # spent by tail-prune recoveries (memory off never
+                        # folds). Report the mode that actually ran: the
+                        # bound and the limits are unchanged either way.
+                        if not include_history:
+                            async for _ev in _settle_overflow_error(
+                                "turn stopped: the request exceeds the "
+                                "model's context window and the live-tail "
+                                "prune budget was exhausted (memory off).",
+                                "The request exceeds the model's context "
+                                "window and pruning this turn's older tool "
+                                "results could not free enough space. The "
+                                "turn was stopped.",
+                            ):
+                                yield _ev
+                        else:
+                            async for _ev in _settle_overflow_error(
+                                "turn stopped: the request exceeds the "
+                                "model's context window and the reactive "
+                                "folds could not free enough space (retry "
+                                "bound reached).",
+                                "The request exceeds the model's context "
+                                "window and the automatic folds could not "
+                                "free enough space. The turn was stopped. "
+                                "Try a smaller request or a model with a "
+                                "larger context window.",
+                            ):
+                                yield _ev
                         return
                     if not include_history:
                         # #1469: memory off means folds have nothing to
@@ -6742,7 +6795,47 @@ async def _run_agent_claimed(
                             ):
                                 yield _ev
                             return
-                        _n_pruned = _prune_old_tool_results(messages)
+                        # #1470 review: derive the prune target from the
+                        # model's context window (same resolution order
+                        # the fold engine uses: Settings override > probes
+                        # > learned-from-rejection > table), in chars via
+                        # the #1209 estimator's rate - not a fixed 4k.
+                        # The fixed target stays as the floor/fallback
+                        # when no window resolves.
+                        # The derived target is a CEILING on how much
+                        # may stay: the provider just rejected a LARGER
+                        # prompt, so the fixed target stays the floor and
+                        # the window-derived figure only ever tightens it
+                        # (never loosens - a big window must not let the
+                        # prune stop while the rejected prompt still
+                        # overflows).
+                        _prune_keep = TOOL_RESULT_PRUNE_TARGET_CHARS
+                        try:
+                            from backend.agent import context_window as _cwm
+                            _bare_k, _abase_k, _akey_k = _cwm.split_model_route(
+                                _compaction_model, dict(load_config())
+                            )
+                            _win_k = await _cwm.get_context_window(
+                                _bare_k, dict(load_config()),
+                                api_base=_abase_k, api_key=_akey_k,
+                            )
+                            _eff_k = _compaction_mod.effective_context_window(
+                                _win_k or 0,
+                                _compaction_mod.DEFAULT_OUTPUT_RESERVE_TOKENS,
+                                _compaction_mod.DEFAULT_OUTPUT_SAFETY_MARGIN_TOKENS,
+                            )
+                            if _eff_k > 0:
+                                _derived = int(
+                                    _eff_k
+                                    * _compaction_mod.DEFAULT_CHARS_PER_TOKEN
+                                    * 0.9
+                                )
+                                _prune_keep = min(_prune_keep, _derived)
+                        except Exception:  # noqa: BLE001 - best-effort
+                            pass
+                        _n_pruned = _prune_old_tool_results(
+                            messages, keep_chars=_prune_keep
+                        )
                         if _n_pruned:
                             _reactive_folds_this_step += 1
                             _reactive_folds_this_turn += 1
