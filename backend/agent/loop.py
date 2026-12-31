@@ -37,6 +37,7 @@ from backend.agent import compaction as _compaction_mod
 from backend.agent import compaction_engine as _compaction_engine
 
 from backend.agent import file_changes
+from backend.agent import journal as journal_mod
 from backend.agent import incidents as incidents_mod
 from backend.agent import goal as goal_mod
 from backend.agent import loop_guard as _loop_guard
@@ -195,6 +196,7 @@ async def _emit_file_changes(
         # memo paths that overlap are a "possible collision" (false
         # positives are still useful signal - the registry that would make
         # this exact is #1362's write journal).
+        collisions: list[dict] = []
         try:
             mine = {row.get("path") for row in changed if row.get("path")}
             others = {
@@ -203,6 +205,19 @@ async def _emit_file_changes(
                 if cid != _conversation_id and paths and ws == workspace
             }
             _live_run_files[_conversation_id] = (workspace, mine)
+            # #1362: the journal is the real registry - a transcript
+            # marker fires when another conversation wrote one of this
+            # run's changed paths and its run is still in flight (the
+            # live-writer memo). The dead-writer case carries only the
+            # witness line (already in the tool result), no marker.
+            try:
+                journal_hits = journal_mod.live_writer_conversations(
+                    workspace, mine
+                )
+                for cid in sorted(journal_hits - {_conversation_id}):
+                    collisions.append({"conversation_id": cid})
+            except Exception:  # noqa: BLE001
+                pass
             for cid, (_ws, paths) in others.items():
                 overlap = sorted(mine & paths)
                 if overlap:
@@ -217,6 +232,8 @@ async def _emit_file_changes(
                     )
         except Exception:  # noqa: BLE001
             pass
+        if collisions and summary is not None:
+            summary["collisions"] = collisions
         return summary
     except Exception:
         # File accounting must never turn an otherwise successful run into an
@@ -5579,6 +5596,10 @@ async def run_agent(
             _running_convs.discard(conversation_id)
             # #1354: the collision memo lives only while the run lives.
             _live_run_files.pop(conversation_id, None)
+            # #1362: same lifecycle for the journal's live-writer memo -
+            # a finished writer must not keep marking the transcript as
+            # "live writer" (the dead-writer case is the marker's absence).
+            journal_mod.discard_live_writer(conversation_id)
             # #1420 (PR #1437 review round, bounded tombstone): the claim
             # release is the third event that can end a purge's suppression
             # window. The claim set stays the run's own lifecycle (the tape
@@ -9987,7 +10008,17 @@ async def _run_agent_claimed(
                 await _record_parent_tool(
                     name, args, result, turn_workspace, duration_ms=duration_ms
                 )
+                # #1362: the witness layer rides the tool result - the
+                # executor attached it; the model sees it inside the
+                # same result its write already returns, as one extra
+                # line the model-facing serialization carries.
+                _witness = (
+                    result.pop("witness", None)
+                    if isinstance(result, dict) else None
+                )
                 result_str = _clip_result_str(result)
+                if _witness:
+                    result_str = f"{result_str}\n{_witness}"
                 # A tool that attached an image (view_image) becomes a
                 # multimodal parts list for the live LLM call.
                 image_rel = result.get("image") if isinstance(result, dict) else None

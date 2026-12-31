@@ -322,6 +322,25 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_run_watches_pair
     ON run_watches(subscriber_conversation_id, target_conversation_id);
 CREATE INDEX IF NOT EXISTS idx_run_watches_target
     ON run_watches(target_conversation_id, state);
+
+-- #1362: the write journal - an append-only witness ledger of tool
+-- file writes (write_file / edit_file / create_file / move_file /
+-- delete_file). Hashes only, never content; no conversation FK on
+-- purpose: a deleted chat's journal entries survive (the witness line
+-- falls back to the opaque id), and the retention sweep (14 days,
+-- settled ruling) is the only lifecycle. The pre-write witness check
+-- consults the newest entry per (workspace, path); the index serves it.
+CREATE TABLE IF NOT EXISTS write_journal (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    workspace TEXT NOT NULL DEFAULT '',
+    path TEXT NOT NULL,
+    conversation_id INTEGER,
+    written_at TEXT NOT NULL DEFAULT (datetime('now')),
+    content_hash TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL CHECK (kind IN ('write', 'edit', 'move', 'delete'))
+);
+CREATE INDEX IF NOT EXISTS idx_write_journal_path
+    ON write_journal(workspace, path, written_at DESC);
 """
 
 

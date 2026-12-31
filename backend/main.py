@@ -58,6 +58,14 @@ async def lifespan(app: FastAPI):
     _residue = await run_legacy_residue_cleanup()
     if not _residue.get("skipped"):
         log.info("legacy residue cleanup: %s", _residue)
+    # #1362: the write journal's only lifecycle - a retention sweep that
+    # removes entries older than the window (14 days, settled ruling).
+    # Hashes only, so the store stays tiny; a fresh entry is never swept.
+    from backend.agent import journal as journal_mod
+
+    _swept = await journal_mod.sweep_retention()
+    if _swept:
+        log.info("write journal retention sweep: %s entries removed", _swept)
     # Skills are scanned once at startup; the UI can force a rescan via
     # POST /api/skills/refresh. The directory is created on first run so
     # there is an obvious place to drop skills.

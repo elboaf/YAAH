@@ -2059,6 +2059,9 @@ type FileChangeSummary = {
   commit?: string | null
   /** Commits made during the run beyond the latest one. */
   extra_commits?: number
+  /** #1362: other conversations that wrote a file this run changed while
+   *  their run was still in flight (the journal's live-writer signal). */
+  collisions?: { conversation_id: number }[]
 }
 
 /** Collapsible per-turn file-change summary (files added/removed + counts). */
@@ -2079,6 +2082,20 @@ function FileChangesSummary({ summary }: { summary: FileChangeSummary }) {
         <span className="whitespace-nowrap">{count} {count === 1 ? 'file changed' : 'files changed'}</span>
         <span className="whitespace-nowrap text-emerald-400">+{summary.added}</span>
         <span className="whitespace-nowrap text-red-400">-{summary.deleted}</span>
+        {/* #1362: live-writer collision marker - another conversation
+            wrote a file this run changed while its run was still in
+            flight. Read-only information in v1; the witness line (in
+            the writer's tool result) names the dead-writer case. */}
+        {summary.collisions && summary.collisions.length > 0 && (
+          <span
+            className="whitespace-nowrap text-amber-400"
+            title={`another chat's run wrote a file this run changed while still running. Tool writes only - shell-made changes are not journaled.`}
+          >
+            · {summary.collisions.length === 1
+              ? 'live writer: another chat touched these files'
+              : `live writers: ${summary.collisions.length} other chats`}
+          </span>
+        )}
         {/* Commit provenance (issue #147): latest sha when the run committed,
             explicit "not committed" otherwise; absent on legacy rows. */}
         {summary.commit !== undefined && (
@@ -12574,6 +12591,8 @@ export function Composer({
             files: ev.files ?? [],
             added: ev.added ?? 0,
             deleted: ev.deleted ?? 0,
+            // #1362: the live-writer collision marker rides the same row.
+            ...(ev.collisions ? { collisions: ev.collisions } : {}),
           },
         }),
       })

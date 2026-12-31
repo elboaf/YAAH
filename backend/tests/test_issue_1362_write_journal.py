@@ -1,0 +1,308 @@
+"""#1362: the write journal - witness ledger of tool file writes.
+
+Covers the issue's acceptance criteria: journal records per write,
+the witness rule (different conversation + lookback window +
+uncommitted changes), the silence rules, the marker's live-writer
+signal, retention sweep, the shell-changes limit, and journal-failure
+degradation.
+"""
+
+import asyncio
+import hashlib
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+from backend.agent import journal as journal_mod
+from backend.agent import tools as tools_mod
+from backend.db.database import create_conversation, open_db
+from backend.tests.gitutil import run_git
+
+
+@pytest.fixture(autouse=True)
+def _clean_journal_memo():
+    """The live-writer memo is process-local state; every test starts
+    with an empty memo so marker assertions are deterministic."""
+    journal_mod.reset_live_writers()
+    yield
+    journal_mod.reset_live_writers()
+
+
+async def _journal_rows(workspace: str, path: str) -> list[dict]:
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT * FROM write_journal WHERE workspace = ? AND path = ?",
+            (str(Path(workspace).resolve()), path),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+
+async def _two_conversations() -> tuple[int, int]:
+    a = await create_conversation(title="alpha sweep")
+    b = await create_conversation(title="beta sweep")
+    return int(a), int(b)
+
+
+def _repo(tmp_path) -> str:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    run_git(repo, "init", "-q", "-b", "main")
+    run_git(repo, "config", "user.email", "t@t")
+    run_git(repo, "config", "user.name", "t")
+    (repo / "seed.txt").write_text("seed\n", encoding="utf-8")
+    run_git(repo, "add", "-A")
+    run_git(repo, "commit", "-q", "-m", "baseline")
+    return str(repo)
+
+
+# ---- AC1: two conversations, two journal entries with correct ids/hashes
+
+
+@pytest.mark.asyncio
+async def test_two_writers_journal_two_entries(tmp_path):
+    ws = str(tmp_path)
+    (tmp_path / "f.txt").write_text("first\n", encoding="utf-8")
+    cid_a, cid_b = await _two_conversations()
+
+    r1 = await tools_mod.write_file(ws, "f.txt", "second\n", conversation_id=cid_a)
+    assert "error" not in r1
+    r2 = await tools_mod.edit_file(ws, "f.txt", "second", "third", conversation_id=cid_b)
+    assert "error" not in r2
+
+    rows = await _journal_rows(ws, "f.txt")
+    assert len(rows) == 2
+    kinds = {r["kind"] for r in rows}
+    assert kinds == {"write", "edit"}
+    writers = {r["conversation_id"] for r in rows}
+    assert writers == {cid_a, cid_b}
+    # Post-write hashes: the newest entry hashes the file as it stands.
+    # write_text translates \n to the platform newline (CRLF on Windows),
+    # so the expected hash is over the platform-normalized bytes.
+    newest = max(rows, key=lambda r: r["id"])
+    expected = hashlib.sha256(
+        (tmp_path / "f.txt").read_bytes()
+    ).hexdigest()
+    assert newest["content_hash"] == expected
+    assert (tmp_path / "f.txt").read_text(encoding="utf-8") == "third\n"
+
+
+# ---- AC2: the witness rule fires only when all three conditions hold
+
+
+@pytest.mark.asyncio
+async def test_witness_fires_for_different_conversation_with_uncommitted(tmp_path):
+    ws = _repo(tmp_path)
+    cid_a, cid_b = await _two_conversations()
+
+    # A writes (uncommitted change present in a git repo).
+    await tools_mod.write_file(ws, "w.txt", "A content\n", conversation_id=cid_a)
+    # B writes the same file: different conversation, inside the window,
+    # uncommitted changes present -> witness line names A's title.
+    r = await tools_mod.write_file(ws, "w.txt", "B content\n", conversation_id=cid_b)
+    assert "witness" in r
+    assert "alpha sweep" in r["witness"]
+    assert "uncommitted changes present" in r["witness"]
+
+
+@pytest.mark.asyncio
+async def test_witness_silent_for_same_conversation(tmp_path):
+    ws = _repo(tmp_path)
+    cid_a, _cid_b = await _two_conversations()
+    await tools_mod.write_file(ws, "w.txt", "one\n", conversation_id=cid_a)
+    r = await tools_mod.write_file(ws, "w.txt", "two\n", conversation_id=cid_a)
+    assert "witness" not in r
+
+
+@pytest.mark.asyncio
+async def test_witness_silent_on_committed_file(tmp_path):
+    ws = _repo(tmp_path)
+    cid_a, cid_b = await _two_conversations()
+    await tools_mod.write_file(ws, "w.txt", "A\n", conversation_id=cid_a)
+    run_git(ws, "add", "-A")
+    run_git(ws, "commit", "-q", "-m", "checkpoint")
+    from backend.agent.file_changes import _run_git as _rg
+    rc, out = await _rg(ws, "status", "--porcelain", "--", "w.txt")
+    print("DBG2 pre-write git rc:", rc, "out:", repr(out))
+    rc0, out0 = await _rg(ws, "status", "--porcelain")
+    print("DBG2 pre-write full:", rc0, repr(out0))
+    from backend.agent import journal as jm
+    print("DBG2 uncommitted:", await jm._has_uncommitted_changes(ws, "w.txt"))
+    print("DBG2 entry:", await jm.last_writer(ws, "w.txt"))
+    r = await tools_mod.write_file(ws, "w.txt", "B\n", conversation_id=cid_b)
+    print("DBG2 result:", r)
+    assert "witness" not in r
+
+
+@pytest.mark.asyncio
+async def test_witness_silent_outside_lookback_window(tmp_path):
+    ws = _repo(tmp_path)
+    cid_a, cid_b = await _two_conversations()
+    await tools_mod.write_file(ws, "w.txt", "A\n", conversation_id=cid_a)
+    # Age the entry past the window.
+    old = (
+        datetime.now(timezone.utc)
+        - timedelta(minutes=journal_mod.LOOKBACK_MINUTES + 5)
+    ).strftime("%Y-%m-%d %H:%M:%S")
+    async with open_db() as db:
+        await db.execute(
+            "UPDATE write_journal SET written_at = ?", (old,)
+        )
+        await db.commit()
+    r = await tools_mod.write_file(ws, "w.txt", "B\n", conversation_id=cid_b)
+    assert "witness" not in r
+
+
+@pytest.mark.asyncio
+async def test_witness_silent_when_file_unchanged_since_entry(tmp_path):
+    # Hash-match silence: the file still carries exactly what the prior
+    # writer left - nothing new landed on top of their story.
+    ws = _repo(tmp_path)
+    cid_a, cid_b = await _two_conversations()
+    await tools_mod.write_file(ws, "w.txt", "A\n", conversation_id=cid_a)
+    r = await tools_mod.write_file(ws, "w.txt", "A\n", conversation_id=cid_b)
+    assert "witness" not in r
+
+
+# ---- AC3: the marker's live-writer signal
+
+
+def test_live_writer_memo_tracks_writes(tmp_path):
+    ws = str(tmp_path)
+    (tmp_path / "f.txt").write_text("x\n", encoding="utf-8")
+    asyncio.get_event_loop().run_until_complete(
+        tools_mod.write_file(ws, "f.txt", "y\n", conversation_id=42)
+    )
+    hits = journal_mod.live_writer_conversations(ws, {"f.txt"})
+    assert hits == {42}
+    journal_mod.discard_live_writer(42)
+    assert journal_mod.live_writer_conversations(ws, {"f.txt"}) == set()
+
+
+# ---- AC4: a missing/corrupt journal changes no write behavior
+
+
+@pytest.mark.asyncio
+async def test_journal_table_missing_writes_proceed(monkeypatch, tmp_path):
+    ws = _repo(tmp_path)
+    cid_a, cid_b = await _two_conversations()
+    await tools_mod.write_file(ws, "w.txt", "A\n", conversation_id=cid_a)
+
+    async def _boom(*a, **k):
+        raise OSError("journal table gone")
+
+    monkeypatch.setattr(journal_mod, "last_writer", _boom)
+    monkeypatch.setattr(journal_mod, "record_write", _boom)
+    r = await tools_mod.write_file(ws, "w.txt", "B\n", conversation_id=cid_b)
+    assert "error" not in r
+    assert (tmp_path / "repo" / "w.txt").read_text(encoding="utf-8") == "B\n"
+
+
+# ---- AC5: the retention sweep removes old entries only
+
+
+@pytest.mark.asyncio
+async def test_retention_sweep_removes_old_entries_only():
+    ws = str(Path(".").resolve())
+    old = (
+        datetime.now(timezone.utc)
+        - timedelta(days=journal_mod.RETENTION_DAYS + 1)
+    ).strftime("%Y-%m-%d %H:%M:%S")
+    async with open_db() as db:
+        await db.execute(
+            "INSERT INTO write_journal"
+            " (workspace, path, conversation_id, written_at,"
+            "  content_hash, kind) VALUES (?, ?, ?, ?, ?, ?)",
+            (ws, "old.txt", None, old, "", "write"),
+        )
+        await db.commit()
+    swept = await journal_mod.sweep_retention()
+    assert swept >= 1
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT COUNT(*) FROM write_journal"
+            " WHERE workspace = ? AND path = ?",
+            (ws, "old.txt"),
+        )
+        row = await cur.fetchone()
+        assert row[0] == 0
+
+
+# ---- AC6: shell-made changes are not journaled
+
+
+@pytest.mark.asyncio
+async def test_shell_made_changes_are_not_journaled(tmp_path):
+    ws = _repo(tmp_path)
+    proc = await asyncio.create_subprocess_shell(
+        f'echo "shell made" > made.txt',
+        cwd=ws,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    await proc.communicate()
+    assert (tmp_path / "repo" / "made.txt").exists()
+    assert await _journal_rows(ws, "made.txt") == []
+
+
+# ---- AC7: a journal write failure never fails the tool write
+
+
+@pytest.mark.asyncio
+async def test_journal_append_failure_keeps_write(monkeypatch, tmp_path):
+    ws = _repo(tmp_path)
+    cid_a, cid_b = await _two_conversations()
+
+    real_record = journal_mod.record_write
+    calls = {"n": 0}
+
+    async def _flaky(*a, **k):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OSError("disk gone")
+        return await real_record(*a, **k)
+
+    monkeypatch.setattr(journal_mod, "record_write", _flaky)
+    r = await tools_mod.write_file(ws, "w.txt", "content\n", conversation_id=cid_b)
+    assert "error" not in r
+    assert (tmp_path / "repo" / "w.txt").read_text(encoding="utf-8") == "content\n"
+
+
+# ---- lifecycle: delete journals, move journals both endpoints
+
+
+@pytest.mark.asyncio
+async def test_delete_and_move_journal_records(tmp_path):
+    ws = _repo(tmp_path)
+    (tmp_path / "repo" / "gone.txt").write_text("bye\n", encoding="utf-8")
+    run_git(ws, "add", "-A")
+    run_git(ws, "commit", "-q", "-m", "add gone")
+    cid, = (await _two_conversations())[:1]
+
+    r = await tools_mod.delete_file(ws, "gone.txt", conversation_id=cid)
+    assert "error" not in r
+    rows = await _journal_rows(ws, "gone.txt")
+    assert rows and rows[-1]["kind"] == "delete"
+
+    r = await tools_mod.move_file(ws, "seed.txt", "moved.txt", conversation_id=cid)
+    assert "error" not in r
+    src_rows = await _journal_rows(ws, "seed.txt")
+    dst_rows = await _journal_rows(ws, "moved.txt")
+    assert src_rows and src_rows[-1]["kind"] == "move"
+    assert dst_rows and dst_rows[-1]["kind"] == "move"
+
+
+# ---- the dispatch funnel injects the conversation id (no forging)
+
+
+@pytest.mark.asyncio
+async def test_funnel_injects_conversation_id(tmp_path):
+    ws = _repo(tmp_path)
+    cid_a, cid_b = await _two_conversations()
+    r = await tools_mod.execute_tool(
+        "write_file", {"path": "f.txt", "content": "via funnel\n"},
+        ws, conversation_id=cid_a,
+    )
+    assert "error" not in r
+    rows = await _journal_rows(ws, "f.txt")
+    assert rows and rows[-1]["conversation_id"] == cid_a
