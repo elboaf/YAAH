@@ -2631,7 +2631,13 @@ def _server_batch_user_meta(items: list[dict]) -> dict | None:
     entry per notice ({"id", "user_meta"}) -- and ``_followup_turn``
     splits the batch so each notice fires as its own labeled follow-up
     (review round 1, CodeRabbit: the joined-text persist shape would
-    merge two targets' notices into one unlabeled row)."""
+    merge two targets' notices into one unlabeled row).
+    #1334 review round 3 (CodeRabbit, loop.py:2645): a batch carrying
+    BOTH peer notes AND watch notices (or any batch whose stamped items
+    disagree on either identity) carries ``{"mixed_rows": [...]}`` --
+    the peer_rows/watch_rows twins do not cover the cross-kind mix; the
+    mixed flag splits EVERY stamped item into its own labeled follow-up,
+    so no watch notice rides a peer split without its metadata."""
     wns = [it.get("watch_notice") for it in items
            if isinstance(it.get("watch_notice"), dict)]
     if (wns and len(wns) == len(items)
@@ -2642,6 +2648,28 @@ def _server_batch_user_meta(items: list[dict]) -> dict | None:
     if pns and len(pns) == len(items) and all(
             p == pns[0] for p in pns):
         return {"peer_note": dict(pns[0])}
+    # Round 3 (CodeRabbit, loop.py:2645): the cross-kind mix fires
+    # BEFORE the peer_rows / watch_rows twins - a batch carrying BOTH
+    # peer notes and watch notices is NOT one kind's batch; the twins
+    # would pass the other kind's item without its metadata (a peer_rows
+    # split passes the watch notice unlabeled - a single watch item
+    # never triggers the watch split). The mixed flag fires EVERY
+    # stamped item as its own labeled follow-up; plain items ride one
+    # unlabeled follow-up.
+    if pns and wns:
+        rows = []
+        for it in items:
+            pn = it.get("peer_note")
+            wn = it.get("watch_notice")
+            if isinstance(pn, dict):
+                rows.append({"id": it.get("id"),
+                             "user_meta": {"peer_note": dict(pn)}})
+            elif isinstance(wn, dict):
+                rows.append({"id": it.get("id"),
+                             "user_meta": {"watch_notice": dict(wn)}})
+            else:
+                rows.append({"id": None, "user_meta": None})
+        return {"mixed_rows": rows}
     if pns and not (len(pns) == len(items)
                     and all(p == pns[0] for p in pns)):
         rows = []
@@ -4942,6 +4970,19 @@ async def run_agent(
     except Exception:  # noqa: BLE001
         log.exception("watch run-boundary capture on %s failed",
                       conversation_id)
+    # #1334 review round 3 (CodeRabbit, watch.py:129): the final
+    # assistant status of THIS run, captured from the stream's text
+    # deltas and persisted with the settled stamp. The idle shortcut
+    # reads the persisted status, so an empty final assistant message
+    # falls back to the end-state word instead of a backward scan
+    # surfacing an earlier message (the scan never crosses the run
+    # boundary anyway). '' = this run authored no assistant text.
+    _final_assistant_status: str = ""
+    # #1334 review round 3 (CodeRabbit, loop.py:5166): the claim
+    # generation of THIS run - the settled stamp is generation-keyed,
+    # so a stale run's stamp (its claim released before the stamp
+    # landed) is refused instead of overwriting a newer run's state.
+    _watch_gen = _run_gen.get(conversation_id)
 
     _own_tape = scheduler_mod.rearm_interactive_tape(
         conversation_id, scheduled=scheduled, reserved=tape_reserved,
@@ -5076,6 +5117,17 @@ async def run_agent(
                     and payload.get("type") in ("done", "error", "stopped")
                     and _terminal_type is None):
                 _terminal_type = str(payload.get("type"))
+            # #1334 review round 3 (CodeRabbit, watch.py:129): keep the
+            # LATEST non-empty assistant text delta - the run's final
+            # status. Deltas of one emission arrive in order; an empty
+            # delta never overwrites an earlier non-empty one, so a
+            # run whose final message is empty keeps its last real text
+            # (the settled stamp persists it; the idle shortcut reads it
+            # without a backward scan).
+            if (isinstance(payload, dict)
+                    and payload.get("type") == "text"
+                    and str(payload.get("text") or "").strip()):
+                _final_assistant_status = str(payload.get("text"))
             if isinstance(payload, dict) and scheduler_mod._tape_append(
                 conversation_id, payload, expected=_own_tape
             ):
@@ -5259,10 +5311,26 @@ async def run_agent(
             # the watch fire above: a concurrent idle-shortcut read must
             # never see THIS run's state as its own 'last' state before
             # the settle's notices are delivered.
+            # Round 3 (CodeRabbit, loop.py:5166): the stamp is
+            # generation-keyed - this run's claim released above, and a
+            # later run may have settled and stamped in the gap; the
+            # stored generation guard refuses a stale stamp. The
+            # captured final assistant status rides the stamp so the
+            # idle shortcut never backward-scans past this run.
             try:
                 from backend.db.database import stamp_conversation_settled
                 await stamp_conversation_settled(
-                    int(conversation_id), _ended_state)
+                    int(conversation_id), _ended_state,
+                    status=_final_assistant_status,
+                    gen=_watch_gen,
+                    # Round 3 (CodeRabbit, watch.py:129): the run's OWN
+                    # captured boundary rides the stamp - the idle
+                    # shortcut's scan is bounded to THIS run exactly,
+                    # never to the get_last_run_boundary heuristic (the
+                    # file-change summary system row sits after the
+                    # final assistant message and would exclude it).
+                    boundary=_watch_since_id,
+                )
             except Exception:  # noqa: BLE001
                 log.exception(
                     "settled-state stamp on %s failed", conversation_id)

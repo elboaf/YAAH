@@ -475,6 +475,35 @@ async def get_db() -> aiosqlite.Connection:
         await db.execute(
             "ALTER TABLE conversations ADD COLUMN last_settled_state TEXT"
         )
+    if "last_settled_status" not in conv_cols:
+        # #1334 review round 3 (CodeRabbit, watch.py:129): the final
+        # assistant status of the run that last settled, persisted WITH
+        # the state stamp. The idle shortcut reads it directly, so an
+        # empty final assistant message falls back to the end-state word
+        # instead of a backward scan surfacing an earlier message.
+        await db.execute(
+            "ALTER TABLE conversations ADD COLUMN last_settled_status TEXT"
+        )
+    if "last_settled_boundary" not in conv_cols:
+        # #1334 review round 3 (CodeRabbit, watch.py:129): the run
+        # boundary the settling run captured BEFORE its claimed body
+        # ran (the exact since_id) - persisted with the stamp so the
+        # idle shortcut's scan is bounded to THAT run exactly, not to
+        # the get_last_run_boundary heuristic (which can land on the
+        # file-change summary system row persisted after the final
+        # assistant message and exclude the run's own status).
+        await db.execute(
+            "ALTER TABLE conversations ADD COLUMN last_settled_boundary INTEGER"
+        )
+    if "last_settled_gen" not in conv_cols:
+        # #1334 review round 3 (CodeRabbit, loop.py:5166): the run
+        # generation the stamp belongs to. The claim releases BEFORE the
+        # stamp lands, so a later run can settle first; the stamp is
+        # generation-keyed - a stale run's stamp is refused, never
+        # overwriting the newer run's state.
+        await db.execute(
+            "ALTER TABLE conversations ADD COLUMN last_settled_gen INTEGER"
+        )
     if "chat_type" not in conv_cols:
         # 'chat' = a normal conversation; 'agent' = a scheduled agent's pinned
         # chat (issue #41). Existing rows are normal chats by default.
@@ -1291,7 +1320,8 @@ _CONVERSATION_META_COLUMNS = (
     "id, title, workspace, created_at, updated_at, chat_type, model, effort,"
     " subagent_model, session_goal, session_todos, context_tokens,"
     " context_model, cost_spent, completion_tokens_total,"
-    " last_settled_state"
+    " last_settled_state, last_settled_status, last_settled_gen,"
+    " last_settled_boundary"
 )
 
 
@@ -2431,13 +2461,15 @@ async def get_max_message_id(conversation_id: int) -> int:
 
 async def get_last_run_boundary(conversation_id: int) -> int:
     """#1334 review (CodeRabbit, watch.py:453, the idle path): the run
-    boundary as seen at IDLE time - the max message id of a non-assistant
-    row (the run's trigger row: user / system / tool). The model-error
-    path persists a SYSTEM row and a failed run writes no assistant row,
-    so a boundary at the last non-assistant row excludes every EARLIER
-    run's assistant text while keeping a same-run empty assistant row
-    (mid-run) inside the bounded window. 0 when no such row exists (the
-    scan is then unbounded - nothing to bound against)."""
+    boundary as seen at IDLE time - the max message id of a non-
+    assistant row. LEGACY fallback only (round 3): a settled run now
+    persists its OWN boundary with the stamp (last_settled_boundary -
+    the max id captured BEFORE the claimed body ran), which is exact;
+    this heuristic covers conversations whose settle predates the
+    column. It is imperfect by construction (CodeRabbit, watch.py:129):
+    the file-change summary is a SYSTEM row persisted AFTER the final
+    assistant message, so a heuristic boundary can exclude the run's
+    own status - the stamped boundary supersedes it."""
     async with open_db() as db:
         cur = await db.execute(
             "SELECT COALESCE(MAX(id), 0) FROM messages"
@@ -2448,17 +2480,48 @@ async def get_last_run_boundary(conversation_id: int) -> int:
         return int(row[0]) if row else 0
 
 
-async def stamp_conversation_settled(conversation_id: int, end_state: str) -> None:
+async def stamp_conversation_settled(
+    conversation_id: int,
+    end_state: str,
+    *,
+    status: str = "",
+    gen: int | None = None,
+    boundary: int | None = None,
+) -> None:
     """#1334 review (CodeRabbit, watch.py:451): persist the run's end
     state on the conversation so the idle shortcut reads it for EVERY
     conversation shape - an ordinary chat has no agents row, so
-    last_status can never establish its last run state. Best-effort: a
-    stamp failure never kills the settle (the idle shortcut keeps its
-    agent-pinned fallback)."""
+    last_status can never establish its last run state. Round 3
+    (CodeRabbit, loop.py:5166): the claim releases BEFORE this stamp
+    lands, so a later run can settle first - ``gen`` keys the stamp to
+    the claiming run's generation (the same guard shape as the tape's
+    claim-release): with a generation the write is refused unless the
+    stored generation is OLDER, so a stale run never overwrites a newer
+    run's state. ``status`` (round 3, watch.py:129) is the final
+    assistant text the wrapper captured for this run; the idle shortcut
+    reads it with the state, so an empty final message falls back to the
+    end-state word instead of a backward scan. Best-effort: a stamp
+    failure never kills the settle."""
     async with open_db() as db:
+        if gen is not None:
+            cur = await db.execute(
+                "SELECT last_settled_gen FROM conversations WHERE id = ?",
+                (int(conversation_id),),
+            )
+            row = await cur.fetchone()
+            prev = int(row[0]) if row and row[0] is not None else -1
+            if int(gen) <= prev:
+                # A newer run already stamped: this run is stale.
+                return
         await db.execute(
-            "UPDATE conversations SET last_settled_state = ? WHERE id = ?",
-            (str(end_state), int(conversation_id)),
+            "UPDATE conversations"
+            " SET last_settled_state = ?, last_settled_status = ?,"
+            " last_settled_gen = ?, last_settled_boundary = ?"
+            " WHERE id = ?",
+            (str(end_state), str(status or ""),
+             int(gen) if gen is not None else -1,
+             int(boundary) if boundary is not None else None,
+             int(conversation_id)),
         )
         await db.commit()
 

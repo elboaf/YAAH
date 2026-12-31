@@ -985,3 +985,272 @@ async def test_idle_shortcut_no_stamp_no_agent_reads_done():
     a = await create_conversation("sn-sub", workspace=WS)
     b = await create_conversation("sn-target", workspace=WS)
     assert await watch._last_end_state(b) == "done"
+
+
+# --------------------------------- review round 3: cross-kind batch mix
+
+@pytest.mark.asyncio
+async def test_peer_note_beside_watch_notice_keeps_watch_meta(monkeypatch):
+    """#1334 review round 3 (CodeRabbit, loop.py:2645): a batch carrying
+    a peer note AND a watch notice gets the mixed_rows flag - the peer
+    split alone would pass the watch item without its metadata (a single
+    watch item never triggers the watch split), persisting the notice as
+    an unlabeled row. The split fires each stamped item as its own
+    labeled follow-up."""
+    from backend.agent import loop as loop_mod
+
+    fired: list = []
+
+    def _fake_run_agent(cid, text, *a, **k):
+        fired.append((text, k.get("user_meta")))
+
+        async def _gen():
+            yield '{"type": "done"}'
+
+        return _gen()
+
+    monkeypatch.setattr(loop_mod, "run_agent", _fake_run_agent)
+    monkeypatch.setattr(loop_mod, "agent_is_running", lambda cid: False)
+    peer = {"sender_conversation_id": 55, "sender_name": "gamma"}
+    w = {"target_conversation_id": 101, "target_name": "alpha"}
+    items = [
+        {"id": 1, "text": "the peer note", "peer_note": peer},
+        {"id": 2, "text": "the watch notice", "watch_notice": w},
+    ]
+    meta = loop._server_batch_user_meta(items)
+    assert isinstance(meta, dict)
+    assert isinstance(meta.get("mixed_rows"), list), meta
+    await detached._followup_turn(
+        7, items, workspace="", model="", effort=None, subagent_scope="",
+        user_meta=meta,
+    )
+    while detached._run_tasks:
+        await asyncio.gather(*list(detached._run_tasks),
+                             return_exceptions=True)
+        await asyncio.sleep(0)
+    # Two fires: each stamped item keeps its OWN label - the watch
+    # notice never rides the peer split without its metadata.
+    assert len(fired) == 2, fired
+    metas = [m for _, m in fired]
+    assert any(isinstance(m, dict) and "peer_note" in m for m in metas)
+    assert any(isinstance(m, dict) and "watch_notice" in m for m in metas)
+
+
+@pytest.mark.asyncio
+async def test_peer_note_beside_plain_and_watch_splits(monkeypatch):
+    """The cross-kind mix beside a PLAIN item: the two stamped items
+    fire as their own labeled follow-ups, the plain item rides one
+    unlabeled follow-up."""
+    from backend.agent import loop as loop_mod
+
+    fired: list = []
+
+    def _fake_run_agent(cid, text, *a, **k):
+        fired.append((text, k.get("user_meta")))
+
+        async def _gen():
+            yield '{"type": "done"}'
+
+        return _gen()
+
+    monkeypatch.setattr(loop_mod, "run_agent", _fake_run_agent)
+    monkeypatch.setattr(loop_mod, "agent_is_running", lambda cid: False)
+    peer = {"sender_conversation_id": 55, "sender_name": "gamma"}
+    w = {"target_conversation_id": 101, "target_name": "alpha"}
+    items = [
+        {"id": 1, "text": "the plain item"},
+        {"id": 2, "text": "the peer note", "peer_note": peer},
+        {"id": 3, "text": "the watch notice", "watch_notice": w},
+    ]
+    meta = loop._server_batch_user_meta(items)
+    assert isinstance(meta, dict)
+    assert isinstance(meta.get("mixed_rows"), list), meta
+    await detached._followup_turn(
+        7, items, workspace="", model="", effort=None, subagent_scope="",
+        user_meta=meta,
+    )
+    while detached._run_tasks:
+        await asyncio.gather(*list(detached._run_tasks),
+                             return_exceptions=True)
+        await asyncio.sleep(0)
+    assert len(fired) == 3, fired
+    labeled = [m for _, m in fired
+               if isinstance(m, dict)
+               and ("peer_note" in m or "watch_notice" in m)]
+    plain = [m for _, m in fired if not isinstance(m, dict)
+             or ("peer_note" not in m and "watch_notice" not in m)]
+    assert len(labeled) == 2 and len(plain) == 1
+
+
+# ------------------------------- review round 3: status never crosses
+
+def test_stamped_boundary_covers_final_assistant_after_system_row():
+    """#1334 review round 3 (CodeRabbit, watch.py:129): the settling run
+    persists its OWN captured boundary with the stamp - the file-change
+    summary is a SYSTEM row persisted AFTER the final assistant message;
+    the get_last_run_boundary heuristic lands on it and excludes the
+    run's own status, but the STAMPED boundary (captured before the body
+    ran) keeps every row of the run inside the bounded window."""
+    import asyncio as _a
+
+    async def _run():
+        b = await create_conversation("bd-target", workspace=WS)
+        await add_message(b, "user", "the ask")
+        # The wrapper captures the boundary BEFORE the body runs.
+        boundary = await database.get_max_message_id(b)
+        await add_message(b, "assistant", "The run's real status.")
+        # The file-change summary: a SYSTEM row AFTER the final
+        # assistant message.
+        await add_message(b, "system", '{"file_changes": {"files": []}}')
+        await database.stamp_conversation_settled(
+            b, "done", status="The run's real status.", boundary=boundary)
+        meta = await database.get_conversation_meta(b)
+        assert meta["last_settled_boundary"] == boundary, meta
+        # The bounded scan at the STAMPED boundary keeps the run's own
+        # status; the heuristic boundary would have dropped it.
+        rows = await get_message_rows(b, limit=200)
+        window = [r for r in rows
+                  if int(r["id"]) > int(meta["last_settled_boundary"])]
+        assert any(r["role"] == "assistant"
+                   and "real status" in (r.get("content") or "")
+                   for r in window), window
+        heur = await database.get_last_run_boundary(b)
+        hwindow = [r for r in rows if int(r["id"]) > heur]
+        assert not any(r["role"] == "assistant"
+                       and "real status" in (r.get("content") or "")
+                       for r in hwindow), hwindow
+
+    _a.run(_run())
+
+
+@pytest.mark.asyncio
+async def test_idle_shortcut_reads_persisted_status(monkeypatch):
+    """Round 3 (CodeRabbit, watch.py:129): the settled run persists its
+    final assistant status with its state stamp; the idle shortcut reads
+    it - no backward scan. An EMPTY final message (NULL/'' status) falls
+    back to the end-state word, never an earlier message."""
+    fired: list[str] = []
+
+    def _fake_run_agent(conv_id, text, workspace, **kw):
+        fired.append(text)
+
+        async def _gen():
+            yield {"type": "done"}
+
+        return _gen()
+
+    monkeypatch.setattr(loop, "run_agent", _fake_run_agent)
+    a = await create_conversation("ps-sub", workspace=WS)
+    b = await create_conversation("ps-target", workspace=WS)
+    await database.stamp_conversation_settled(
+        b, "done", status="The captured final status.")
+    res = await _watch(a, "ps-target")
+    assert res.get("fired_immediately") is True, res
+    tasks = [t for t in detached._run_tasks if not t.done()]
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    assert fired and "The captured final status." in fired[-1]
+
+    # Empty status: the notice falls back to the end-state word.
+    fired.clear()
+    c = await create_conversation("pe-sub", workspace=WS)
+    d = await create_conversation("pe-target", workspace=WS)
+    await add_message(d, "user", "old ask")
+    await add_message(d, "assistant", "An earlier run's text.")
+    await database.stamp_conversation_settled(d, "error", status="")
+    res = await _watch(c, "pe-target")
+    assert res.get("fired_immediately") is True, res
+    tasks = [t for t in detached._run_tasks if not t.done()]
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    assert fired, "the follow-up turn must carry the notice"
+    assert "An earlier run's text." not in fired[-1]
+    assert "failed" in fired[-1]
+
+
+def test_scan_never_crosses_the_run_boundary():
+    """Round 3 (CodeRabbit, watch.py:129): the bounded status scan never
+    crosses the boundary - an empty assistant row at the boundary does
+    not backward-scan to an earlier run's text; '' falls back to the
+    end-state word."""
+    import asyncio as _a
+
+    async def _run():
+        b = await create_conversation("xb-target", workspace=WS)
+        await add_message(b, "user", "run one ask")
+        await add_message(b, "assistant", "Run one's success text.")
+        await add_message(b, "user", "run two ask")
+        await add_message(b, "assistant", "")  # empty final message
+        boundary = await database.get_last_run_boundary(b)
+        status = await watch._target_last_assistant_status(
+            b, since_id=boundary)
+        assert status == "", status
+
+    _a.run(_run())
+
+
+# ---------------------------- review round 3: generation-keyed stamp
+
+@pytest.mark.asyncio
+async def test_settled_stamp_generation_keyed():
+    """#1334 review round 3 (CodeRabbit, loop.py:5166): the claim
+    releases before the stamp lands, so a later run can settle first -
+    a STALE run's stamp (older generation) is refused; it never
+    overwrites the newer run's state. A newer stamp always wins."""
+    b = await create_conversation("gk-target", workspace=WS)
+    await database.stamp_conversation_settled(b, "done", gen=5)
+    await database.stamp_conversation_settled(b, "error", gen=3)  # stale
+    meta = await database.get_conversation_meta(b)
+    assert meta["last_settled_state"] == "done", meta
+    await database.stamp_conversation_settled(b, "cancelled", gen=7)
+    meta = await database.get_conversation_meta(b)
+    assert meta["last_settled_state"] == "cancelled", meta
+    assert meta["last_settled_gen"] == 7, meta
+
+
+def test_wrapper_orders_stamp_after_claim_release_with_gen_guard():
+    """Round 3 (CodeRabbit, loop.py:5166): the run wrapper stamps AFTER
+    the claim release (the finally order is fixed: release -> watch fire
+    -> stamp) AND the stamp carries the run's claim generation - a
+    stale stamp is refused by the generation guard, so an earlier run
+    that settles late never overwrites a newer run's state. This test
+    exercises the WRAPPER's ordering contract end to end: claim, run,
+    release, then the generation-keyed stamp - the ordering the direct
+    stamp writes never covered."""
+    import asyncio as _a
+    import inspect
+
+    src = inspect.getsource(loop.run_agent)
+    # The wrapper's finally: the claim release pops the generation, the
+    # watch fire follows, and the stamp lands last - carrying the run's
+    # generation (_watch_gen) into the generation-keyed stamp.
+    i_release = src.index("gen = _run_gen.pop(conversation_id, None)")
+    i_watch = src.index("fire_watch_notices(")
+    i_stamp = src.index("stamp_conversation_settled(")
+    assert i_release < i_watch < i_stamp
+    assert "gen=_watch_gen" in src[i_stamp:], src[i_stamp:i_stamp + 400]
+
+    async def _run():
+        b = await create_conversation("wo-target", workspace=WS)
+        # Claim: run 1 takes generation N.
+        loop._running_convs.add(b)
+        loop._run_gen_next += 1
+        loop._run_gen[b] = loop._run_gen_next
+        gen1 = loop._run_gen[b]
+        # Run 2 claims a NEWER generation, settles, and stamps first.
+        loop._run_gen_next += 1
+        loop._run_gen[b] = loop._run_gen_next
+        await database.stamp_conversation_settled(
+            b, "done", status="run two", gen=loop._run_gen[b])
+        # Run 1's finally now lands: the claim releases, then the STALE
+        # stamp is refused by the generation guard - run two's state
+        # survives.
+        loop._running_convs.discard(b)
+        loop._run_gen.pop(b, None)
+        await database.stamp_conversation_settled(
+            b, "error", status="run one (late)", gen=gen1)
+        meta = await database.get_conversation_meta(b)
+        assert meta["last_settled_state"] == "done", meta
+        assert meta["last_settled_status"] == "run two", meta
+
+    _a.run(_run())

@@ -124,6 +124,14 @@ async def _target_last_assistant_status(target_id: int,
         from backend.db.database import get_message_rows
 
         rows = await get_message_rows(int(target_id), limit=200)
+        # #1334 review round 3 (CodeRabbit, watch.py:129): the scan
+        # NEVER crosses the run boundary - an earlier run's text (or an
+        # earlier message inside this run) never supplies the status by
+        # backward scan past the boundary. When the window holds no
+        # non-empty assistant row (the final assistant message was
+        # empty), '' falls back to the end-state word in notice_text.
+        # The live path's captured final status (last_settled_status)
+        # covers the settlement shape.
         if since_id is not None:
             rows = [r for r in rows if int(r.get("id") or 0) > int(since_id)]
         for row in reversed(rows or []):
@@ -132,8 +140,8 @@ async def _target_last_assistant_status(target_id: int,
             status = _first_sentence(row.get("content") or "")
             if status:
                 return status
-            # An empty assistant row: keep looking further back (within
-            # the bounded window - an earlier run's text never leaks in).
+            # An empty assistant row: keep looking further back - but
+            # ONLY inside the bounded window (never past the boundary).
     except Exception:  # noqa: BLE001 - a missing message never blocks the notice
         log.exception("watch status read for target %s failed", target_id)
     return ""
@@ -451,25 +459,51 @@ async def watch_run_create(subscriber_id: int, target, workspace: str | None,
     # subscriber never receives two notices for one watch.
     end_state = await _last_end_state(target_id)
     name = target_name
-    # #1334 review (CodeRabbit, watch.py:453): the idle path's status
-    # scan is bounded to the target's LAST RUN - the boundary is the
-    # max message id of any SYSTEM row (the model-error path persists
-    # one). Without it a target whose last run FAILED (no assistant
-    # message) would fall back through the unbounded scan to an earlier
-    # run's success text. A capture failure leaves the boundary None
-    # (the old unbounded scan - best-effort, never a killed watch).
+    # #1334 review round 3 (CodeRabbit, watch.py:129): the settled run
+    # PERSISTS its final assistant status with its state stamp
+    # (last_settled_status). When the stamp exists, its status is the
+    # notice's status - an EMPTY final assistant message falls back to
+    # the end-state word, never a backward scan surfacing an earlier
+    # message. The bounded scan (round 2) stays for conversations whose
+    # settle predates the status column (NULL status): the boundary is
+    # the max id of a USER/TOOL row (the run's trigger) - the file-
+    # change summary and the failure note are SYSTEM rows persisted
+    # AFTER the final assistant message, and a non-assistant boundary
+    # would exclude the run's own status.
+    status = ""
+    _settled_boundary: int | None = None
+    _settled_stamp = False
     try:
-        _idle_boundary = await get_last_run_boundary(target_id)
+        _conv = await get_conversation_meta(int(target_id))
+        _settled_stamp = bool(
+            (_conv or {}).get("last_settled_state"))
+        status = str((_conv or {}).get("last_settled_status") or "")
+        _sb = (_conv or {}).get("last_settled_boundary")
+        if _sb is not None:
+            _settled_boundary = int(_sb)
     except Exception:  # noqa: BLE001
-        log.exception("idle watch run-boundary capture on %s failed",
+        log.exception("idle watch settled-status read on %s failed",
                       target_id)
-        _idle_boundary = None
-    if not _idle_boundary:
-        # 0 = no SYSTEM row ever persisted: nothing to bound against,
-        # the scan stays unbounded (the old behavior).
-        _idle_boundary = None
-    status = await _target_last_assistant_status(
-        target_id, since_id=_idle_boundary)
+    if not status and not _settled_stamp:
+        # No settle stamp at all (the conversation never settled under
+        # the stamp column): the legacy bounded scan - the boundary is
+        # the heuristic, best-effort. A stamped run with an EMPTY final
+        # status does NOT scan: the notice falls back to the end-state
+        # word (the stamp says this run authored no text; an earlier
+        # message is not this run's status).
+        try:
+            _settled_boundary = await get_last_run_boundary(target_id)
+        except Exception:  # noqa: BLE001
+            log.exception(
+                "idle watch run-boundary capture on %s failed",
+                target_id)
+            _settled_boundary = None
+        if not _settled_boundary:
+            # 0 = no non-assistant row ever persisted: nothing to bound
+            # against, the scan stays unbounded.
+            _settled_boundary = None
+        status = await _target_last_assistant_status(
+            target_id, since_id=_settled_boundary)
     text = notice_text(name, end_state, status)
     if await retire_run_watch(subscriber_id, target_id, "fired"):
         deliver_watch_notice(int(subscriber_id), text, target_id, name,

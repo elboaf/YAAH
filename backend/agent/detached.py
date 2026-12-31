@@ -568,6 +568,43 @@ async def _followup_turn(conversation_id: int, items: list[dict], *,
     # target's multiple notices are one row's worth of one sender.
     _wn_stamps = [it.get("watch_notice") for it in items
                   if isinstance(it.get("watch_notice"), dict)]
+    # #1334 review round 3 (CodeRabbit, loop.py:2645): the cross-kind
+    # mix. A batch carrying BOTH peer notes and watch notices splits on
+    # the caller's ``mixed_rows`` flag (or the stamps on the items):
+    # EVERY stamped item fires as its own labeled follow-up - the peer
+    # split alone would pass a watch notice without its metadata (a
+    # single watch item never triggers the watch split below).
+    _mixed_flag = (isinstance(user_meta, dict)
+                   and isinstance(user_meta.get("mixed_rows"), list))
+    if not mixed and (_mixed_flag
+                      or (_pn_stamps and _wn_stamps)):
+        mixed = True
+        stamped = [it for it in items
+                   if isinstance(it.get("peer_note"), dict)
+                   or isinstance(it.get("watch_notice"), dict)]
+        plain_items = [it for it in items
+                       if not isinstance(it.get("peer_note"), dict)
+                       and not isinstance(it.get("watch_notice"), dict)]
+        if plain_items:
+            await _followup_turn(
+                conversation_id, plain_items,
+                workspace=workspace, model=model, effort=effort,
+                subagent_scope=subagent_scope,
+                user_meta=None if _mixed_flag else user_meta,
+                scheduled=scheduled,
+            )
+        for it in stamped:
+            if isinstance(it.get("peer_note"), dict):
+                _um = {"peer_note": dict(it["peer_note"])}
+            else:
+                _um = {"watch_notice": dict(it["watch_notice"])}
+            await _followup_turn(
+                conversation_id, [it],
+                workspace=workspace, model=model, effort=effort,
+                subagent_scope=subagent_scope,
+                user_meta=_um, scheduled=scheduled,
+            )
+        return
     if not mixed and (
             (isinstance(user_meta, dict)
              and isinstance(user_meta.get("watch_rows"), list))
