@@ -657,3 +657,44 @@ async def test_recovery_fire_does_not_persist_a_second_user_row(
     assert len(client.calls) >= 2, client.calls
     assert user_rows_after == user_rows_mid, (user_rows_mid,
                                                user_rows_after)
+
+
+@pytest.mark.asyncio
+async def test_stop_during_the_notice_write_drops_the_hold(
+        monkeypatch, _capture):
+    """Review #1475 (the bot's narrowing): a Stop landing DURING the
+    settle's notice-write await (after the item was appended) drops the
+    held continuation - the claim-release flush never rechecks, so the
+    settle drops it by identity before the run ends."""
+    _small_window(monkeypatch, window=256_000)
+    cid = await _foldable_conversation("1471-notice-race")
+    flushes, fires = _capture
+
+    real_add = agent_loop.add_message
+
+    async def _slow_notice(conv, role, content, *a, **kw):
+        row = await real_add(conv, role, content, *a, **kw)
+        if role == "system" and "resuming with the folded history" in content:
+            # The Stop lands in the notice-write window: cancel_ev is
+            # set AFTER the item was appended to _pending_notices.
+            ev = agent_loop._cancel_events.get(conv)
+            if ev is not None:
+                ev.set()
+        return row
+
+    monkeypatch.setattr(agent_loop, "add_message", _slow_notice)
+
+    client = StepClient([
+        ("overflow", 262_197, 262_144),
+        ("text", "done"),
+    ])
+    monkeypatch.setattr(agent_loop.model_client, "chat", client.chat)
+    _flaky_rebuild(monkeypatch, client)
+
+    out = [json.loads(l) async for l in agent_loop.run_agent(
+        cid, "CONTINUE-THE-WORK " + "g" * 40, ".")]
+    assert not any(e["type"] == "done" for e in out)
+    # The drop caught the Stop: nothing held, nothing fired.
+    assert all(f == [] for f in flushes), flushes
+    assert fires == [], fires
+    assert _held(cid) == [], _held(cid)

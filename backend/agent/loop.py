@@ -6569,16 +6569,17 @@ async def _run_agent_claimed(
                                 _overflow_resume_chain[conversation_id] = (
                                     _resume_hops)
                             if _resume_text:
-                                _pending_notices.setdefault(
-                                    conversation_id, [],
-                                ).append({
+                                _held_item = {
                                     "text": _resume_text,
                                     "unattended_stamp": bool(scheduled),
                                     "resume_after_fold": True,
                                     "run_generation": _resume_gen,
                                     "origin": _resume_origin,
                                     "resume_hops": _resume_hops,
-                                })
+                                }
+                                _pending_notices.setdefault(
+                                    conversation_id, [],
+                                ).append(_held_item)
                                 # #1471 acceptance: the visible transcript
                                 # notice, persisted ONLY now that the hold
                                 # succeeded - the row never promises a
@@ -6595,6 +6596,36 @@ async def _run_agent_claimed(
                                             "conv=%s: %s",
                                             conversation_id, e,
                                         )
+                                # #1475 review round (Stop after the hold):
+                                # the notice write above awaits; a Stop
+                                # landing in THAT window set cancel_ev (or
+                                # stamped the hard-Stop hold) after the item
+                                # was appended - and the claim-release flush
+                                # never rechecks, so the held item would
+                                # fire behind the user's back. Drop it
+                                # (by identity): a user Stop is terminal
+                                # for the resume even when it lands here.
+                                if (
+                                    cancel_ev.is_set()
+                                    or hold_after_stop(
+                                        conversation_id,
+                                        _detached._generation_of(
+                                            conversation_id),
+                                    )
+                                ):
+                                    _held = _pending_notices.get(
+                                        conversation_id) or []
+                                    for _i, _it in enumerate(_held):
+                                        if _it is _held_item:
+                                            del _held[_i]
+                                            break
+                                    log.info(
+                                        "overflow auto-resume (#1471): conv "
+                                        "%s - Stop landed during the notice "
+                                        "write; the held continuation was "
+                                        "dropped",
+                                        conversation_id,
+                                    )
                             # The bound's per-run half: this run never
                             # holds a second resume (a second settle in
                             # the SAME run - the resume that overflows
