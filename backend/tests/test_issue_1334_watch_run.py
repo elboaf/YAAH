@@ -1415,6 +1415,38 @@ async def test_idle_path_say_title_after_text_keeps_status(monkeypatch):
     assert meta["last_settled_status"] == "The final message.", meta
 
 
+@pytest.mark.asyncio
+async def test_idle_path_text_say_file_changes_keeps_status(monkeypatch):
+    """Round 5 (CodeRabbit, loop.py:5265): a run emits ``file_changes``
+    AFTER the final text - say/title already closed the emission. The
+    file_changes frame is NOT a text emission: it must neither reset the
+    captured status to '' nor fold an empty emission over it, so the
+    idle notice still carries the final message. The sequence
+    text -> say -> file_changes -> done keeps the status."""
+    import backend.agent.loop as loop_mod
+
+    b = await create_conversation("say-filechanges-status", workspace=WS)
+    orig = loop_mod.run_agent
+
+    async def _fake_claimed(*a, **kw):
+        # The final assistant message, the say trailer, then the
+        # file-changes chip the run emits after the final text.
+        for line in (
+                {"type": "text", "text": "The final message."},
+                {"type": "say", "text": "spoken briefing."},
+                {"type": "file_changes", "summary": "1 file changed"},
+                {"type": "done"},
+        ):
+            yield json.dumps(line)
+
+    monkeypatch.setattr(loop_mod, "_run_agent_claimed", _fake_claimed)
+    events = await _collect(orig(b, "go", WS))
+    assert events[-1]["type"] == "done"
+    meta = await database.get_conversation_meta(b)
+    # The file_changes frame did NOT reset the captured status.
+    assert meta["last_settled_status"] == "The final message.", meta
+
+
 def test_wrapper_orders_stamp_after_claim_release_with_gen_guard():
     """Round 3 (CodeRabbit, loop.py:5166), retargeted round 4: the run
     wrapper stamps the settled state BEFORE the claim release (the

@@ -5251,6 +5251,15 @@ async def run_agent(
                     if _status_emission:
                         _final_assistant_status = _status_emission
                         _status_emission = ""
+                elif payload.get("type") in ("file_changes",):
+                    # Round 5 (CodeRabbit, loop.py:5265): the
+                    # file-changes chip can land AFTER the final
+                    # text - say/title already closed the emission.
+                    # It carries no emission text: it neither folds
+                    # an empty emission over the captured status nor
+                    # resets it, so a text -> say -> file_changes
+                    # -> done sequence keeps the final status.
+                    pass
                 elif payload.get("type") not in (
                         "model_call", "usage", "done", "error", "stopped"):
                     # A non-text frame ends the current emission's text:
