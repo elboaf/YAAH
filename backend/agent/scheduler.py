@@ -1534,6 +1534,16 @@ async def _run_and_settle(
             f"(agent {aid}, conv {conv_id})",
         )
     # #1139: no retention trim for scheduled agents — every run stays.
+    # #1334 review (CodeRabbit): the run-end watch check lives ONLY at
+    # the run's claim-release point (run_agent's finally, outside the
+    # Stop-hold guard) — which covers this fire's run too. A SECOND
+    # check here was a run-mixing hazard: settlement awaits
+    # _ensure_future_slot and _patch first, so a LATER fire that starts
+    # inside those awaits (with a fresh watch subscribed to it) could
+    # have THIS fire's settle claim and fire the later fire's watch
+    # with the wrong end state. Cooperative stops are covered as well:
+    # a stopped fire releases its claim and fires with 'cancelled', not
+    # 'done' (stopped leaves ok=True).
 
 
 async def _ensure_future_slot(aid: str, run_token: str | None = None,

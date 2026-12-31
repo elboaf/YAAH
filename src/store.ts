@@ -111,7 +111,11 @@ export interface ChatMessage {
    *  row carries {"peer_note": {...}} and renders as a labeled chip. */
   meta?: { agent_prompt?: boolean;
            peer_note?: { sender_conv_id?: number | null;
-                         sender_name?: string } } | null
+                         sender_name?: string };
+           /** #1334: a watch-notice row carries {"watch_notice": {...}}
+            *  and renders as a labeled chip (same family as peer notes). */
+           watch_notice?: { target_conv_id?: number | null;
+                           target_name?: string; end_state?: string } } | null
   /** #1386: attribution flag of the persisted `say` line - true when the
    *  line is the heuristic fallback, not a model briefing. Round-tripped by
    *  the remote transcript edit (the local path re-reads it from history). */
