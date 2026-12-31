@@ -6379,39 +6379,60 @@ async def _run_agent_claimed(
                         })
                 # #1471: the fold-committed auto-resume. One per turn
                 # (the flag is set here, so a resume that overflows and
-                # settles again never fires a second one). A user Stop
-                # is terminal: cancel_ev set -> no resume. The fire goes
-                # through the detached continuation machinery (the same
-                # path as a queued notice): a continuation turn with no
-                # generation stamp, fired after this run's claim release
-                # so it never sees this run as busy. The resume text is
-                # the session's own last user message - the run replays
-                # from the database (folded) and continues the work.
+                # settles again never fires a second one). The resume
+                # rides the held-notices mechanism (_pending_notices):
+                # run_agent's finally flushes it AFTER the claim release,
+                # so the continuation never sees the ending run as busy.
+                # The resume text is the session's own last user message
+                # - the run replays from the database (folded) and
+                # continues the work.
+                nonlocal _overflow_resume_fired
+                # Stop discipline (#1421): never auto-fire behind a hard
+                # Stop hold - the durable form of "the user stopped" (the
+                # hold survives even when cancel_ev is already clear at
+                # settle time). A user Stop is terminal for the resume.
+                from backend.agent import detached as _detached
                 if (
                     resume_after_fold
                     and not cancel_ev.is_set()
+                    and not hold_after_stop(
+                        conversation_id,
+                        _detached._generation_of(conversation_id),
+                    )
                     and not _overflow_resume_fired
                 ):
                     _overflow_resume_fired = True
                     try:
-                        from backend.agent import detached as _detached
-
                         _resume_text = await get_last_user_message(
                             conversation_id
                         )
                         if _resume_text:
-                            _detached.deliver_notices(
-                                conversation_id,
-                                [{"text": _resume_text}],
-                                workspace=turn_workspace,
-                                model=model_override,
-                                effort=effort_override,
-                                subagent_scope=subagent_scope,
-                                scheduled=scheduled,
-                            )
+                            # The claim-race rule (same as the run-end
+                            # hand-off, #1133 review): the OWNING run
+                            # still HOLDS its claim at settle time, so a
+                            # direct deliver_notices fire would see the
+                            # ending run as busy, re-queue the item and
+                            # strand it (no rescue watches an unstamped
+                            # item). The resume rides the SAME held-
+                            # notices mechanism instead: run_agent's
+                            # finally flushes it AFTER the claim release,
+                            # so the continuation never sees busy.
+                            # #1441 discipline: when the dying run is
+                            # itself an unattended (scheduled) fire, the
+                            # resume is its continuation - stamp it so a
+                            # LATER scheduled fire never replays it as
+                            # model input (the same filter the queue
+                            # notices carry).
+                            _pending_notices.setdefault(
+                                conversation_id, [],
+                            ).append({
+                                "text": _resume_text,
+                                "unattended_stamp": bool(scheduled),
+                            })
                             log.info(
                                 "overflow auto-resume (#1471): conv %s - "
-                                "fold committed, continuation fired",
+                                "fold committed, continuation held for "
+                                "the claim-release flush",
                                 conversation_id,
                             )
                         else:
