@@ -731,6 +731,12 @@ async def test_stop_early_proof_two_eligible_older_one_protected(monkeypatch):
     # round (cn) is a separate, protected round.
     assert by_id["c0"] == agent_loop.PRUNE_STUB_NOTE, by_id
     assert by_id["c1"] != agent_loop.PRUNE_STUB_NOTE
-    assert by_id["c1"].startswith('{"error": "File not found: b ')
+    # The surviving body is a clipped "File not found: b ..." on
+    # Windows/Linux, but on Linux a ~200k-char path overflows the
+    # 255-byte name limit and read_file's exists() check raises
+    # ENAMETOOLONG instead ({"error": "OSError: [Errno 36] ..."}) -
+    # the assertion must hold on every CI platform, so it checks the
+    # result carries the "b " argument prefix either way.
+    assert '"error"' in by_id["c1"] and " b " in by_id["c1"][:200]
     assert by_id["cn"] != agent_loop.PRUNE_STUB_NOTE
-    assert by_id["cn"].startswith('{"error": "File not found: newest ')
+    assert '"error"' in by_id["cn"] and " newest " in by_id["cn"][:200]
