@@ -10,6 +10,7 @@ import os
 import re
 import sys
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import aiosqlite
@@ -297,6 +298,29 @@ CREATE TABLE IF NOT EXISTS board_entries (
     workspace TEXT,
     conversation_id INTEGER
 );
+
+-- #1334: run-end watches (watch_run). One durable row per
+-- (subscriber, target) pair - the ROW survives a backend restart; the
+-- NOTICE delivery it motivates is best-effort process-local (the issue's
+-- stated v1 boundary: a fired-without-delivery watch leaves a missing
+-- notice, never a stuck watch). Deleting either conversation settles the
+-- row through the FK cascades - constraints, not code.
+CREATE TABLE IF NOT EXISTS run_watches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    subscriber_conversation_id INTEGER NOT NULL
+        REFERENCES conversations(id) ON DELETE CASCADE,
+    target_conversation_id INTEGER NOT NULL
+        REFERENCES conversations(id) ON DELETE CASCADE,
+    state TEXT NOT NULL DEFAULT 'active'
+        CHECK (state IN ('active', 'fired', 'expired', 'cancelled')),
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    expires_at TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_run_watches_pair
+    ON run_watches(subscriber_conversation_id, target_conversation_id);
+CREATE INDEX IF NOT EXISTS idx_run_watches_target
+    ON run_watches(target_conversation_id, state);
 """
 
 
@@ -440,6 +464,45 @@ async def get_db() -> aiosqlite.Connection:
         # Per-session cumulative output tokens across all turns (#627).
         await db.execute(
             "ALTER TABLE conversations ADD COLUMN completion_tokens_total INTEGER"
+        )
+    if "last_settled_state" not in conv_cols:
+        # #1334 review (CodeRabbit, watch.py:451): the run-end watch's
+        # idle shortcut needs the target's last run end state for EVERY
+        # conversation shape - an ordinary chat has no agents row, so
+        # last_status cannot establish it. The run wrapper stamps this
+        # column at settle ('done' / 'error' / 'cancelled'); NULL = no
+        # run has ever settled on this conversation.
+        await db.execute(
+            "ALTER TABLE conversations ADD COLUMN last_settled_state TEXT"
+        )
+    if "last_settled_status" not in conv_cols:
+        # #1334 review round 3 (CodeRabbit, watch.py:129): the final
+        # assistant status of the run that last settled, persisted WITH
+        # the state stamp. The idle shortcut reads it directly, so an
+        # empty final assistant message falls back to the end-state word
+        # instead of a backward scan surfacing an earlier message.
+        await db.execute(
+            "ALTER TABLE conversations ADD COLUMN last_settled_status TEXT"
+        )
+    if "last_settled_boundary" not in conv_cols:
+        # #1334 review round 3 (CodeRabbit, watch.py:129): the run
+        # boundary the settling run captured BEFORE its claimed body
+        # ran (the exact since_id) - persisted with the stamp so the
+        # idle shortcut's scan is bounded to THAT run exactly, not to
+        # the get_last_run_boundary heuristic (which can land on the
+        # file-change summary system row persisted after the final
+        # assistant message and exclude the run's own status).
+        await db.execute(
+            "ALTER TABLE conversations ADD COLUMN last_settled_boundary INTEGER"
+        )
+    if "last_settled_gen" not in conv_cols:
+        # #1334 review round 3 (CodeRabbit, loop.py:5166): the run
+        # generation the stamp belongs to. The claim releases BEFORE the
+        # stamp lands, so a later run can settle first; the stamp is
+        # generation-keyed - a stale run's stamp is refused, never
+        # overwriting the newer run's state.
+        await db.execute(
+            "ALTER TABLE conversations ADD COLUMN last_settled_gen INTEGER"
         )
     if "chat_type" not in conv_cols:
         # 'chat' = a normal conversation; 'agent' = a scheduled agent's pinned
@@ -1256,7 +1319,9 @@ async def get_conversation(conversation_id: int) -> dict | None:
 _CONVERSATION_META_COLUMNS = (
     "id, title, workspace, created_at, updated_at, chat_type, model, effort,"
     " subagent_model, session_goal, session_todos, context_tokens,"
-    " context_model, cost_spent, completion_tokens_total"
+    " context_model, cost_spent, completion_tokens_total,"
+    " last_settled_state, last_settled_status, last_settled_gen,"
+    " last_settled_boundary"
 )
 
 
@@ -2377,6 +2442,119 @@ async def get_message_rows(
     return [_decode_message_row(r) for r in rows]
 
 
+async def get_max_message_id(conversation_id: int) -> int:
+    """#1334 review (CodeRabbit, watch.py:122): the run-end watch's status
+    lookup bounds its scan to the ended run. The wrapper captures the
+    conversation's max message id BEFORE the claimed body runs (the run's
+    trigger row is already persisted); the scan then reads only rows with
+    id > that boundary, so a failed run that wrote no assistant message
+    never reports a previous run's text. 0 when the conversation has no
+    rows (the scan is then unbounded - nothing to bound against)."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT COALESCE(MAX(id), 0) FROM messages WHERE conversation_id = ?",
+            (int(conversation_id),),
+        )
+        row = await cur.fetchone()
+        return int(row[0]) if row else 0
+
+
+async def get_last_run_boundary(conversation_id: int) -> int:
+    """#1334 review (CodeRabbit, watch.py:453, the idle path): the run
+    boundary as seen at IDLE time - the max message id of a non-
+    assistant row. LEGACY fallback only (round 3): a settled run now
+    persists its OWN boundary with the stamp (last_settled_boundary -
+    the max id captured BEFORE the claimed body ran), which is exact;
+    this heuristic covers conversations whose settle predates the
+    column. It is imperfect by construction (CodeRabbit, watch.py:129):
+    the file-change summary is a SYSTEM row persisted AFTER the final
+    assistant message, so a heuristic boundary can exclude the run's
+    own status - the stamped boundary supersedes it."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT COALESCE(MAX(id), 0) FROM messages"
+            " WHERE conversation_id = ? AND role != 'assistant'",
+            (int(conversation_id),),
+        )
+        row = await cur.fetchone()
+        return int(row[0]) if row else 0
+
+
+async def stamp_conversation_settled(
+    conversation_id: int,
+    end_state: str,
+    *,
+    status: str = "",
+    gen: int | None = None,
+    boundary: int | None = None,
+) -> None:
+    """#1334 review (CodeRabbit, watch.py:451): persist the run's end
+    state on the conversation so the idle shortcut reads it for EVERY
+    conversation shape - an ordinary chat has no agents row, so
+    last_status can never establish its last run state. Round 3
+    (CodeRabbit, loop.py:5166): the claim releases BEFORE this stamp
+    lands, so a later run can settle first - ``gen`` keys the stamp to
+    the claiming run's generation (the same guard shape as the tape's
+    claim-release): with a generation the write is refused unless the
+    stored generation is OLDER, so a stale run never overwrites a newer
+    run's state. ``status`` (round 3, watch.py:129) is the final
+    assistant text the wrapper captured for this run; the idle shortcut
+    reads it with the state, so an empty final message falls back to the
+    end-state word instead of a backward scan. Round 4 (CodeRabbit,
+    loop.py:5218/5322): the generation check and the UPDATE are ONE
+    locked statement - a BEGIN IMMEDIATE write transaction carrying the
+    stored generation in the WHERE. The old SELECT-then-UPDATE shape
+    let two concurrent stamps both pass the check, and an older stamp
+    overwrite a newer one in the gap between them. Best-effort: a stamp
+    failure never kills the settle."""
+    async with open_db() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        if gen is not None:
+            cur = await db.execute(
+                "UPDATE conversations"
+                " SET last_settled_state = ?, last_settled_status = ?,"
+                " last_settled_gen = ?, last_settled_boundary = ?"
+                " WHERE id = ?"
+                " AND (last_settled_gen IS NULL OR last_settled_gen < ?)",
+                (str(end_state), str(status or ""),
+                 int(gen),
+                 int(boundary) if boundary is not None else None,
+                 int(conversation_id), int(gen)),
+            )
+            if cur.rowcount == 0:
+                # A newer (or equal) generation already stamped: this
+                # run is stale. The guard rides the WHERE, so the check
+                # and the write are one locked step - a concurrent newer
+                # stamp can never be overtaken by an older one.
+                return
+        else:
+            await db.execute(
+                "UPDATE conversations"
+                " SET last_settled_state = ?, last_settled_status = ?,"
+                " last_settled_gen = ?, last_settled_boundary = ?"
+                " WHERE id = ?",
+                (str(end_state), str(status or ""), -1,
+                 int(boundary) if boundary is not None else None,
+                 int(conversation_id)),
+            )
+        await db.commit()
+
+
+async def get_max_settled_generation() -> int:
+    """#1334 review round 4 (CodeRabbit, loop.py:5218): the highest
+    generation any settled stamp on this backend instance's database
+    ever stored (0 when none). The run-generation counter is lifted
+    past this at claim time, so a backend restart (the in-memory
+    counter resets) can never mint generations BELOW a persisted
+    stamp's generation - the generation guard would refuse every new
+    stamp until the counter climbed back past the stored value."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT COALESCE(MAX(last_settled_gen), 0) FROM conversations")
+        row = await cur.fetchone()
+        return int(row[0]) if row else 0
+
+
 async def get_message_rows_lazy(conversation_id: int):
     """#1207 review: the transcript rows WITHOUT the UI-only payloads.
 
@@ -3145,3 +3323,142 @@ async def board_entries_since(
                 "WHERE workspace = ? AND id > ?", (ws, since))
         row = await cur.fetchone()
         return int(row["n"])
+
+
+# ---- #1334: run-end watches (watch_run) ------------------------------------
+# One durable row per (subscriber, target) pair (the unique index above).
+# The row survives a backend restart; the notice it motivates is
+# best-effort process-local. Every state flip goes through the CAS-shaped
+# helpers below (UPDATE ... WHERE state = 'active') so a concurrent settle
+# and list sweep can never double-fire or resurrect a retired watch.
+
+WATCH_DEFAULT_TIMEOUT_HOURS = 12
+WATCH_TIMEOUT_MAX_HOURS = 72
+
+
+async def upsert_run_watch(subscriber_id: int, target_id: int,
+                           timeout_hours: float = WATCH_DEFAULT_TIMEOUT_HOURS,
+                           ) -> dict:
+    """Create or REPLACE the watch on one (subscriber, target) pair
+    (#1334: stacking is the noise trap - a second watch replaces the
+    first, whatever state the first was in). Returns the stored row."""
+    now = datetime.now()
+    expires = (now + timedelta(hours=float(timeout_hours))).isoformat(
+        timespec="seconds")
+    async with open_db() as db:
+        cur = await db.execute(
+            "INSERT INTO run_watches (subscriber_conversation_id,"
+            " target_conversation_id, state, created_at, expires_at)"
+            " VALUES (?, ?, 'active', ?, ?)"
+            " ON CONFLICT(subscriber_conversation_id,"
+            " target_conversation_id) DO UPDATE SET"
+            " state = 'active', created_at = excluded.created_at,"
+            " expires_at = excluded.expires_at",
+            (int(subscriber_id), int(target_id),
+             now.isoformat(timespec="seconds"), expires),
+        )
+        await db.commit()
+        cur = await db.execute(
+            "SELECT * FROM run_watches WHERE subscriber_conversation_id=?"
+            " AND target_conversation_id=?",
+            (int(subscriber_id), int(target_id)))
+        return dict(await cur.fetchone())
+
+
+async def list_run_watches(subscriber_id: int) -> list[dict]:
+    """Every watch row of one subscriber (any state), oldest-first."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT * FROM run_watches WHERE subscriber_conversation_id=?"
+            " ORDER BY id", (int(subscriber_id),))
+        return [dict(r) for r in await cur.fetchall()]
+
+
+async def cancel_run_watch(subscriber_id: int, target_id: int) -> bool:
+    """Flip one ACTIVE watch to cancelled (the subscriber's own undo).
+    False when no active watch exists on the pair."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "UPDATE run_watches SET state = 'cancelled'"
+            " WHERE subscriber_conversation_id=? AND target_conversation_id=?"
+            " AND state = 'active'",
+            (int(subscriber_id), int(target_id)))
+        await db.commit()
+        return cur.rowcount > 0
+
+
+async def fire_run_watches_for_target(target_id: int) -> list[dict]:
+    """Claim every ACTIVE watch on one target, CAS to 'fired' (#1334).
+
+    Returns the claimed rows. The state flip IS the claim: a run settling
+    twice (crash + retry) or a concurrent sweep claims each watch once.
+    Expired rows are NOT claimed here (they never fire); the lazy sweep
+    below retires them at settle and list time."""
+    now_iso = datetime.now().isoformat(timespec="seconds")
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT * FROM run_watches WHERE target_conversation_id=?"
+            " AND state = 'active'", (int(target_id),))
+        rows = [dict(r) for r in await cur.fetchall()]
+        claimed = []
+        for row in rows:
+            # Expired-at-claim: retire instead of firing (the lazy expiry,
+            # no timer thread). An expired watch never fires.
+            # #1334 review (CodeRabbit, database.py:3256): the UPDATE
+            # carries the SAME expiry check as the read. Without it, a
+            # subscriber who REPLACES the watch in the gap between the
+            # SELECT and the UPDATE (upsert resets expires_at to +12h)
+            # would have the NEW watch marked expired by this UPDATE -
+            # the subscriber gets no notice for the next run end. The
+            # expiry check on the UPDATE makes it apply only to rows that
+            # are STILL overdue at write time.
+            if str(row.get("expires_at") or "") <= now_iso:
+                await db.execute(
+                    "UPDATE run_watches SET state = 'expired' WHERE id=?"
+                    " AND state = 'active' AND expires_at <= ?",
+                    (row["id"], now_iso))
+                continue
+            cur = await db.execute(
+                "UPDATE run_watches SET state = 'fired' WHERE id=?"
+                " AND state = 'active'", (row["id"],))
+            if cur.rowcount > 0:
+                claimed.append(row)
+        await db.commit()
+        return claimed
+
+
+async def sweep_expired_run_watches(subscriber_id: int | None = None) -> None:
+    """Lazy expiry sweep (#1334): flip overdue ACTIVE rows to 'expired'.
+    Called at settle time and at watch_run(list) time - never by a timer
+    thread. An expired watch is visible in the subscriber's list, never
+    silent."""
+    now_iso = datetime.now().isoformat(timespec="seconds")
+    sql = "UPDATE run_watches SET state = 'expired' WHERE state = 'active' AND expires_at <= ?"
+    params: tuple = (now_iso,)
+    if subscriber_id is not None:
+        sql += " AND subscriber_conversation_id = ?"
+        params = (now_iso, int(subscriber_id))
+    async with open_db() as db:
+        await db.execute(sql, params)
+        await db.commit()
+
+
+async def retire_run_watch(subscriber_id: int, target_id: int,
+                           state: str) -> bool:
+    """Retire one pair's ACTIVE watch (the idle shortcut's immediate fire:
+    the row is claimed AND retired the moment the notice is delivered -
+    the CAS shape keeps a concurrent settle from resurrecting it).
+
+    #1334 review (CodeRabbit, watch.py:424): returns True when THIS call
+    claimed the row (the CAS flipped an 'active' row), False when a
+    concurrent settle already claimed it. The idle shortcut delivers only
+    after a successful claim, so a concurrent settle cannot deliver the
+    same watch a second time."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "UPDATE run_watches SET state = ?"
+            " WHERE subscriber_conversation_id=? AND target_conversation_id=?"
+            " AND state = 'active'",
+            (state, int(subscriber_id), int(target_id)))
+        await db.commit()
+        return cur.rowcount > 0

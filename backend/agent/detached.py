@@ -204,6 +204,14 @@ def _requeue_items(conversation_id: int, items: list[dict]) -> None:
             # (busy drain, claim race, failed fire) lands the SAME labeled
             # row instead of plain user text.
             peer_note=item.get("peer_note"),
+            # #1334 review (CodeRabbit, loop.py:2547): same discipline for
+            # the watch-notice stamp -- a re-queued watch notice keeps its
+            # target identity, so every recovery route lands the SAME
+            # labeled row instead of plain user text (the notice would
+            # otherwise drain without watch metadata: the persisted row
+            # loses the label and the watch framing, and a run-end drain
+            # classifies it as ordinary client-bound input).
+            watch_notice=item.get("watch_notice"),
             # #1475: same discipline for the fold-committed recovery
             # route -- a re-queued recovery keeps its stamp, so the next
             # consumer fires it through the recovery path (persist_user=
@@ -608,6 +616,81 @@ async def _followup_turn(conversation_id: int, items: list[dict], *,
              and isinstance(user_meta.get("peer_rows"), list))
     if not mixed and len(_pn_stamps) > 1:
         mixed = True
+    # #1334 review (CodeRabbit, loop.py:2621): the watch twin of the
+    # mixed batch. A batch carrying watch notices from DIFFERENT targets
+    # (a ``watch_rows`` flag from the caller, or more than one disagreeing
+    # stamp on the items) splits: each notice fires as its OWN labeled
+    # follow-up - its target's frame, its own row. A uniform batch of one
+    # watch's notices joins (its identity rides ``watch_notice``) - one
+    # target's multiple notices are one row's worth of one sender.
+    _wn_stamps = [it.get("watch_notice") for it in items
+                  if isinstance(it.get("watch_notice"), dict)]
+    # #1334 review round 3 (CodeRabbit, loop.py:2645): the cross-kind
+    # mix. A batch carrying BOTH peer notes and watch notices splits on
+    # the caller's ``mixed_rows`` flag (or the stamps on the items):
+    # EVERY stamped item fires as its own labeled follow-up - the peer
+    # split alone would pass a watch notice without its metadata (a
+    # single watch item never triggers the watch split below).
+    _mixed_flag = (isinstance(user_meta, dict)
+                   and isinstance(user_meta.get("mixed_rows"), list))
+    if not mixed and (_mixed_flag
+                      or (_pn_stamps and _wn_stamps)):
+        mixed = True
+        stamped = [it for it in items
+                   if isinstance(it.get("peer_note"), dict)
+                   or isinstance(it.get("watch_notice"), dict)]
+        plain_items = [it for it in items
+                       if not isinstance(it.get("peer_note"), dict)
+                       and not isinstance(it.get("watch_notice"), dict)]
+        if plain_items:
+            await _followup_turn(
+                conversation_id, plain_items,
+                workspace=workspace, model=model, effort=effort,
+                subagent_scope=subagent_scope,
+                user_meta=None if _mixed_flag else user_meta,
+                scheduled=scheduled,
+            )
+        for it in stamped:
+            if isinstance(it.get("peer_note"), dict):
+                _um = {"peer_note": dict(it["peer_note"])}
+            else:
+                _um = {"watch_notice": dict(it["watch_notice"])}
+            await _followup_turn(
+                conversation_id, [it],
+                workspace=workspace, model=model, effort=effort,
+                subagent_scope=subagent_scope,
+                user_meta=_um, scheduled=scheduled,
+            )
+        return
+    if not mixed and (
+            (isinstance(user_meta, dict)
+             and isinstance(user_meta.get("watch_rows"), list))
+            or any(w != _wn_stamps[0] for w in _wn_stamps[1:])
+    ):
+        mixed = True
+        wn_items = [it for it in items
+                    if isinstance(it.get("watch_notice"), dict)]
+        plain_items = [it for it in items
+                       if not isinstance(it.get("watch_notice"), dict)]
+        if plain_items:
+            _plain_meta = (None if isinstance(user_meta, dict)
+                           and user_meta.get("watch_rows") is not None
+                           else user_meta)
+            await _followup_turn(
+                conversation_id, plain_items,
+                workspace=workspace, model=model, effort=effort,
+                subagent_scope=subagent_scope,
+                user_meta=_plain_meta, scheduled=scheduled,
+            )
+        for it in wn_items:
+            await _followup_turn(
+                conversation_id, [it],
+                workspace=workspace, model=model, effort=effort,
+                subagent_scope=subagent_scope,
+                user_meta={"watch_notice": dict(it["watch_notice"])},
+                scheduled=scheduled,
+            )
+        return
     if mixed:
         peer_items = [it for it in items
                       if isinstance(it.get("peer_note"), dict)]

@@ -174,6 +174,10 @@ _ALWAYS_EXCLUDED = {
     # sub would need a whole attribution story of its own).
     "list_peers",
     "send_note",
+    # #1334: run-end watches are parent-chat-only in v1 - a sub-agent
+    # ends with its parent's tool result (the parent already knows when
+    # it finishes), so a watch from a sub has nothing to subscribe to.
+    "watch_run",
     # #1462: the shared board is parent-chat/scheduled-surface in v0 - a
     # sub posts through its parent (the parent's one-post-per-run cap and
     # its chat title are the attribution; a sub would need its own story).

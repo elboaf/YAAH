@@ -51,6 +51,7 @@ from backend.agent.tools import (
     MEMORY_TOOLS,
     _BOARD_TOOL_NAMES,
     _PEER_TOOL_NAMES,
+    _WATCH_TOOL_NAMES,
     execute_tool,
     get_schemas,
     memory_workspace_for,
@@ -84,6 +85,7 @@ from backend.db.database import (
     get_conversation_meta,
     get_db,
     get_last_user_message,
+    get_max_message_id,
     get_message_rows_lazy,
     get_messages,
     set_conversation_usage,
@@ -1238,14 +1240,20 @@ def _default_system_prompt(workspace: str = "",
             "post_board (append one entry to the shared agent board; one "
             "post per run per chat)",
         ]
-    # #1333: the peer-note channel is offered to interactive parent chats
-    # only (get_schemas strips both schemas for scheduled fires); the
-    # prose rides the same posture so the #181 drift guard stays green.
-    if not scheduled:
+    # #1333: the peer-note channel and #1334's watch_run are offered to
+    # LOCAL-INTERACTIVE parent chats only, and the prose rides the SAME
+    # posture as get_schemas' schema strip (namespaced OR a resolved host
+    # = remote, exactly like the condition above) so the #181 drift guard
+    # stays green: a remote or scheduled prompt never sees a tool the
+    # executor would refuse.
+    if (not scheduled and remote_mod.parse_ns(workspace) is None
+            and host is None):
         core_tools += [
             "list_peers (the other live chats in this workspace, with "
             "their name and running/idle state)",
             "send_note (deliver a short text note to one peer chat)",
+            "watch_run (subscribe to one chat's run end: one labeled "
+            "notice when its run finishes, errors or cancels)",
         ]
 
     # 1-3. Fixed core: identity + env + tools + guidelines + ask-user.
@@ -1439,7 +1447,31 @@ def agent_is_running(conversation_id: int) -> bool:
 
 
 _run_gen: dict[int, int] = {}
+# #1334 review round 4 (CodeRabbit, loop.py:5218): the counter must
+# survive a backend restart. The settled stamp PERSISTS last_settled_gen
+# across boots; a counter reset to 0 made every post-restart stamp's
+# generation fall BELOW the stored one, so the generation guard refused
+# new stamps until the counter climbed past the stored value. Seeded
+# from the persisted maximum at the first claim (see
+# _seed_run_generation_next), the counter never regresses.
 _run_gen_next = 0
+
+
+async def _seed_run_generation_next() -> None:
+    """Lift the generation counter past every generation a persisted
+    stamp ever stored, so a post-restart run's stamp is never refused
+    by the guard below it. Called at the start of every claim (both
+    shapes). Best-effort: a failed read leaves the counter as-is (the
+    guard's refusal degrades to a missing stamp, never a killed run)."""
+    global _run_gen_next
+    if _run_gen_next:
+        return  # already seeded (or a live counter mid-flight)
+    try:
+        from backend.db.database import get_max_settled_generation
+        _run_gen_next = max(_run_gen_next,
+                            await get_max_settled_generation())
+    except Exception:  # noqa: BLE001
+        log.warning("run-generation seeding failed; counter kept")
 
 
 def current_run_generation(conversation_id: int) -> int | None:
@@ -1452,7 +1484,10 @@ def current_run_generation(conversation_id: int) -> int | None:
 
 
 def try_begin_run(conversation_id: int) -> bool:
-    """Atomically claim a conversation for a run; False if already claimed."""
+    """Atomically claim a conversation for a run; False if already
+    claimed. Sync test/helper path - the restart seeding lives in the
+    production claim (_try_begin_run_excluding_remote_lease), which
+    runs inside the claim's write transaction."""
     global _run_gen_next
     if conversation_id in _running_convs:
         return False
@@ -1499,7 +1534,15 @@ async def _try_begin_run_excluding_remote_lease(
         # chat until a backend restart. The release finally pops the
         # stamp; the exception path below discards the claim it may
         # have half-taken.
+        #
+        # #1334 review round 4 (CodeRabbit, loop.py:5218): restart-safe
+        # seeding - the counter is lifted past the persisted settled
+        # generations BEFORE this claim mints its own, so a post-restart
+        # run's stamp is never refused by the generation guard below a
+        # stored generation. Runs inside the claim's write transaction;
+        # a failed seed leaves the counter as-is (best-effort).
         global _run_gen_next
+        await _seed_run_generation_next()
         _run_gen_next += 1
         _run_gen[conversation_id] = _run_gen_next
         claimed = True
@@ -2459,6 +2502,7 @@ def enqueue_message(
     origin: int | None = None,
     unattended_stamp: bool = False,
     peer_note: dict | None = None,
+    watch_notice: dict | None = None,
     resume_after_fold: bool = False,
     resume_hops: int | None = None,
 ) -> dict:
@@ -2536,6 +2580,11 @@ def enqueue_message(
     # recovery route lands the SAME labeled row.
     if peer_note is not None:
         item["peer_note"] = dict(peer_note)
+    # #1334: a watch notice carries the target-identity stamp (the
+    # watch_notice twin of the peer stamp): the boundary drain persists
+    # the row with the labeled meta and frames it with the watch frame.
+    if watch_notice is not None:
+        item["watch_notice"] = dict(watch_notice)
     # #1475: a fold-committed recovery re-queued through the queue keeps
     # its route stamp (the next consumer fires it through the recovery
     # path -- persist_user=False -- instead of persisting the resume
@@ -2562,6 +2611,48 @@ def remove_queued(conversation_id: int, item_id: int) -> bool:
     return False
 
 
+def _watch_notices_at_claim_release(conversation_id: int) -> list[dict]:
+    """The QUEUED watch-notice items still in a conversation's queue when
+    a run's claim releases (#1334, the deterministic twin of the
+    finalization-window rescue - the #1333 round-5 hook, whose peer shape
+    lives in tools.py): a notice whose delivery landed after the run's
+    last drain is claimed back here and delivered through the follow-up
+    path. A concurrent drain wins the claim race and stays silent; a
+    hard-Stop hold keeps the queue on purpose (the notice stays for the
+    next real run's boundary drain)."""
+    from backend.agent import detached as detached_mod
+
+    items = [it for it in queue_items(conversation_id)
+             if isinstance(it.get("watch_notice"), dict)]
+    if not items:
+        return []
+    # #1334 review (CodeRabbit, loop.py:2575): the Stop hold is
+    # generation-keyed, not membership-based. A later normal run advances
+    # the detached generation but leaves _stopped_generations unchanged;
+    # the old membership check still held a notice that arrived during
+    # the later run's finalization. Compare the held generation with the
+    # current detached generation: the hold is live only while the
+    # generation has NOT moved past it (the same key discipline as
+    # hold_after_stop and the peer rescue's post-release check).
+    _held_gen = _stopped_generations.get(int(conversation_id))
+    if _held_gen is not None:
+        _cur_gen = detached_mod._generation_of(conversation_id)
+        if _cur_gen <= _held_gen:
+            return items  # a hard Stop holds the queue; nothing auto-fires
+        # The generation moved past the held marker: the Stop is stale
+        # (a later run claimed the conversation). Fall through and fire.
+    batch = []
+    for it in items:
+        if remove_queued(conversation_id, int(it["id"])):
+            batch.append(it)
+    if batch:
+        detached_mod.deliver_notices(
+            conversation_id, batch, workspace="",
+            user_meta=_server_batch_user_meta(batch),
+        )
+    return batch
+
+
 def steer_agent(conversation_id: int) -> bool:
     """Mark the next step boundary as a steer (#949): the in-flight tool is
     left alone and the queue drains at the boundary, framed as a labeled
@@ -2581,12 +2672,52 @@ def _server_batch_user_meta(items: list[dict]) -> dict | None:
     items) carries ``{"peer_rows": [...]}`` -- one entry per peer note
     ({"id", "user_meta"}) -- and ``_followup_turn`` splits the batch and
     fires each sender's notes as its own labeled follow-up; the single-row
-    persist shape cannot frame two senders. A plain batch returns None."""
+    persist shape cannot frame two senders. A plain batch returns None.
+    #1334: a batch of ONE watch's notice carries the watch identity the
+    same way; a batch of watch notices from DIFFERENT targets (or watch
+    notices beside other items) carries ``{"watch_rows": [...]}`` -- one
+    entry per notice ({"id", "user_meta"}) -- and ``_followup_turn``
+    splits the batch so each notice fires as its own labeled follow-up
+    (review round 1, CodeRabbit: the joined-text persist shape would
+    merge two targets' notices into one unlabeled row).
+    #1334 review round 3 (CodeRabbit, loop.py:2645): a batch carrying
+    BOTH peer notes AND watch notices (or any batch whose stamped items
+    disagree on either identity) carries ``{"mixed_rows": [...]}`` --
+    the peer_rows/watch_rows twins do not cover the cross-kind mix; the
+    mixed flag splits EVERY stamped item into its own labeled follow-up,
+    so no watch notice rides a peer split without its metadata."""
+    wns = [it.get("watch_notice") for it in items
+           if isinstance(it.get("watch_notice"), dict)]
+    if (wns and len(wns) == len(items)
+            and all(w == wns[0] for w in wns)):
+        return {"watch_notice": dict(wns[0])}
     pns = [it.get("peer_note") for it in items
            if isinstance(it.get("peer_note"), dict)]
     if pns and len(pns) == len(items) and all(
             p == pns[0] for p in pns):
         return {"peer_note": dict(pns[0])}
+    # Round 3 (CodeRabbit, loop.py:2645): the cross-kind mix fires
+    # BEFORE the peer_rows / watch_rows twins - a batch carrying BOTH
+    # peer notes and watch notices is NOT one kind's batch; the twins
+    # would pass the other kind's item without its metadata (a peer_rows
+    # split passes the watch notice unlabeled - a single watch item
+    # never triggers the watch split). The mixed flag fires EVERY
+    # stamped item as its own labeled follow-up; plain items ride one
+    # unlabeled follow-up.
+    if pns and wns:
+        rows = []
+        for it in items:
+            pn = it.get("peer_note")
+            wn = it.get("watch_notice")
+            if isinstance(pn, dict):
+                rows.append({"id": it.get("id"),
+                             "user_meta": {"peer_note": dict(pn)}})
+            elif isinstance(wn, dict):
+                rows.append({"id": it.get("id"),
+                             "user_meta": {"watch_notice": dict(wn)}})
+            else:
+                rows.append({"id": None, "user_meta": None})
+        return {"mixed_rows": rows}
     if pns and not (len(pns) == len(items)
                     and all(p == pns[0] for p in pns)):
         rows = []
@@ -2596,6 +2727,23 @@ def _server_batch_user_meta(items: list[dict]) -> dict | None:
                 rows.append({"id": it.get("id"),
                              "user_meta": {"peer_note": dict(pn)}})
         return {"peer_rows": rows}
+    # #1334 review (CodeRabbit, loop.py:2621): the watch twin of the
+    # peer_rows split - a batch carrying watch notices that are NOT one
+    # uniform watch identity splits the same way.
+    if wns and not (len(wns) == len(items) and all(w == wns[0] for w in wns)):
+        rows = []
+        for it in items:
+            wn = it.get("watch_notice")
+            if isinstance(wn, dict):
+                rows.append({"id": it.get("id"),
+                             "user_meta": {"watch_notice": dict(wn)}})
+        # A watch batch beside PLAIN items: the peer_rows twin fires
+        # plain items as one unlabeled follow-up. A None entry marks
+        # them (_followup_turn splits on the flag, not the entry list).
+        if any(not isinstance(it.get("watch_notice"), dict)
+               for it in items):
+            rows.append({"id": None, "user_meta": None})
+        return {"watch_rows": rows}
     return None
 
 
@@ -2705,6 +2853,13 @@ def _handoff_end_items(
     peer = [it for it in items
             if it.get("run_generation") is None
             and isinstance(it.get("peer_note"), dict)]
+    # #1334: a watch notice carries no generation stamp either - same
+    # server-side discipline (the item is a system event, not the owner's
+    # words, and must never round-trip the client).
+    watch = [it for it in items
+             if it.get("run_generation") is None
+             and isinstance(it.get("watch_notice"), dict)
+             and it not in peer]
     # #1475: a re-queued fold-committed recovery rides the SERVER-side
     # continuation too -- the client hand-off would persist the resume
     # text as a fresh user row (the duplication the recovery route
@@ -2713,10 +2868,11 @@ def _handoff_end_items(
     recovery = [it for it in items
                 if it.get("run_generation") is None
                 and it.get("resume_after_fold")]
-    server = stamped + peer + recovery
+    server = stamped + peer + watch + recovery
     plain = [it for it in items
              if it.get("run_generation") is None
              and not isinstance(it.get("peer_note"), dict)
+             and not isinstance(it.get("watch_notice"), dict)
              and not it.get("resume_after_fold")]
     if server:
         from backend.agent import detached as _detached
@@ -3014,6 +3170,7 @@ async def _take_injections(
             conversation_id, []).extend(_recovery_items)
     for it in items:
         pn = it.get("peer_note")
+        wn = it.get("watch_notice")
         # #1333: the labeled meta rides the ONE builder, so the drain,
         # the idle follow-up and every test fixture persist the SAME
         # shape the replay frame and the UI read.
@@ -3023,8 +3180,15 @@ async def _take_injections(
         # frames a peer note with the peer frame even when the drain is
         # steered, so the persisted row must carry the peer meta or replay
         # would reframe it as a steer and lose the sender identity.
-        # STEER_META stays for items without peer metadata.
-        if isinstance(pn, dict):
+        # STEER_META stays for items without peer metadata. #1334: the
+        # watch stamp takes the same precedence as the peer stamp.
+        if isinstance(wn, dict):
+            meta = watch_notice_meta(
+                wn.get("target_conv_id"),
+                str(wn.get("target_name") or "another chat"),
+                str(wn.get("end_state") or "done"),
+            )
+        elif isinstance(pn, dict):
             meta = peer_note_meta(
                 pn.get("sender_conv_id"),
                 str(pn.get("sender_name") or "another chat"),
@@ -3066,6 +3230,18 @@ STEER_META = {"steer": True}
 """Marker stamped on injected user rows when a hard steer delivered them
 (#949). Persisted on the row so replay frames the row with the same
 steer_framing wrapper the live turn used."""
+
+# #1334: the watch-notice builders live in backend.agent.watch (one
+# module owns the notice shape); imported here so the drain, the replay
+# and the wire event read the SAME frame/meta builders the delivery side
+# writes. watch.py imports loop lazily inside its functions, so this
+# module-level import has no cycle.
+from backend.agent.watch import (  # noqa: E402
+    is_watch_notice_row,
+    watch_framing,
+    watch_notice_meta,
+    watch_notice_row_meta,
+)
 
 
 def _is_steer_row(row: dict) -> bool:
@@ -3121,6 +3297,13 @@ def _injection_frame(item: dict, *, steered: bool) -> str:
     queued message no frame. The LIVE injection and ``_replay_rows`` both
     call this, which is what keeps the two frames byte-identical."""
     text = _reinline(item)
+    wn = item.get("watch_notice")
+    # #1334: a watch notice rides the watch frame (system event shape),
+    # the peer stamp's twin.
+    if isinstance(wn, dict):
+        return watch_framing(
+            text, str(wn.get("target_name") or "another chat"),
+            str(wn.get("end_state") or "done"))
     pn = item.get("peer_note")
     if isinstance(pn, dict):
         return peer_note_framing(
@@ -3145,6 +3328,9 @@ def _injection_event(item: dict, *, steered: bool) -> dict:
     }
     if steered:
         ev["steered"] = True
+    wn = item.get("watch_notice")
+    if isinstance(wn, dict):
+        ev["watch_notice"] = wn
     pn = item.get("peer_note")
     if isinstance(pn, dict):
         ev["peer_note"] = pn
@@ -4084,12 +4270,14 @@ async def _execute_with_progress(
         # conversation_id=None and post_board would refuse everything).
         tool_kwargs["conversation_id"] = conversation_id
         tool_kwargs["scheduled"] = scheduled
-    if name in _PEER_TOOL_NAMES:
-        # #1333: the peer-note channel is conversation-scoped too - the
-        # sender IS the calling conversation, and the executor's scheduled
-        # guard needs the run's posture. Without both, every real
-        # dispatch injected conversation_id=None (send_note refused
-        # everything) and the scheduled posture never reached the guard.
+    if name in _PEER_TOOL_NAMES or name in _WATCH_TOOL_NAMES:
+        # #1333: the peer-note channel and #1334's watch tools are
+        # conversation-scoped too - the sender/subscriber IS the calling
+        # conversation, and the executor's scheduled guard needs the
+        # run's posture. Without both, every real dispatch injected
+        # conversation_id=None (send_note / watch_run refused everything
+        # with "needs a calling conversation") and the scheduled posture
+        # never reached the guard.
         tool_kwargs["conversation_id"] = conversation_id
         tool_kwargs["scheduled"] = scheduled
     if name in MEMORY_TOOLS:
@@ -4252,6 +4440,13 @@ def _replay_rows(
                 # #949: a hard-steered injection replays with the same
                 # labeled-steer frame the live turn appended.
                 content = steer_framing(content)
+            elif is_watch_notice_row(r):
+                # #1334: a watch-notice row replays with the same
+                # labeled watch frame the live injection appended.
+                wn = watch_notice_row_meta(r) or {}
+                content = watch_framing(
+                    content, str(wn.get("target_name") or "another chat"),
+                    str(wn.get("end_state") or "done"))
             elif is_peer_note_row(r):
                 # #1333: a peer-note row replays with the same labeled
                 # peer frame the live injection appended.
@@ -4857,6 +5052,41 @@ async def run_agent(
     # because its stub mirrored the wrong read).
     _channel: dict | None = driver_entry if isinstance(driver_entry, dict) else None
     _entry: dict | None = (_channel or {}).get("entry")
+    # #1334: the run-end watch observation - the wrapper records the
+    # terminal frame's type as it consumes the claimed body; the finally
+    # below reads it (see the assignment sites in the consume loop).
+    _terminal_type: str | None = None
+    # #1334 review (CodeRabbit, watch.py:122): the run-end watch's status
+    # scan is bounded to THIS run. The boundary is the conversation's max
+    # message id captured BEFORE the claimed body runs (the run's trigger
+    # row is already persisted); the scan reads only rows with id > this,
+    # so a failed run that wrote no assistant message never reports a
+    # previous run's text. Best-effort: a read failure leaves the boundary
+    # None (unbounded scan - the old behavior, never a killed run).
+    _watch_since_id: int | None = None
+    try:
+        _watch_since_id = await get_max_message_id(conversation_id)
+    except Exception:  # noqa: BLE001
+        log.exception("watch run-boundary capture on %s failed",
+                      conversation_id)
+    # #1334 review round 3 (CodeRabbit, watch.py:129): the final
+    # assistant status of THIS run, captured from the stream's text
+    # deltas and persisted with the settled stamp. Round 4 (CodeRabbit,
+    # loop.py:5127): the capture ACCUMULATES each emission's deltas and
+    # RESETS at every new emission - the final assistant message is the
+    # LAST emission's text, not the latest non-empty delta. The old
+    # keep-the-latest-delta shape returned an earlier message's text
+    # when the final message was empty (or its own earlier deltas when
+    # the final message carried none), and a message split across
+    # deltas kept only its last fragment. '' = this run authored no
+    # assistant text; the notice falls back to the end-state word.
+    _final_assistant_status: str = ""
+    _status_emission: str = ""
+    # #1334 review round 3 (CodeRabbit, loop.py:5166): the claim
+    # generation of THIS run - the settled stamp is generation-keyed,
+    # so a stale run's stamp (its claim released before the stamp
+    # landed) is refused instead of overwriting a newer run's state.
+    _watch_gen = _run_gen.get(conversation_id)
 
     _own_tape = scheduler_mod.rearm_interactive_tape(
         conversation_id, scheduled=scheduled, reserved=tape_reserved,
@@ -4988,6 +5218,62 @@ async def run_agent(
                 payload = json.loads(event)
             except (ValueError, TypeError):
                 payload = None
+            # #1334: record the terminal frame for the run-end watch
+            # check (done / error / stopped); later frames never
+            # overwrite an earlier terminal one.
+            if (isinstance(payload, dict)
+                    and payload.get("type") in ("done", "error", "stopped")
+                    and _terminal_type is None):
+                _terminal_type = str(payload.get("type"))
+            # #1334 review round 4 (CodeRabbit, loop.py:5127): the run's
+            # final status is the LAST emission's accumulated text. Text
+            # frames carry no emission boundary on the wire, so the
+            # accumulation resets at every NON-text event (a tool call,
+            # a thinking block, a say frame: anything that ends an
+            # emission's text) - a text-only emission is one message,
+            # and a multi-message run's status is its final message. An
+            # empty final emission therefore resets the status to ''
+            # (the notice falls back to the end-state word) instead of
+            # keeping an earlier message's text, and a message split
+            # across deltas accumulates whole.
+            if isinstance(payload, dict):
+                if payload.get("type") == "text":
+                    _status_emission += str(payload.get("text") or "")
+                elif payload.get("type") in ("say", "title"):
+                    # Round 5 (CodeRabbit, loop.py:5174): the run-end
+                    # trailer frames (a say, a title) carry no emission
+                    # text - they close the current emission into the
+                    # captured status but NEVER reset it to ''. The old
+                    # shape let each one replace the captured text with
+                    # '' on every post-text say/title, so the idle
+                    # notice fell back to the end-state word even
+                    # though the run authored a real final message.
+                    if _status_emission:
+                        _final_assistant_status = _status_emission
+                        _status_emission = ""
+                elif payload.get("type") in ("file_changes",):
+                    # Round 5 (CodeRabbit, loop.py:5265): the
+                    # file-changes chip can land AFTER the final
+                    # text - say/title already closed the emission.
+                    # It carries no emission text: it neither folds
+                    # an empty emission over the captured status nor
+                    # resets it, so a text -> say -> file_changes
+                    # -> done sequence keeps the final status.
+                    pass
+                elif payload.get("type") not in (
+                        "model_call", "usage", "done", "error", "stopped"):
+                    # A non-text frame ends the current emission's text:
+                    # the NEXT text frame starts a new message. The
+                    # terminal frames (done/error/stopped) and the
+                    # truncation frame belong to the FINAL emission -
+                    # they must not reset the status (the finally's
+                    # fold-in below reads it). An empty trailing
+                    # emission (a tool-only tail after real text)
+                    # resets the captured status to '' - the round-4
+                    # empty-final-emission case.
+                    _final_assistant_status = _status_emission
+                    _status_emission = ""
+            # The finally flushes the trailing emission into the stamp.
             if isinstance(payload, dict) and scheduler_mod._tape_append(
                 conversation_id, payload, expected=_own_tape
             ):
@@ -5009,6 +5295,29 @@ async def run_agent(
             # consumer has taken the stream.
             yield event
     finally:
+        # #1334: the run-end watch observation. The wrapper consumes the
+        # claimed body's events, so the terminal frame's type is recorded
+        # here: done -> 'done', error -> 'error', stopped -> 'cancelled'
+        # (the owner's ruling: ALL end states fire). A run that never
+        # emitted a terminal frame (a teardown) reads 'error' - a watch
+        # on a conversation that died mid-run should fire, not hang.
+        _ended_state = (
+            "done" if _terminal_type == "done"
+            else "cancelled" if _terminal_type == "stopped"
+            else "error"
+        )
+        # #1334 review round 4 (CodeRabbit, loop.py:5127): fold the
+        # trailing emission (the final message's deltas, never closed by
+        # a non-text frame) into the run's final status before the
+        # stamp below reads it.
+        # Round 5 (CodeRabbit, loop.py:5174): fold the trailing
+        # emission into the captured status. The say/title frames
+        # close their emission into the captured status at the frame
+        # itself (they never reset it), so a trailing emission here is
+        # always real text - the fold-in is unconditional.
+        if _status_emission:
+            _final_assistant_status = _status_emission
+            _status_emission = ""
         # #1229 review round 16 (CodeRabbit, components.tsx:10738): no
         # custody clear here either - the record survives the run's
         # retirement. The dead-session draft's guard (clear unless a
@@ -5050,6 +5359,33 @@ async def run_agent(
                 conversation_id, e,
             )
         finally:
+            # #1334 review round 4 (CodeRabbit, loop.py:5218): the settled
+            # stamp lands BEFORE the claim release - inside THIS nested
+            # finally (the unconditional release point), so a cancelled
+            # teardown still stamps. The old order (release -> watch fire
+            # -> stamp) left a window where an idle watch read the
+            # PREVIOUS state while this run's stamp was still in flight.
+            # The generation guard makes the new order safe: a run whose
+            # stamp loses the race (a newer run already stamped) is
+            # refused, so stamping early cannot clobber a successor's
+            # state. Best-effort: a stamp failure never kills the release.
+            try:
+                from backend.db.database import stamp_conversation_settled
+                await stamp_conversation_settled(
+                    int(conversation_id), _ended_state,
+                    status=_final_assistant_status,
+                    gen=_watch_gen,
+                    # Round 3 (CodeRabbit, watch.py:129): the run's OWN
+                    # captured boundary rides the stamp - the idle
+                    # shortcut's scan is bounded to THIS run exactly,
+                    # never to the get_last_run_boundary heuristic (the
+                    # file-change summary system row sits after the
+                    # final assistant message and would exclude it).
+                    boundary=_watch_since_id,
+                )
+            except Exception:  # noqa: BLE001
+                log.exception(
+                    "settled-state stamp on %s failed", conversation_id)
             # The claim release is UNCONDITIONAL - it must run even when the
             # best-effort persistence above is interrupted. A consumer
             # disconnect (the wedge) is delivered by Starlette's
@@ -5124,6 +5460,35 @@ async def run_agent(
                     log.exception(
                         "claim-release peer-note sweep on %s failed",
                         conversation_id)
+                # #1334: the queued-watch twin (a notice delivered into
+                # the finalization window).
+                try:
+                    _watch_notices_at_claim_release(int(conversation_id))
+                except Exception:  # noqa: BLE001
+                    log.exception(
+                        "claim-release watch sweep on %s failed",
+                        conversation_id)
+            # #1334 review (CodeRabbit, MAJOR): the run-end watch check
+            # sits OUTSIDE the Stop-hold guard. The hold suppresses this
+            # run's OWN queued notices - it must never suppress a
+            # SUBSCRIBER's notice: a stopped notification/wake run still
+            # settles, and every end state fires (the owner's ruling), so
+            # a watch on it owes its `cancelled` notice like any other.
+            # This release is the settle point for EVERY run shape
+            # (interactive, wake, notification). A missed fire's release
+            # never reaches here (the missed path returns before the
+            # finally). Best-effort: a watch failure never kills release.
+            try:
+                from backend.agent import watch as watch_mod
+                await watch_mod.fire_watch_notices(
+                    int(conversation_id), _ended_state,
+                    workspace=str(workspace or ""),
+                    since_id=_watch_since_id,
+                )
+            except Exception:  # noqa: BLE001
+                log.exception(
+                    "claim-release watch check on %s failed",
+                    conversation_id)
 
 
 async def _run_agent_claimed(
@@ -5293,7 +5658,16 @@ async def _run_agent_claimed(
             # ({"peer_note": {...}}) - persist the row with the labeled
             # meta so replay reframes it byte-identically to the live
             # boundary injection. The #1133 notice tag keeps its shape.
-            if isinstance(user_meta.get("peer_note"), dict):
+            # #1334: the watch tag ({"watch_notice": {...}}) persists the
+            # same way - one labeled builder for every delivery shape.
+            if isinstance(user_meta.get("watch_notice"), dict):
+                wn = user_meta["watch_notice"]
+                _peer_meta = watch_notice_meta(
+                    wn.get("target_conv_id"),
+                    str(wn.get("target_name") or "another chat"),
+                    str(wn.get("end_state") or "done"),
+                )
+            elif isinstance(user_meta.get("peer_note"), dict):
                 pn = user_meta["peer_note"]
                 _peer_meta = peer_note_meta(
                     pn.get("sender_conv_id"),
