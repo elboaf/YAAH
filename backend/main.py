@@ -5456,6 +5456,12 @@ async def api_remote_exec(body: RemoteExec):
     # is dropped here: a remote peer can never mint a notification owner.
     args = {k: v for k, v in (body.args or {}).items()
             if k != "conversation_id"}
+    # #1362: a remote write must not journal on THIS host (the PR's
+    # stated limit: remote workspace writes are not journaled). The
+    # write executors honor an explicit no-journal marker -
+    # conversation_id=None alone is NOT the exclusion (direct local
+    # calls intentionally journal with that value).
+    args["_no_journal"] = True
     # Passed through as-is: every workspace the client can name here came
     # from this host's registry (already normalized by /api/workspaces on
     # THIS host), so re-normalizing would just re-apply the wrong OS's rules.

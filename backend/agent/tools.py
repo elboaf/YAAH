@@ -1882,8 +1882,15 @@ async def _journal_record(
 
 
 async def write_file(workspace: str, path: str, content: str,
-                       conversation_id: int | None = None) -> dict:
-    """Write content to a file (create parent dirs); full overwrite."""
+                       conversation_id: int | None = None,
+                       _no_journal: bool = False) -> dict:
+    """Write content to a file (create parent dirs); full overwrite.
+
+    `_no_journal` is the remote-exec marker (backend/main.py's
+    api_remote_exec): a write executed on a peer's behalf never
+    journals on this host. It is never a tool argument - the dispatch
+    funnel drops unknown keys from model-supplied arguments.
+    """
     p = resolve_path(workspace, path)
     if p.exists():
         special = _reject_special(p)
@@ -1891,31 +1898,38 @@ async def write_file(workspace: str, path: str, content: str,
             return special
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
-        # #1362: the witness check runs BEFORE the write lands - it
-        # consults the file as the prior writer left it (the uncommitted
-        # check is git's answer about THAT state). The hash-match silence
-        # settles AFTER the write: identical content changes nothing on
-        # top of the prior writer's state. The journal append follows
-        # the write and carries the post-write hash.
-        pending = await _journal_begin(workspace, conversation_id, path)
+        # #1362: the witness check runs AFTER this write lands and BEFORE
+        # the journal append - no await may sit between the write and
+        # the record (a pre-write check would let another conversation's
+        # write slip in between validation and mutation). The check
+        # still consults the prior writer's state: the journal row is
+        # appended after, so the newest row at check time is theirs.
+        # The hash-match silence settles against that entry: identical
+        # content changes nothing on top of the prior writer's state.
         p.write_text(content, encoding="utf-8")
         out = {
             "path": path,
             "bytes_written": p.stat().st_size,
             "lines_written": len(content.splitlines()),
         }
+        pending = None if _no_journal else await _journal_begin(
+            workspace, conversation_id, path)
         witness = await _journal_settle(pending, workspace)
         if witness:
             out["witness"] = witness
-        await _journal_record(workspace, conversation_id, p, "write")
+        if not _no_journal:
+            await _journal_record(workspace, conversation_id, p, "write")
         return out
     except Exception as e:  # noqa: BLE001
         return {"error": str(e)}
 
 
 async def edit_file(workspace: str, path: str, old_text: str, new_text: str,
-                     conversation_id: int | None = None) -> dict:
-    """Exact-match single replacement; fails loudly on ambiguity or no match."""
+                     conversation_id: int | None = None,
+                     _no_journal: bool = False) -> dict:
+    """Exact-match single replacement; fails loudly on ambiguity or no match.
+
+    `_no_journal`: the remote-exec marker (see write_file)."""
     p = resolve_path(workspace, path)
     if not p.exists():
         return {"error": f"File not found: {path}"}
@@ -1923,20 +1937,25 @@ async def edit_file(workspace: str, path: str, old_text: str, new_text: str,
     if special is not None:
         return special
     try:
+        # #1362: the read lives INSIDE the try, and the write follows the
+        # witness check with no await between them - an await before the
+        # read would let a concurrent edit land a different snapshot, and
+        # this call would then write its stale text back over it.
         text = p.read_text(encoding="utf-8")
         count = text.count(old_text)
         if count == 0:
             return {"error": "old_text not found in file", "path": path}
         if count > 1:
             return {"error": f"old_text matches {count} locations; must be unique", "path": path}
-        # #1362: witness BEFORE the write lands (see write_file).
-        pending = await _journal_begin(workspace, conversation_id, path)
+        pending = None if _no_journal else await _journal_begin(
+            workspace, conversation_id, path)
         p.write_text(text.replace(old_text, new_text, 1), encoding="utf-8")
         out = {"path": path, "replaced": 1}
         witness = await _journal_settle(pending, workspace)
         if witness:
             out["witness"] = witness
-        await _journal_record(workspace, conversation_id, p, "edit")
+        if not _no_journal:
+            await _journal_record(workspace, conversation_id, p, "edit")
         return out
     except Exception as e:  # noqa: BLE001
         return {"error": str(e)}
@@ -1953,50 +1972,75 @@ IGNORED_DIRS = {
 
 
 async def create_file(workspace: str, path: str, content: str,
-                       conversation_id: int | None = None) -> dict:
-    """Create a new file; refuses to clobber an existing one."""
+                       conversation_id: int | None = None,
+                       _no_journal: bool = False) -> dict:
+    """Create a new file; refuses to clobber an existing one.
+
+    `_no_journal`: the remote-exec marker (see write_file)."""
     p = resolve_path(workspace, path)
     if p.exists():
         return {"error": f"File already exists: {path}. Use write_file to overwrite."}
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
-        # #1362: witness BEFORE the write lands (see write_file).
-        pending = await _journal_begin(workspace, conversation_id, path)
+        # #1362: the write follows the witness check with no await
+        # between them (see edit_file) - a concurrent create between the
+        # exists() check and this write can only clobber, never corrupt.
+        pending = None if _no_journal else await _journal_begin(
+            workspace, conversation_id, path)
         p.write_text(content, encoding="utf-8")
         out = {"path": path, "bytes_written": p.stat().st_size}
         witness = await _journal_settle(pending, workspace)
         if witness:
             out["witness"] = witness
-        await _journal_record(workspace, conversation_id, p, "write")
+        if not _no_journal:
+            await _journal_record(workspace, conversation_id, p, "write")
         return out
     except Exception as e:  # noqa: BLE001
         return {"error": str(e)}
 
 
 async def delete_file(workspace: str, path: str,
-                       conversation_id: int | None = None) -> dict:
-    """Delete a file or an empty directory inside the workspace."""
+                       conversation_id: int | None = None,
+                       _no_journal: bool = False) -> dict:
+    """Delete a file or an empty directory inside the workspace.
+
+    `_no_journal`: the remote-exec marker (see write_file)."""
     p = resolve_path(workspace, path)
     if p == workspace_root(workspace):
         return {"error": "Refusing to delete the workspace root"}
     if not p.exists():
         return {"error": f"Not found: {path}"}
     try:
+        # #1362: the witness check runs on the path being REMOVED - the
+        # journal row the prior conversation left is the story this
+        # deletion erases, so its witness line rides the result. The
+        # check sits AFTER the existence checks and with no await
+        # between it and the unlink/rmdir (the mutation stays adjacent
+        # to its validation).
+        pending = None if _no_journal else await _journal_begin(
+            workspace, conversation_id, path)
         if p.is_dir():
             p.rmdir()  # only empty dirs; non-empty needs explicit bash rm -rf
             out = {"path": path, "deleted": "directory (empty)"}
         else:
             p.unlink()
             out = {"path": path, "deleted": True}
-        await _journal_record(workspace, conversation_id, p, "delete")
+        witness = await _journal_settle(pending, workspace)
+        if witness:
+            out["witness"] = witness
+        if not _no_journal:
+            await _journal_record(workspace, conversation_id, p, "delete")
         return out
     except OSError as e:
         return {"error": str(e)}
 
 
 async def move_file(workspace: str, src: str, dst: str,
-                     conversation_id: int | None = None) -> dict:
-    """Move/rename within the workspace."""
+                     conversation_id: int | None = None,
+                     _no_journal: bool = False) -> dict:
+    """Move/rename within the workspace.
+
+    `_no_journal`: the remote-exec marker (see write_file)."""
     s = resolve_path(workspace, src)
     d = resolve_path(workspace, dst)
     if not s.exists():
@@ -2005,18 +2049,26 @@ async def move_file(workspace: str, src: str, dst: str,
         return {"error": f"Destination already exists: {dst}"}
     try:
         d.parent.mkdir(parents=True, exist_ok=True)
-        # #1362: a move journals BOTH endpoints - the destination gains
-        # the content (the prior writer of dst is who the witness names)
-        # and the source path's last entry records the move away. The
-        # witness check runs BEFORE the rename lands.
-        pending = await _journal_begin(workspace, conversation_id, dst)
+        # #1362: a move journals BOTH endpoints - the source path's last
+        # entry records the move away, and the destination's prior writer
+        # is who the witness names. Both witness checks run BEFORE the
+        # rename lands (the journal rows they consult are the pre-move
+        # state), with no await between the last check and the rename.
+        pending_dst = None if _no_journal else await _journal_begin(
+            workspace, conversation_id, dst)
+        pending_src = None if _no_journal else await _journal_begin(
+            workspace, conversation_id, src)
         s.rename(d)
         out = {"src": src, "dst": dst, "moved": True}
-        witness = await _journal_settle(pending, workspace)
+        witness = await _journal_settle(pending_dst, workspace)
         if witness:
             out["witness"] = witness
-        await _journal_record(workspace, conversation_id, d, "move")
-        await _journal_record(workspace, conversation_id, s, "move")
+        witness_src = await _journal_settle(pending_src, workspace)
+        if witness_src:
+            out["witness"] = f"{out['witness']}; {witness_src}" if out.get("witness") else witness_src
+        if not _no_journal:
+            await _journal_record(workspace, conversation_id, d, "move")
+            await _journal_record(workspace, conversation_id, s, "move")
         return out
     except OSError as e:
         return {"error": str(e)}

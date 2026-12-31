@@ -173,18 +173,31 @@ async def last_writer(
         return None
 
 
-async def _has_uncommitted_changes(workspace: str, rel_path: str) -> bool:
+async def _has_uncommitted_changes(
+    workspace: str, rel_path: str, abs_path: Path | None = None
+) -> bool:
     """Git's answer to 'does this path still carry uncommitted changes'.
 
     Best-effort: a non-repo workspace, a git failure, or a vanished path
     all answer False (no uncommitted changes to witness against).
+
+    The pathspec is LITERAL (--literal-pathspecs): a journal key named
+    '[id].txt' must not witness against an unrelated dirty 'i.txt' -
+    git pathspecs glob by default, and `--` only separates options.
+    `abs_path` (when the caller resolved it) is passed as an absolute
+    pathspec so a key with a '..' segment or a non-repo-relative form
+    still answers about the real file.
     """
     from backend.agent.file_changes import _run_git
 
     try:
+        spec = (
+            abs_path.resolve().as_posix()
+            if abs_path is not None else rel_path
+        )
         rc, out = await _run_git(
             str(_ws_root(workspace)), "--literal-pathspecs",
-            "status", "--porcelain", "--", rel_path
+            "status", "--porcelain", "--", spec
         )
         if rc != 0:
             return False
@@ -272,7 +285,7 @@ async def begin_witness(
             return None  # same conversation re-editing: always silent
         if not _within_lookback(str(entry.get("written_at") or "")):
             return None
-        if not await _has_uncommitted_changes(workspace, rel):
+        if not await _has_uncommitted_changes(workspace, rel, abs_p):
             return None
         who = await _writer_label(prior)
         line = (

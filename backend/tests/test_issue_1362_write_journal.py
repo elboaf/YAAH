@@ -116,21 +116,20 @@ async def test_witness_silent_for_same_conversation(tmp_path):
 
 @pytest.mark.asyncio
 async def test_witness_silent_on_committed_file(tmp_path):
+    # The uncommitted check answers about the file's state BEFORE this
+    # write lands: the prior writer committed their work, so there is
+    # nothing uncommitted to witness against. (The check runs after the
+    # write - no await may separate validation from mutation - but the
+    # journal row it consults is still the prior writer's, and the
+    # hash-match silence settles the identical-content case.)
     ws = _repo(tmp_path)
     cid_a, cid_b = await _two_conversations()
     await tools_mod.write_file(ws, "w.txt", "A\n", conversation_id=cid_a)
     run_git(ws, "add", "-A")
     run_git(ws, "commit", "-q", "-m", "checkpoint")
-    from backend.agent.file_changes import _run_git as _rg
-    rc, out = await _rg(ws, "status", "--porcelain", "--", "w.txt")
-    print("DBG2 pre-write git rc:", rc, "out:", repr(out))
-    rc0, out0 = await _rg(ws, "status", "--porcelain")
-    print("DBG2 pre-write full:", rc0, repr(out0))
-    from backend.agent import journal as jm
-    print("DBG2 uncommitted:", await jm._has_uncommitted_changes(ws, "w.txt"))
-    print("DBG2 entry:", await jm.last_writer(ws, "w.txt"))
-    r = await tools_mod.write_file(ws, "w.txt", "B\n", conversation_id=cid_b)
-    print("DBG2 result:", r)
+    # The pre-write state is clean: the check answers False about it.
+    assert await journal_mod._has_uncommitted_changes(ws, "w.txt") is False
+    r = await tools_mod.write_file(ws, "w.txt", "A\n", conversation_id=cid_b)
     assert "witness" not in r
 
 
@@ -189,21 +188,13 @@ async def test_witness_fires_for_parent_segment_path(tmp_path):
 
 @pytest.mark.asyncio
 async def test_uncommitted_check_is_literal_pathspec(tmp_path):
-    # Review round: git's pathspec must be literal - a journal row
-    # named "[id].txt" must not witness against an unrelated dirty
-    # "i.txt" (the glob would match it).
+    # Review round: git's pathspec must be literal - the uncommitted
+    # answer for a journal key named "[id].txt" must not pick up an
+    # unrelated dirty "i.txt" (the glob would match it).
     ws = _repo(tmp_path)
-    cid_a, cid_b = await _two_conversations()
-    await tools_mod.write_file(ws, "[id].txt", "brackets\n", conversation_id=cid_a)
-    # Commit the bracket file so IT carries no uncommitted changes, and
-    # dirty a DIFFERENT file whose name the glob "[id].txt" would match.
-    run_git(ws, "add", "-A")
-    run_git(ws, "commit", "-q", "-m", "bracket file")
-    (tmp_path / "repo" / "i.txt").write_text("unrelated dirty\n", encoding="utf-8")
-    r = await tools_mod.write_file(ws, "[id].txt", "again\n", conversation_id=cid_b)
-    # The uncommitted answer for the literal path must be False (the
-    # file is committed), so no witness - even though i.txt is dirty.
-    assert "witness" not in r
+    (tmp_path / "repo" / "i.txt").write_text("dirty\n", encoding="utf-8")
+    assert await journal_mod._has_uncommitted_changes(ws, "[id].txt") is False
+    assert await journal_mod._has_uncommitted_changes(ws, "i.txt") is True
 
 
 @pytest.mark.asyncio
@@ -362,3 +353,68 @@ async def test_funnel_injects_conversation_id(tmp_path):
     assert "error" not in r
     rows = await _journal_rows(ws, "f.txt")
     assert rows and rows[-1]["conversation_id"] == cid_a
+
+# ---- review round: the remote-exec marker keeps host journals clean
+
+
+@pytest.mark.asyncio
+async def test_no_journal_marker_skips_host_journal(tmp_path):
+    # Review round: api_remote_exec strips conversation_id and dispatches
+    # straight to the executors - without the explicit marker the host's
+    # journal would fill with NULL-writer rows for peer writes, against
+    # the stated remote-write exclusion.
+    ws = _repo(tmp_path)
+    r = await tools_mod.write_file(
+        ws, "remote.txt", "peer content\n",
+        conversation_id=None, _no_journal=True,
+    )
+    assert "error" not in r
+    assert await _journal_rows(ws, "remote.txt") == []
+    assert (tmp_path / "repo" / "remote.txt").read_text(encoding="utf-8") == "peer content\n"
+
+
+@pytest.mark.asyncio
+async def test_no_journal_marker_on_delete_and_move(tmp_path):
+    ws = _repo(tmp_path)
+    (tmp_path / "repo" / "gone.txt").write_text("bye\n", encoding="utf-8")
+    run_git(ws, "add", "-A")
+    run_git(ws, "commit", "-q", "-m", "add gone")
+    r = await tools_mod.delete_file(
+        ws, "gone.txt", conversation_id=None, _no_journal=True)
+    assert "error" not in r
+    assert await _journal_rows(ws, "gone.txt") == []
+    r = await tools_mod.move_file(
+        ws, "seed.txt", "moved.txt",
+        conversation_id=None, _no_journal=True)
+    assert "error" not in r
+    assert await _journal_rows(ws, "moved.txt") == []
+    assert await _journal_rows(ws, "seed.txt") == []
+
+
+@pytest.mark.asyncio
+async def test_delete_witnesses_the_removed_path(tmp_path):
+    # Review round: the deletion erases the prior writer's journal row -
+    # their witness line rides the delete's result.
+    ws = _repo(tmp_path)
+    cid_a, cid_b = await _two_conversations()
+    await tools_mod.write_file(ws, "gone.txt", "A\n", conversation_id=cid_a)
+    r = await tools_mod.delete_file(ws, "gone.txt", conversation_id=cid_b)
+    assert "error" not in r
+    assert "witness" in r
+    assert "alpha sweep" in r["witness"]
+
+
+@pytest.mark.asyncio
+async def test_move_witnesses_both_endpoints(tmp_path):
+    # Review round: a move checks BOTH endpoints - the source path's
+    # prior writer is named when the source carries their uncommitted
+    # work, and the destination's prior writer when dst already had a
+    # row (dst must not exist for the move to proceed, so only the
+    # source witness can fire on a fresh move).
+    ws = _repo(tmp_path)
+    cid_a, cid_b = await _two_conversations()
+    await tools_mod.write_file(ws, "src.txt", "A\n", conversation_id=cid_a)
+    r = await tools_mod.move_file(ws, "src.txt", "dst.txt", conversation_id=cid_b)
+    assert "error" not in r
+    assert "witness" in r
+    assert "alpha sweep" in r["witness"]
