@@ -665,3 +665,72 @@ async def test_window_capped_target_stubs_wholesale_when_fixed_prompt_exceeds(mo
     assert any("newest " + "x" * 6_000 in c for c in tool_texts), (
         "the newest round must stay whole", tool_texts
     )
+
+
+@pytest.mark.asyncio
+async def test_stop_early_proof_two_eligible_older_one_protected(monkeypatch):
+    """Review #1470 (re-check, the bot's demand on the limited-prune
+    test): a genuine stop-early proof needs TWO eligible older results
+    AND a protected newest round, with a target the estimated prompt
+    reaches after ONE stub. The rejection-derived target does exactly
+    that: the provider names a 205k-token limit (2.0 chars/token * 0.9
+    -> a 369,000-char target) that the measured ~378k-char prompt
+    barely overflowed. One stub of the oldest result (clipped to
+    MAX_TOOL_RESULT_CHARS, saves ~19.8k chars) lands the estimate
+    under the target and the loop STOPS - b (an eligible older result,
+    NOT the newest round) survives. The pinned 4k floor cannot show
+    this shape: the system prompt alone exceeds it, so the floor
+    stubs every eligible result regardless of early stopping."""
+    _small_window(monkeypatch, window=256_000)
+    cid = await create_conversation("1470-stopearly", ".")
+    await add_message(cid, "user", "GOAL")
+    await set_conversation_usage(cid, 200_000, "m")
+    client = StepClient([
+        ("tool", "read_file", {"path": "a " + "x" * 100_000}, "c0"),
+        ("tool", "read_file", {"path": "b " + "x" * 100_000}, "c1"),
+        ("tool", "read_file", {"path": "newest " + "x" * 100_000}, "cn"),
+        # Tool results clip at MAX_TOOL_RESULT_CHARS (20k), so one stub
+        # saves ~19.8k chars. The limit is tuned to the measured prompt
+        # (~378k chars under the redirected test config): the estimate
+        # sits 9.2k ABOVE the derived 369k-char target before the retry
+        # and under it after ONE stub - the early stop is the proof the
+        # loop is limited, not wholesale. The second eligible older
+        # result (b) is never reached.
+        ("overflow", 400_000, 205_000),
+        ("text", "done"),
+    ])
+    monkeypatch.setattr(agent_loop.model_client, "chat", client.chat)
+
+    out = [
+        json.loads(l)
+        async for l in agent_loop.run_agent(
+            cid, "GOAL", ".", include_history=False
+        )
+    ]
+    assert any(e["type"] == "done" for e in out), [
+        e for e in out if e["type"] == "error"
+    ]
+    retry = client.calls[-1]
+    stubs = [
+        m for m in retry
+        if m.get("role") == "tool"
+        and m.get("content") == agent_loop.PRUNE_STUB_NOTE
+    ]
+    # LIMITED pruning: exactly ONE of the older results was stubbed -
+    # the loop stops the moment the target is met.
+    assert len(stubs) == 1, [
+        (m.get("tool_call_id"), str(m.get("content"))[:60])
+        for m in retry if m.get("role") == "tool"
+    ]
+    by_id = {
+        m.get("tool_call_id"): str(m.get("content"))
+        for m in retry if m.get("role") == "tool"
+    }
+    # The stubbed one is the OLDEST (a); b survives with its full
+    # clipped body - its survival is the early stop, and the newest
+    # round (cn) is a separate, protected round.
+    assert by_id["c0"] == agent_loop.PRUNE_STUB_NOTE, by_id
+    assert by_id["c1"] != agent_loop.PRUNE_STUB_NOTE
+    assert by_id["c1"].startswith('{"error": "File not found: b ')
+    assert by_id["cn"] != agent_loop.PRUNE_STUB_NOTE
+    assert by_id["cn"].startswith('{"error": "File not found: newest ')
