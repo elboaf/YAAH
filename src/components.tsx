@@ -2060,8 +2060,9 @@ type FileChangeSummary = {
   /** Commits made during the run beyond the latest one. */
   extra_commits?: number
   /** #1362: other conversations that wrote a file this run changed while
-   *  their run was still in flight (the journal's live-writer signal). */
-  collisions?: { conversation_id: number }[]
+   *  their run was still in flight (the journal's live-writer signal).
+   *  `title` is the chat's title when its row still exists, else null. */
+  collisions?: { conversation_id: number; title?: string | null }[]
 }
 
 /** Collapsible per-turn file-change summary (files added/removed + counts). */
@@ -2091,9 +2092,9 @@ function FileChangesSummary({ summary }: { summary: FileChangeSummary }) {
             className="whitespace-nowrap text-amber-400"
             title={`another chat's run wrote a file this run changed while still running. Tool writes only - shell-made changes are not journaled.`}
           >
-            · {summary.collisions.length === 1
-              ? 'live writer: another chat touched these files'
-              : `live writers: ${summary.collisions.length} other chats`}
+            · live writer{summary.collisions.length === 1 ? '' : 's'}: {summary.collisions
+              .map((col) => col.title || `chat ${col.conversation_id}`)
+              .join(', ')} touched these files
           </span>
         )}
         {/* Commit provenance (issue #147): latest sha when the run committed,

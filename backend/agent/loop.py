@@ -215,7 +215,18 @@ async def _emit_file_changes(
                     workspace, mine
                 )
                 for cid in sorted(journal_hits - {_conversation_id}):
-                    collisions.append({"conversation_id": cid})
+                    # #1362: name the colliding chat - the title when its
+                    # row still exists, the opaque id as the fallback.
+                    title = None
+                    try:
+                        meta = await get_conversation_meta(cid)
+                        if meta and meta.get("title"):
+                            title = str(meta["title"])
+                    except Exception:  # noqa: BLE001
+                        pass
+                    collisions.append(
+                        {"conversation_id": cid, "title": title}
+                    )
             except Exception:  # noqa: BLE001
                 pass
             for cid, (_ws, paths) in others.items():
