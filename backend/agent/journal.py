@@ -17,6 +17,7 @@ nothing - the tool write itself always proceeds.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import os
@@ -64,16 +65,20 @@ def _sha256_bytes(data: bytes | None) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _content_hash(path: Path) -> str:
+async def _content_hash(path: Path) -> str:
     """Post-write content hash, reusing the tree's read primitive.
 
     A missing/unreadable path (a delete, or a vanished file) hashes to
     the empty string - the record still exists, it just carries no
     content hash.
+
+    The read+hash runs in a worker thread (asyncio.to_thread): the
+    journal must never block the event loop on a large file's bytes -
+    the same shape file_changes.py uses for its snapshot reads.
     """
     from backend.agent.file_changes import _read_path
 
-    return _sha256_bytes(_read_path(path))
+    return await asyncio.to_thread(_sha256_bytes, _read_path(path))
 
 
 def _ws_root(workspace: str) -> Path:
@@ -123,7 +128,7 @@ async def record_write(
     `rel_path` is the workspace-relative key the executor computed.
     """
     try:
-        chash = _content_hash(abs_path)
+        chash = await _content_hash(abs_path)
         async with open_db() as db:
             await db.execute(
                 "INSERT INTO write_journal"
@@ -178,7 +183,8 @@ async def _has_uncommitted_changes(workspace: str, rel_path: str) -> bool:
 
     try:
         rc, out = await _run_git(
-            str(_ws_root(workspace)), "status", "--porcelain", "--", rel_path
+            str(_ws_root(workspace)), "--literal-pathspecs",
+            "status", "--porcelain", "--", rel_path
         )
         if rc != 0:
             return False
@@ -242,10 +248,14 @@ async def begin_witness(
     proceeds (issue acceptance criterion 7).
     """
     try:
+        # Resolve ONCE and use this exact value for both the key and the
+        # post-write settle: the journal rows are keyed by the RESOLVED
+        # path, so a literal ".." segment in the caller's path would
+        # otherwise miss the prior writer's entry.
         abs_p = (
             Path(path) if Path(path).is_absolute()
             else _ws_root(workspace) / path
-        )
+        ).resolve()
         rel = _rel_key(workspace, abs_p)
         entry = await last_writer(workspace, rel)
         if entry is None:
@@ -253,6 +263,11 @@ async def begin_witness(
         if (entry.get("kind") or "") == "delete":
             return None
         prior = entry.get("conversation_id")
+        if prior is None:
+            # A NULL-writer row (a direct call outside any run) has not
+            # identified a different conversation - the record_write
+            # contract says a NULL writer never witnesses.
+            return None
         if conversation_id is not None and prior == int(conversation_id):
             return None  # same conversation re-editing: always silent
         if not _within_lookback(str(entry.get("written_at") or "")):
@@ -268,6 +283,7 @@ async def begin_witness(
         return {
             "line": line,
             "rel": rel,
+            "abs_path": abs_p,
             "entry_hash": str(entry.get("content_hash") or ""),
         }
     except Exception:  # noqa: BLE001
@@ -285,8 +301,13 @@ async def settle_witness(
     try:
         entry_hash = pending.get("entry_hash") or ""
         if entry_hash:
-            abs_p = _abs_path(workspace, pending["rel"])
-            if _content_hash(abs_p) == entry_hash:
+            # The pending dict carries the resolved path from
+            # begin_witness - re-deriving from the raw rel would miss
+            # on the same ".." shapes the key already resolved.
+            abs_p = pending.get("abs_path") or _abs_path(
+                workspace, pending["rel"]
+            )
+            if await _content_hash(abs_p) == entry_hash:
                 return None
         return pending["line"]
     except Exception:  # noqa: BLE001

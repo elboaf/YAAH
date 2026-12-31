@@ -164,6 +164,62 @@ async def test_witness_silent_when_file_unchanged_since_entry(tmp_path):
     assert "witness" not in r
 
 
+# ---- review round: resolved-path, literal pathspec, NULL-writer silence
+
+@pytest.mark.asyncio
+async def test_witness_fires_for_parent_segment_path(tmp_path):
+    # Review round: begin_witness must resolve the caller's path ONCE -
+    # a ".." segment would otherwise key a different journal row than
+    # the executor's resolved write, and the witness would miss.
+    ws = _repo(tmp_path)
+    (tmp_path / "repo" / "sub").mkdir()
+    cid_a, cid_b = await _two_conversations()
+
+    r1 = await tools_mod.write_file(ws, "sub/w.txt", "A\n", conversation_id=cid_a)
+    assert "error" not in r1
+    # B writes the SAME file via a parent-segment path from sub/:
+    r2 = await tools_mod.write_file(ws, "sub/../sub/w.txt", "B\n", conversation_id=cid_b)
+    assert "error" not in r2
+    assert "witness" in r2
+    assert "alpha sweep" in r2["witness"]
+    # One journal row only: the key is the resolved path.
+    rows = await _journal_rows(ws, "sub/w.txt")
+    assert len(rows) == 2
+
+
+@pytest.mark.asyncio
+async def test_uncommitted_check_is_literal_pathspec(tmp_path):
+    # Review round: git's pathspec must be literal - a journal row
+    # named "[id].txt" must not witness against an unrelated dirty
+    # "i.txt" (the glob would match it).
+    ws = _repo(tmp_path)
+    cid_a, cid_b = await _two_conversations()
+    await tools_mod.write_file(ws, "[id].txt", "brackets\n", conversation_id=cid_a)
+    # Commit the bracket file so IT carries no uncommitted changes, and
+    # dirty a DIFFERENT file whose name the glob "[id].txt" would match.
+    run_git(ws, "add", "-A")
+    run_git(ws, "commit", "-q", "-m", "bracket file")
+    (tmp_path / "repo" / "i.txt").write_text("unrelated dirty\n", encoding="utf-8")
+    r = await tools_mod.write_file(ws, "[id].txt", "again\n", conversation_id=cid_b)
+    # The uncommitted answer for the literal path must be False (the
+    # file is committed), so no witness - even though i.txt is dirty.
+    assert "witness" not in r
+
+
+@pytest.mark.asyncio
+async def test_null_writer_row_never_witnesses(tmp_path):
+    # Review round: a record_write with conversation_id None (a direct
+    # call outside any run) journals with a NULL writer and must never
+    # witness for anyone - "an unnamed writer" is not a different
+    # conversation.
+    ws = _repo(tmp_path)
+    cid_a, cid_b = await _two_conversations()
+    await journal_mod.record_write(ws, None, "w.txt", "write", tmp_path / "repo" / "w.txt")
+    (tmp_path / "repo" / "w.txt").write_text("direct\n", encoding="utf-8")
+    r = await tools_mod.write_file(ws, "w.txt", "B\n", conversation_id=cid_b)
+    assert "witness" not in r
+
+
 # ---- AC3: the marker's live-writer signal
 
 
