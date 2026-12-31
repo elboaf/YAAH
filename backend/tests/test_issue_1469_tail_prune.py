@@ -734,9 +734,14 @@ async def test_stop_early_proof_two_eligible_older_one_protected(monkeypatch):
     # The surviving body is a clipped "File not found: b ..." on
     # Windows/Linux, but on Linux a ~200k-char path overflows the
     # 255-byte name limit and read_file's exists() check raises
-    # ENAMETOOLONG instead ({"error": "OSError: [Errno 36] ..."}) -
-    # the assertion must hold on every CI platform, so it checks the
-    # result carries the "b " argument prefix either way.
-    assert '"error"' in by_id["c1"] and " b " in by_id["c1"][:200]
+    # ENAMETOOLONG instead ({"error": "OSError: [Errno 36] ..."}),
+    # carrying the FULL workspace path (/srv/home/herp/b xxxx...).
+    # The stored result is clipped at MAX_TOOL_RESULT_CHARS (20k), so
+    # the full argument never survives either platform - but the
+    # argument's own head does: assert the result is an error body
+    # carrying the "b " + x-run argument right after the path prefix,
+    # in whatever error shape the platform produced.
+    import re
+    assert re.search(r'"error": "(File not found|OSError).*b (x+)', by_id["c1"]), by_id["c1"][:200]
     assert by_id["cn"] != agent_loop.PRUNE_STUB_NOTE
-    assert '"error"' in by_id["cn"] and " newest " in by_id["cn"][:200]
+    assert re.search(r'"error": "(File not found|OSError).*newest (x+)', by_id["cn"]), by_id["cn"][:200]
