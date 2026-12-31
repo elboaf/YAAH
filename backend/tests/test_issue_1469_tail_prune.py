@@ -621,3 +621,47 @@ async def test_missing_rejection_limit_still_prunes_limited(monkeypatch):
     ]
     tool_texts = [str(m.get("content")) for m in retry if m.get("role") == "tool"]
     assert any("b " + "x" * 6_000 in c for c in tool_texts), tool_texts
+
+
+@pytest.mark.asyncio
+async def test_window_capped_target_stubs_wholesale_when_fixed_prompt_exceeds(monkeypatch):
+    """Review #1470 (re-check, bot's correction 1): when the provider
+    omits the limit AND the window resolves, the derived target is
+    capped at the fixed 4k - capacity, not the rejected prompt's size.
+    A fixed prompt over that cap stubs EVERY eligible older result.
+    Pinned here with FOUR eligible results (60k each): all four stub,
+    the newest round stays whole, the turn completes. This is the
+    documented shape of the floor - the test exists so the behavior
+    cannot drift silently."""
+    _small_window(monkeypatch, window=64_000)
+    cid = await create_conversation("1470-wholesale", ".")
+    await add_message(cid, "user", "GOAL")
+    await set_conversation_usage(cid, 200_000, "m")
+    steps = []
+    for i in range(4):
+        steps.append(("tool", "read_file", {"path": f"r{i} " + "x" * 60_000}, f"c{i}"))
+    steps.append(("tool", "read_file", {"path": "newest " + "x" * 6_000}, "cn"))
+    steps.append(("overflow", 10_000, None))   # limit omitted -> window path
+    steps.append(("text", "done"))
+    client = StepClient(steps)
+    monkeypatch.setattr(agent_loop, "TOOL_RESULT_PRUNE_TARGET_CHARS", 4_000)
+    monkeypatch.setattr(agent_loop.model_client, "chat", client.chat)
+    out = [
+        json.loads(l)
+        async for l in agent_loop.run_agent(
+            cid, "GOAL", ".", include_history=False
+        )
+    ]
+    assert any(e["type"] == "done" for e in out), [
+        e for e in out if e["type"] == "error"
+    ]
+    retry = client.calls[-1]
+    stubs = sum(
+        1 for m in retry
+        if m.get("role") == "tool" and m.get("content") == agent_loop.PRUNE_STUB_NOTE
+    )
+    assert stubs == 4, f"wholesale shape: expected 4 stubs, got {stubs}"
+    tool_texts = [str(m.get("content")) for m in retry if m.get("role") == "tool"]
+    assert any("newest " + "x" * 6_000 in c for c in tool_texts), (
+        "the newest round must stay whole", tool_texts
+    )
