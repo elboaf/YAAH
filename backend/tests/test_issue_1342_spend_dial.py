@@ -137,11 +137,15 @@ async def _wait_parked(cid: int, call_id: str, timeout: float = 5.0) -> None:
 
 
 async def _answer_via_endpoint(cid: int, call_id: str, answer: str) -> None:
-    # Direct resolve_answer: the run's owner loop is THIS test's loop,
-    # so the delivery is same-loop inline (the endpoint path adds an
-    # ASGI hop whose 5s delivery bound races the parked run under load).
-    verdict = await loop_mod.resolve_answer(cid, call_id, answer)
-    assert verdict is True, f"answer delivery verdict: {verdict!r}"
+    # The real endpoint path (the #1205 shape): the owner loop is this
+    # test's loop, so the marshal resolves same-loop inline.
+    async with AsyncClient(transport=ASGITransport(app=app),
+                           base_url="http://127.0.0.1:8765") as client:
+        r = await client.post(
+            f"/api/conversations/{cid}/answer",
+            json={"call_id": call_id, "answer": answer},
+        )
+    assert r.status_code == 200, r.text
 
 
 async def _set_ceiling(cid: int, ceiling: int, spent: int = 0) -> None:
