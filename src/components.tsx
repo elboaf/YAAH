@@ -607,6 +607,19 @@ export function AskRoundCard({ pending, remote }: { pending: PendingQuestion; re
   // from it and never re-matches the transcript. Cleared whenever the
   // user edits that row by hand (the pin is stale then).
   const [roundPin, setRoundPin] = useState<{ row: number; label: string } | null>(null)
+  // #1477 review re-check: the stale-picks race closed at the listener.
+  // The approve listener re-subscribes only after the React commit (its
+  // effect deps carry `picks`); the composer's setTimeout(0) macrotask
+  // can fire BEFORE that commit, so a stale subscription used to read
+  // the pre-dictation picks and submit them. picksRef is written IN the
+  // dictate pass (setPicksApplied), so even an approve dispatched inside
+  // the applied report's own tick reads the FRESH picks. Render still
+  // reads `picks` state; the ref is the listener's source of truth.
+  const picksRef = useRef<Array<string | null>>(picks)
+  const setPicksApplied = (next: Array<string | null>) => {
+    picksRef.current = next
+    setPicks(next)
+  }
   // #1456 review round 4: an ambiguous shared bare label sets this - the
   // round refuses to approve until the user disambiguates (a hand pick,
   // a prefixed dictation, or a typed answer clears it).
@@ -624,11 +637,16 @@ export function AskRoundCard({ pending, remote }: { pending: PendingQuestion; re
 
   const approve = () => {
     if (submitting) return
+    // #1477 review re-check: read the picks through the ref (written in
+    // the dictation's own pass), so even a stale-subscription approve
+    // submits the applied answer - the race window is closed at the
+    // listener, not just bridged by the composer's macrotask.
+    const cur = picksRef.current
     // Every row must carry an answer; an untouched row without a
     // recommendation blocks the approve (the model should always
     // recommend, so this is the model-failure path).
     for (let i = 0; i < rows.length; i++) {
-      if (picks[i] === null) {
+      if (cur[i] === null) {
         setErr(`question ${i + 1} has no answer yet - pick one`)
         setOpenIdx(i)
         return
@@ -636,7 +654,7 @@ export function AskRoundCard({ pending, remote }: { pending: PendingQuestion; re
     }
     // #1456 review round 4: a pinned voice answer whose row still shows
     // no pick means the round never resolved it - never approve past it.
-    if (roundPin !== null && picks[roundPin.row] === null) {
+    if (roundPin !== null && cur[roundPin.row] === null) {
       setErr(`"${roundPin.label}" needs a row - pick one or say the question and the answer`)
       setOpenIdx(roundPin.row)
       return
@@ -653,7 +671,7 @@ export function AskRoundCard({ pending, remote }: { pending: PendingQuestion; re
     const payload = JSON.stringify(
       rows.map((q, i) => {
         const rec = resolveRecommended(q)
-        const answer = picks[i] as string
+        const answer = cur[i] as string
         return { question: q.question, answer, changed: answer !== rec }
       }),
     )
@@ -715,7 +733,7 @@ export function AskRoundCard({ pending, remote }: { pending: PendingQuestion; re
     if (pair) {
       setRoundPin(pair)
       setAmbiguousFor(null)
-      setPicks((prev) => prev.map((p, i) => (i === pair.row ? pair.label : p)))
+      setPicksApplied(picksRef.current.map((p, i) => (i === pair.row ? pair.label : p)))
       setCustomFor((prev) => { const m = new Map(prev); m.delete(pair.row); return m })
       setOpenIdx(pair.row)
       return true
@@ -840,7 +858,9 @@ export function AskRoundCard({ pending, remote }: { pending: PendingQuestion; re
                       chosen={picks[i] === o.label}
                       disabled={submitting}
                       onClick={() => {
-                        setPicks((prev) => prev.map((p, k) => (k === i ? o.label : p)))
+                        // #1477 review re-check: through the ref writer so a
+                        // hand pick is also fresh to a same-tick approve.
+                        setPicksApplied(picksRef.current.map((p, k) => (k === i ? o.label : p)))
                         setCustomFor((prev) => { const m = new Map(prev); m.delete(i); return m })
                         // #1456 review round 4: a hand pick supersedes the voice pin
                         // and resolves any ambiguous dictation.
@@ -878,7 +898,7 @@ export function AskRoundCard({ pending, remote }: { pending: PendingQuestion; re
                           e.stopPropagation()
                           if (e.key === 'Enter' && custom.trim()) {
                             e.preventDefault()
-                            setPicks((prev) => prev.map((p, k) => (k === i ? custom.trim() : p)))
+                            setPicksApplied(picksRef.current.map((p, k) => (k === i ? custom.trim() : p)))
                             setCustomFor((prev) => { const m = new Map(prev); m.delete(i); return m })
                             // #1456 review round 4: a hand-set answer supersedes the voice pin
                             // and resolves any ambiguous dictation.
@@ -891,7 +911,7 @@ export function AskRoundCard({ pending, remote }: { pending: PendingQuestion; re
                         className="lg-send lg-send--orange"
                         disabled={!custom.trim() || submitting}
                         onClick={() => {
-                          setPicks((prev) => prev.map((p, k) => (k === i ? custom.trim() : p)))
+                          setPicksApplied(picksRef.current.map((p, k) => (k === i ? custom.trim() : p)))
                           setCustomFor((prev) => { const m = new Map(prev); m.delete(i); return m })
                           // #1456 review round 4: a hand-set answer supersedes the voice pin
                           // and resolves any ambiguous dictation.
