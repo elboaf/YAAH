@@ -1792,6 +1792,9 @@ export interface AgentEvent {
   files?: Array<{ path: string; added: number; deleted: number; binary?: boolean }>
   added?: number
   deleted?: number
+  /** #1362: other conversations that wrote a file this run changed while
+   *  their run was still in flight (the journal's live-writer signal). */
+  collisions?: { conversation_id: number }[]
   model?: string
   error?: string
   /** Context window the fold's prompt_tokens are measured against
