@@ -7352,6 +7352,11 @@ export function AgentForm({
   const [subagentTouched, setSubagentTouched] = useState(false)
   const [notify, setNotify] = useState(agent?.notify_on_success ?? false)
   const [enabled, setEnabled] = useState(agent?.enabled ?? true)
+  // #1342: the spend ceiling (tokens) for every fire of this schedule;
+  // '' = unset (today's behavior, byte-identical).
+  const [spendCeiling, setSpendCeiling] = useState(
+    agent?.token_ceiling ? String(agent.token_ceiling) : '',
+  )
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState<string | null>(null)
   // Model list across every configured provider, grouped per provider for the
@@ -7442,6 +7447,10 @@ export function AgentForm({
         // fields would 400 (the API forbids extra fields).
         notify_on_success: notify,
         enabled,
+        // #1342: the spend ceiling rides the fire definition; empty =
+        // 0 = unset (fires run byte-identically). The backend rejects a
+        // negative value at set time.
+        token_ceiling: spendCeiling.trim() === '' ? 0 : Math.max(0, parseInt(spendCeiling.trim(), 10) || 0),
       }
       const saved = agent ? await updateAgent(agent.id, body) : await addAgent(body)
       await refreshAgents()
@@ -7616,6 +7625,22 @@ export function AgentForm({
             <option value="">{SUBAGENT_AUTO_LABEL}</option>
             <ModelOptions byProvider={byProvider} value={subagentModel} />
           </select>
+        </label>
+        {/* #1342: the spend dial's token ceiling. Optional; empty =
+            unset (today's behavior, byte-identical). The run parks at
+            80% of it and refuses further calls at 100%. */}
+        <label>
+          <span className="mb-0.5 block text-[10px] uppercase tracking-wider text-zinc-500">
+            Spend ceiling (tokens)
+          </span>
+          <input
+            className={`${agentInputCls} w-32`}
+            value={spendCeiling}
+            onChange={(e) => setSpendCeiling(e.target.value)}
+            placeholder="unset"
+            inputMode="numeric"
+            title="Optional token ceiling per run: parks at 80%, refuses further calls at 100%. Empty = no ceiling."
+          />
         </label>
       </div>
       <div className="flex flex-wrap gap-4 text-[11px] text-zinc-400">
@@ -7911,6 +7936,9 @@ function agentToBody(a: ScheduledAgent, enabled: boolean): AgentBody {
     subagent_model: a.subagent_model,
     notify_on_success: a.notify_on_success,
     enabled,
+    // #1342: a row-level body keeps the stored ceiling (the field lives
+    // in the full editor form, not the row controls).
+    token_ceiling: a.token_ceiling ?? 0,
   }
 }
 
@@ -9809,11 +9837,16 @@ export function DetachedProcessesChip() {
   )
 }
 
-export function ContextChip({ info }: { info: { tokens: number; window: number | null; model: string | null; cost: number | null } | undefined }) {
+export function ContextChip({ info }: { info: { tokens: number; window: number | null; model: string | null; cost: number | null; spend?: { spent: number | null; ceiling: number | null; estimated: boolean } | null } | undefined }) {
   if (!info) return null
   // Cost display: authoritative billed amount from OpenRouter. Shows
   // nothing (no fake $0.00) when the provider doesn't report cost.
   const showCost = info.cost !== null && info.cost > 0
+  // #1342: the spend chip - "162k / 200k" while the run lives, the same
+  // spent-vs-budget line after it ends. A chat with no ceiling has no
+  // slice: the chip stays hidden (unset means the dial does not exist).
+  const spend = info.spend
+  const showSpend = !!(spend && spend.ceiling)
   return (
     <span
       className={`font-mono text-[10px] ${tokenCountColor(info.tokens)}`}
@@ -9822,12 +9855,22 @@ export function ContextChip({ info }: { info: { tokens: number; window: number |
         'Context size — the recommended max tracker.',
         'Starting a new chat is recommended before this passes ~120k: past that, model behavior degrades and token usage climbs.',
         showCost ? `Session cost: $${info.cost!.toFixed(4)}` : undefined,
+        showSpend
+          ? `Spend: ${fmtTok(spend!.spent ?? 0)} of ${fmtTok(spend!.ceiling!)} tokens`
+            + (spend!.estimated ? ' (estimated)' : '')
+          : undefined,
       ].filter(Boolean).join('\n')}
     >
       {fmtTok(info.tokens)}
       {showCost && (
         <span className="ml-1 text-emerald-400">
           (${info.cost!.toFixed(4)})
+        </span>
+      )}
+      {showSpend && (
+        <span className="ml-1 text-sky-400">
+          {fmtTok(spend!.spent ?? 0)}/{fmtTok(spend!.ceiling!)}
+          {spend!.estimated ? '~' : ''}
         </span>
       )}
     </span>
@@ -10658,7 +10701,9 @@ function bumpContextGen(convId: number): number {
 function currentContextGen(convId: number): number {
   return contextGen.get(String(convId)) ?? 0
 }
-/** Apply a context update, bumping the generation it belongs to. */
+/** Apply a context update, bumping the generation it belongs to.
+ *  #1342: the spend slice rides along - a caller that does not know it
+ *  passes null (the chip hides: unset means the dial does not exist). */
 function applyContext(
   convId: number,
   tokens: number,
@@ -10666,9 +10711,10 @@ function applyContext(
   model: string | null,
   cost: number | null,
   completionTokens?: number | null,
+  spend?: { spent: number | null; ceiling: number | null; estimated: boolean } | null,
 ): void {
   bumpContextGen(convId)
-  useAgent.getState().setContext(convId, tokens, window, model, cost, completionTokens)
+  useAgent.getState().setContext(convId, tokens, window, model, cost, completionTokens, spend ?? null)
 }
 
 export function ChatPanel() {  const conversationId = useAgent((s) => s.conversationId)
@@ -10921,8 +10967,22 @@ export function ChatPanel() {  const conversationId = useAgent((s) => s.conversa
     getContext(conversationId)
       .then((c) => {
         if (cancelled || gen !== currentContextGen(conversationId)) return
+        // #1342: the spent line survives a reload - the seed applies
+        // even when no context size was stamped yet (the early return
+        // below stays exactly as it was: a context-less chat seeds no
+        // token count, but the spend slice still lands).
+        applyContext(
+          conversationId,
+          c.context_tokens ?? 0,
+          c.context_window,
+          c.context_model,
+          c.cost_spent ?? null,
+          null,
+          c.token_ceiling
+            ? { spent: c.tokens_spent, ceiling: c.token_ceiling, estimated: c.tokens_estimated }
+            : null,
+        )
         if (c.context_tokens === null || c.context_tokens <= 0) return
-        applyContext(conversationId, c.context_tokens, c.context_window, c.context_model, c.cost_spent ?? null)
       })
       .catch(() => {})
     // Git cluster readout: TTL-cached backend read (branch, dirty, counts,
@@ -11605,7 +11665,8 @@ export function Composer({
     getContext(convId)
       .then((c) => {
         if (gen !== currentContextGen(convId)) return
-        applyContext(convId, c.context_tokens ?? 0, c.context_window, c.context_model, c.cost_spent ?? null, c.completion_tokens_total)
+        applyContext(convId, c.context_tokens ?? 0, c.context_window, c.context_model, c.cost_spent ?? null, c.completion_tokens_total,
+          c.token_ceiling ? { spent: c.tokens_spent, ceiling: c.token_ceiling, estimated: c.tokens_estimated } : null)
       })
       .catch(() => {})
   }
@@ -12802,20 +12863,28 @@ export function Composer({
         // Window re-resolution is sticky: once resolved, reuse the known
         // value instead of re-fetching per tick.
         const known = useAgent.getState().contextByConv[String(convId)]
+        // #1342: the usage tick carries the dial's live slice when the
+        // chat has a ceiling (the chip reads it); a ceiling-less chat
+        // keeps its null slice (the chip stays hidden - unset means the
+        // dial does not exist).
+        const spendSlice = known?.spend ?? null
         if (known?.window) {
-          applyContext(convId, ev.usage_tokens ?? 0, known.window, ev.model ?? known.model ?? null, cost)
+          applyContext(convId, ev.usage_tokens ?? 0, known.window, ev.model ?? known.model ?? null, cost, null, spendSlice)
         } else {
           // The tick's own values land first (generation-bumped, so any
           // in-flight refresh is superseded); the window is filled in by a
           // generation-fenced re-read. The tick's cost stays authoritative
           // over an older captured value, but a NEWER endpoint total wins
           // because this refresh only applies while its generation holds.
-          applyContext(convId, ev.usage_tokens ?? 0, null, ev.model ?? null, cost)
+          applyContext(convId, ev.usage_tokens ?? 0, null, ev.model ?? null, cost, null, spendSlice)
           const gen = bumpContextGen(convId)
           getContext(convId)
             .then((c) => {
               if (gen !== currentContextGen(convId)) return
-              applyContext(convId, ev.usage_tokens ?? 0, c.context_window, ev.model ?? c.context_model, c.cost_spent ?? cost)
+              // #1342: the re-read carries the endpoint's truth - the
+              // live spent figure wins over the tick's stale slice.
+              applyContext(convId, ev.usage_tokens ?? 0, c.context_window, ev.model ?? c.context_model, c.cost_spent ?? cost, null,
+                c.token_ceiling ? { spent: c.tokens_spent, ceiling: c.token_ceiling, estimated: c.tokens_estimated } : null)
             })
             .catch(() => {})
         }

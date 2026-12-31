@@ -37,6 +37,14 @@ class ModelCancelled(ModelError):
     settle the turn as 'stopped' instead of surfacing an API error."""
 
 
+class SpendCeilingExceeded(ModelError):
+    """#1342: the run's spend dial refused the NEXT model call - the
+    token counter is at or past the ceiling. Loop-local by design: the
+    run parks 'budget exhausted' and never retries. Distinguished from
+    every provider failure so the refusal can never be read as an API
+    error, and from the access-mode denials so it never looks like one."""
+
+
 class ModelImageRejected(ModelError):
     """The provider rejected the request because it cannot accept image
     input (issue #428). llama.cpp-class servers without a mmproj validate

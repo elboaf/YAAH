@@ -454,8 +454,8 @@ interface AgentState {
    * of the latest model call, cumulative billed cost and completion tokens
    * for the session (#627). Written from the stream's usage event.
    */
-  contextByConv: Record<string, { tokens: number; window: number | null; model: string | null; cost: number | null; completionTokens: number | null }>
-  setContext: (convId: number, tokens: number, window: number | null, model: string | null, cost?: number | null, completionTokens?: number | null) => void
+  contextByConv: Record<string, { tokens: number; window: number | null; model: string | null; cost: number | null; completionTokens: number | null; spend?: { spent: number | null; ceiling: number | null; estimated: boolean } | null }>
+  setContext: (convId: number, tokens: number, window: number | null, model: string | null, cost?: number | null, completionTokens?: number | null, spend?: { spent: number | null; ceiling: number | null; estimated: boolean } | null) => void
 
   /**
    * Live model-generated chat titles (issue #60), keyed by convKey. The
@@ -1221,11 +1221,11 @@ export const useAgent = create<AgentState>((set, get) => ({
   setSayInChat: (on) => set({ sayInChat: on }),
 
   contextByConv: {},
-  setContext: (convId, tokens, window, model, cost = null, completionTokens = null) =>
+  setContext: (convId, tokens, window, model, cost = null, completionTokens = null, spend = null) =>
     set((s) => ({
       contextByConv: {
         ...s.contextByConv,
-        [String(convId)]: { tokens, window, model, cost, completionTokens },
+        [String(convId)]: { tokens, window, model, cost, completionTokens, spend },
       },
     })),
 

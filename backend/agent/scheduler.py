@@ -997,6 +997,9 @@ async def fire_agent(
                 claim_verdict=claim_verdict,
                 # #1376 review round 4: the post-timeout refusal signal.
                 claim_late=claim_late,
+                # #1342: the fire's token ceiling (stored with the fire
+                # definition - every fire of the schedule carries it).
+                token_ceiling=int(agent.get("token_ceiling") or 0),
             )
         )
     except BaseException:
@@ -1141,6 +1144,10 @@ async def _run_and_settle(
     # fired when a mid-race refusal lands AFTER fire_agent's bounded
     # verdict wait already answered, so the caller's waiter still wakes.
     claim_late: "asyncio.Event | None" = None,
+    # #1342: the fire's token ceiling (stored with the fire definition;
+    # 0 = unset). Applied to the pinned conversation before the run so
+    # every fire of that schedule carries it.
+    token_ceiling: int = 0,
 ):
     """Consume one fire's run to completion, then settle the outcome:
     status recording (the toast source) and global retry scheduling.
@@ -1186,6 +1193,17 @@ async def _run_and_settle(
             }
             _tape_buffers[conv_id] = own_buf
     try:
+        # #1342: the fire's ceiling applies to the pinned conversation
+        # before the run - the dial reads the chat row, so every fire of
+        # the schedule carries the definition's ceiling. Best-effort: a
+        # failed write disarms the dial for this fire (the run proceeds).
+        if token_ceiling and token_ceiling > 0:
+            try:
+                from backend.db.database import update_conversation as _upd_conv
+                await _upd_conv(conv_id, touch_updated_at=False,
+                                token_ceiling=int(token_ceiling))
+            except Exception:  # noqa: BLE001
+                log.warning("fire ceiling apply failed agent=%s", aid)
         async for line in run_agent(
             conv_id,
             prompt,

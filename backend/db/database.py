@@ -259,6 +259,7 @@ CREATE TABLE IF NOT EXISTS agents (
     allow_ask_user INTEGER NOT NULL DEFAULT 0, -- #93: scheduled run may ask and wait
     retention INTEGER NOT NULL DEFAULT 0,     -- runs kept; 0 = unlimited
     notify_on_success INTEGER NOT NULL DEFAULT 0,
+    token_ceiling INTEGER NOT NULL DEFAULT 0, -- #1342: the fire's token ceiling; 0 = unset
     enabled INTEGER NOT NULL DEFAULT 1,
     conversation_id INTEGER REFERENCES conversations(id) ON DELETE SET NULL,
     next_fire_at TEXT,                        -- ISO local; skipped when in the past on boot
@@ -504,6 +505,29 @@ async def get_db() -> aiosqlite.Connection:
         await db.execute(
             "ALTER TABLE conversations ADD COLUMN last_settled_gen INTEGER"
         )
+    if "tokens_spent" not in conv_cols:
+        # #1342: the spend dial's per-run token counter (prompt +
+        # completion, accumulated from provider usage after each call;
+        # a usage-less call adds the calibrated estimate instead). NULL
+        # = no ceiling has ever run against this chat. Survives restart
+        # by contract - one integer, no cleanup needed.
+        await db.execute(
+            "ALTER TABLE conversations ADD COLUMN tokens_spent INTEGER"
+        )
+    if "token_ceiling" not in conv_cols:
+        # #1342: this chat's token ceiling for the spend dial, in tokens.
+        # NULL = no ceiling - the run behaves byte-identically to a chat
+        # that never heard of the dial (no chip, no parks, no noise).
+        await db.execute(
+            "ALTER TABLE conversations ADD COLUMN token_ceiling INTEGER"
+        )
+    if "tokens_estimated" not in conv_cols:
+        # #1342: set when ANY counted call this chat made reported no
+        # provider usage and the counter took the calibrated estimate -
+        # the chip flags the run as estimated (never a silent zero).
+        await db.execute(
+            "ALTER TABLE conversations ADD COLUMN tokens_estimated INTEGER"
+        )
     if "chat_type" not in conv_cols:
         # 'chat' = a normal conversation; 'agent' = a scheduled agent's pinned
         # chat (issue #41). Existing rows are normal chats by default.
@@ -654,6 +678,12 @@ async def get_db() -> aiosqlite.Connection:
         # model-effort endpoint from the pinned chat's sub-agent picker,
         # same contract as model/effort.
         await db.execute("ALTER TABLE agents ADD COLUMN subagent_model TEXT NOT NULL DEFAULT ''")
+    if "token_ceiling" not in agent_cols:
+        # #1342: the spend dial's ceiling rides the fire definition, so
+        # every fire of that schedule carries it. 0 = unset.
+        await db.execute(
+            "ALTER TABLE agents ADD COLUMN token_ceiling INTEGER NOT NULL DEFAULT 0"
+        )
     if "retry_meta" not in agent_cols:
         # #1408 review: durable parked-retry metadata. The retry park is
         # in-memory (_retry_state), so a restart across retry_at used to
@@ -1321,7 +1351,7 @@ _CONVERSATION_META_COLUMNS = (
     " subagent_model, session_goal, session_todos, context_tokens,"
     " context_model, cost_spent, completion_tokens_total,"
     " last_settled_state, last_settled_status, last_settled_gen,"
-    " last_settled_boundary"
+    " last_settled_boundary, tokens_spent, token_ceiling, tokens_estimated"
 )
 
 
@@ -1520,6 +1550,8 @@ async def update_conversation(conversation_id: int, *, touch_updated_at: bool = 
         "model",
         "effort",
         "subagent_model",
+        # #1342: the spend dial's per-run ceiling (None/absent = unset).
+        "token_ceiling",
     }
     updates = {
         k: normalize_workspace(v) if k == "workspace" else v
@@ -1675,6 +1707,31 @@ async def set_conversation_usage(
             (tokens, model, conversation_id),
         )
         await db.commit()
+
+
+async def add_conversation_tokens(
+    conversation_id: int, tokens: int, *, estimated: bool = False
+):
+    """Accumulate the spend dial's prompt+completion token counter (#1342).
+
+    Atomic column increment (same discipline as add_conversation_cost).
+    `estimated` marks a call whose provider reported no usage - the row
+    carries the calibrated estimate instead of a silent zero, and the
+    chip flags the run as estimated."""
+    db = await get_db()
+    try:
+        await db.execute(
+            "UPDATE conversations SET tokens_spent = COALESCE(tokens_spent, 0) + ? WHERE id = ?",
+            (int(tokens), conversation_id),
+        )
+        if estimated:
+            await db.execute(
+                "UPDATE conversations SET tokens_estimated = 1 WHERE id = ?",
+                (conversation_id,),
+            )
+        await db.commit()
+    finally:
+        await db.close()
 
 
 async def add_conversation_cost(
@@ -2969,6 +3026,8 @@ AGENT_FIELDS = (
     "notify_on_success", "enabled", "conversation_id",
     "next_fire_at", "last_fired_at", "last_finished_at", "last_status",
     "retry_meta",
+    # #1342: the scheduled fire's token ceiling (0 = unset).
+    "token_ceiling",
 )
 
 
