@@ -101,9 +101,9 @@ async def test_regular_busy_still_postpones(tmp_path):
 
 @pytest.mark.asyncio
 async def test_api_one_shot_busy_is_202_regular_is_409(tmp_path, monkeypatch):
-    """#1376: POST /run?one_shot=true on a busy chat answers 202
-    {ok, busy, detail} -- not the hard 409 -- while the regular run-now on
-    the same busy chat keeps its 409."""
+    """#1376: POST /run?one_shot=true on a busy chat answers 202 -- not
+    the hard 409. #1382: the regular run-now on the same busy chat ALSO
+    answers 202 now -- busy is no longer a refusal; the run is queued."""
     from httpx import ASGITransport, AsyncClient
 
     from backend.main import app
@@ -124,10 +124,10 @@ async def test_api_one_shot_busy_is_202_regular_is_409(tmp_path, monkeypatch):
             r = await c.post(f"/api/agents/{row['id']}/run?one_shot=true")
             assert r.status_code == 202, r.text
             body = r.json()
-            assert body["ok"] is True and body["busy"] is True
+            assert body["ok"] is True and body["queued"] is True
             assert "mid-turn" in body["detail"]
             r = await c.post(f"/api/agents/{row['id']}/run")
-            assert r.status_code == 409
-            assert "mid-turn" in r.json()["detail"]
+            assert r.status_code == 202
+            assert r.json()["queued"] is True
     finally:
         loop._running_convs.discard(conv)

@@ -110,6 +110,8 @@ export interface ChatMessage {
    *  collapsed chip instead of a full-text bubble. #1333: a peer-note
    *  row carries {"peer_note": {...}} and renders as a labeled chip. */
   meta?: { agent_prompt?: boolean;
+           /** #1382: the drained fire's slot label ("07:00") - the chip's title. */
+           fire_label?: string;
            peer_note?: { sender_conv_id?: number | null;
                          sender_name?: string };
            /** #1334: a watch-notice row carries {"watch_notice": {...}}

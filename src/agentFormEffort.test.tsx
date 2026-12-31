@@ -44,6 +44,7 @@ const savedAgent = {
   last_finished_at: '',
   last_status: '',
   running: false,
+  pending_fires: 0,
   instructions: [],
   chat_title: '',
 } as ScheduledAgent

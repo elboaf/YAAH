@@ -322,6 +322,31 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_run_watches_pair
     ON run_watches(subscriber_conversation_id, target_conversation_id);
 CREATE INDEX IF NOT EXISTS idx_run_watches_target
     ON run_watches(target_conversation_id, state);
+
+-- #1382: the fire queue. A scheduled fire (clock slot or "Run now")
+-- appends ONE durable row instead of starting the run directly; the
+-- scheduler's drain tick runs it when the agent is idle, so a fire that
+-- never got to run stays pending, is visible, and eventually runs.
+-- source_id UNIQUE is the dedupe against double-ticks and retries
+-- ("scheduled:{agent_id}:{slot_ts}" / "manual:{agent_id}:{uuid}").
+-- The agent_id FK cascade settles #1363 for queue rows: deleting an
+-- agent deletes its pending fires. Slots missed while the app was
+-- CLOSED are never queued (ADR-0038's skip-forward posture is the boot
+-- pass's, untouched).
+CREATE TABLE IF NOT EXISTS fire_queue (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    source TEXT NOT NULL CHECK (source IN ('scheduled', 'manual')),
+    source_id TEXT NOT NULL UNIQUE,
+    slot_ts TEXT NOT NULL,
+    payload TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'pending'
+        CHECK (state IN ('pending', 'running', 'done', 'failed', 'superseded')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_fire_queue_agent_state
+    ON fire_queue(agent_id, state);
 """
 
 
@@ -3219,6 +3244,100 @@ async def delete_agent(agent_id: str, *, db=None) -> bool:
         cur = await own_db.execute("DELETE FROM agents WHERE id = ?", (agent_id,))
         await own_db.commit()
         return cur.rowcount > 0
+
+
+# ---- fire queue (#1382) ----
+
+
+async def enqueue_fire(
+    agent_id: str, source: str, source_id: str, slot_ts: str, payload: str = ""
+) -> dict | None:
+    """Append one durable fire-queue row; returns it, or None when a row
+    with the same source_id already exists (the UNIQUE dedupe against
+    double-ticks and retries - #1382 AC 3)."""
+    async with open_db() as db:
+        try:
+            cur = await db.execute(
+                "INSERT INTO fire_queue (agent_id, source, source_id, slot_ts, payload)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (agent_id, source, source_id, slot_ts, payload),
+            )
+            await db.commit()
+        except Exception:
+            # IntegrityError: a duplicate source_id (a double tick already
+            # appended this fire) - the existing row stands.
+            return None
+        cur = await db.execute(
+            "SELECT * FROM fire_queue WHERE id = ?", (cur.lastrowid,)
+        )
+        return dict(await cur.fetchone())
+
+
+async def list_pending_fires(agent_id: str | None = None) -> list[dict]:
+    """Pending fire_queue rows, oldest first (the supersession rule reads
+    them in that order; the drain picks the newest last)."""
+    async with open_db() as db:
+        if agent_id is None:
+            cur = await db.execute(
+                "SELECT * FROM fire_queue WHERE state = 'pending' ORDER BY id"
+            )
+        else:
+            cur = await db.execute(
+                "SELECT * FROM fire_queue WHERE state = 'pending' AND agent_id = ?"
+                " ORDER BY id",
+                (agent_id,),
+            )
+        return [dict(r) for r in await cur.fetchall()]
+
+
+async def count_pending_fires() -> int:
+    """How many fires are waiting anywhere (the sidebar poll reads it)."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT COUNT(*) FROM fire_queue WHERE state = 'pending'"
+        )
+        return int((await cur.fetchone())[0])
+
+
+async def claim_fire(fire_id: int) -> bool:
+    """Atomically move one pending row to running. The conditional UPDATE
+    is the claim lock: two ticks racing see one winner, the loser's
+    rowcount is zero and it skips (#1382 Mechanics: 'the claim is the
+    race guard')."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "UPDATE fire_queue SET state = 'running' WHERE id = ? AND state = 'pending'",
+            (fire_id,),
+        )
+        await db.commit()
+        return cur.rowcount > 0
+
+
+async def settle_fire(fire_id: int, state: str) -> bool:
+    """Retire one running/pending row ('done' | 'failed' | 'superseded').
+    Returns True when the write landed."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "UPDATE fire_queue SET state = ? WHERE id = ?", (state, fire_id)
+        )
+        await db.commit()
+        return cur.rowcount > 0
+
+
+async def bump_fire_attempts(fire_id: int) -> int:
+    """A drain attempt that never produced a run: increment attempts and
+    return the new count (the attempts cap reads it)."""
+    async with open_db() as db:
+        await db.execute(
+            "UPDATE fire_queue SET attempts = attempts + 1 WHERE id = ?",
+            (fire_id,),
+        )
+        await db.commit()
+        cur = await db.execute(
+            "SELECT attempts FROM fire_queue WHERE id = ?", (fire_id,)
+        )
+        row = await cur.fetchone()
+        return int(row[0]) if row else 0
 
 
 async def list_instructions(agent_id: str) -> list[dict]:

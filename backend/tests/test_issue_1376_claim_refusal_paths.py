@@ -229,8 +229,9 @@ async def test_lease_refusal_one_shot_settles_lease_missed_keeps_slot(
 @pytest.mark.asyncio
 async def test_api_one_shot_late_busy_refusal_is_202(monkeypatch):
     """Caller-visible outcome: POST /run?one_shot=true whose claim race
-    refuses mid-awaits answers 202 {ok, busy, detail} -- the same honest
-    collision shape as the pre-check busy path, not a silent {"ok": true}."""
+    refuses mid-awaits answers 202 -- the same honest collision shape as
+    the pre-check busy path, not a silent {"ok": true}. #1382: the answer
+    is 202 {ok, queued} -- the refused run is queued, not dropped."""
     from httpx import ASGITransport, AsyncClient
 
     from backend.main import app
@@ -244,7 +245,7 @@ async def test_api_one_shot_late_busy_refusal_is_202(monkeypatch):
             r = await c.post(f"/api/agents/{row['id']}/run?one_shot=true")
             assert r.status_code == 202, r.text
             body = r.json()
-            assert body["ok"] is True and body["busy"] is True
+            assert body["ok"] is True and body["queued"] is True
             assert "mid-turn" in body["detail"]
         await _drain()
         row2 = await get_agent(row["id"])

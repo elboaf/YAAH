@@ -282,6 +282,8 @@ export interface StoredMessage {
    *  #1333: {"peer_note": {...}} marks a peer-note row (rendered as a
    *  labeled peer-note chip). */
   meta?: { agent_prompt?: boolean;
+           /** #1382: the drained fire's slot label ("07:00") - the chip's title. */
+           fire_label?: string;
            peer_note?: { sender_conv_id?: number | null;
                          sender_name?: string };
            /** #1334: {"watch_notice": {...}} marks a run-end watch
@@ -1063,6 +1065,8 @@ export interface ScheduledAgent {
   last_finished_at: string
   last_status: string
   running: boolean
+  /** #1382: pending fire-queue rows for this agent (sidebar marker). */
+  pending_fires: number
   instructions: AgentInstruction[]
   chat_title: string
 }
@@ -1079,6 +1083,7 @@ export type AgentBody = Omit<
   ScheduledAgent,
   'id' | 'schedule_spec' | 'schedule_text' | 'running' | 'instructions' | 'chat_title' |
     'conversation_id' | 'next_fire_at' | 'last_fired_at' | 'last_finished_at' | 'last_status'
+    | 'pending_fires'
 > & { schedule_spec: AgentScheduleSpec }
 
 export const listAgents = () => api<AgentsPayload>('/api/agents')
@@ -1212,14 +1217,14 @@ export const updateAgentModelEffort = (
 export const deleteAgent = (id: string) =>
   api<{ ok: boolean }>(`/api/agents/${encodeURIComponent(id)}`, { method: 'DELETE' })
 
-// #1376: a one-shot refused by a mid-turn chat answers 202 with
-// {ok: true, busy: true, detail} -- the caller decides how to surface it
-// (an info notice, not a hard error toast).
+// #1376: a mid-turn collision answered 202 with {ok, busy}. #1382:
+// busy is no longer a refusal -- the run is QUEUED (202 {ok, queued});
+// the caller decides how to surface it (an info notice, not an error).
 export const runAgentNow = (
   id: string,
   opts?: { oneShot?: boolean },
 ) =>
-  api<{ ok: boolean; busy?: boolean; detail?: string }>(
+  api<{ ok: boolean; busy?: boolean; queued?: boolean; detail?: string }>(
     `/api/agents/${encodeURIComponent(id)}/run${opts?.oneShot ? '?one_shot=true' : ''}`,
     { method: 'POST' },
   )
