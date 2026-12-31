@@ -6069,6 +6069,10 @@ async def _run_agent_claimed(
     # budget - a 4-step turn could fold 12 times); the step counter and
     # the escalation state are per-step and stay inside.
     _reactive_folds_this_turn = 0
+    # #1471: the fold-committed overflow auto-resume fires at most once
+    # per turn (a resume that overflows and settles again must not fire
+    # a second continuation - the bound is the turn, not the settle).
+    _overflow_resume_fired = False
 
     state: dict = {}
     try:
@@ -6324,11 +6328,22 @@ async def _run_agent_claimed(
             # the queued_autosend hand-off so the queued message still
             # fires without waiting for another run.
             async def _settle_overflow_error(
-                db_note: str, user_message: str
+                db_note: str, user_message: str,
+                *, resume_after_fold: bool = False,
             ) -> AsyncIterator[str]:
                 """Persist the note best-effort, yield the error event +
                 the queued-message hand-off. Non-recoverable overflow
-                exits inside the step loop."""
+                exits inside the step loop.
+
+                #1471: ``resume_after_fold`` marks the settle where the
+                fold COMMITTED (summary + watermark persisted) but the
+                in-session prompt could not be rebuilt: the database
+                state is already better than at turn start, and a NEW
+                run replays the folded history and succeeds. Instead of
+                waiting for a human to click Resume turn, fire one
+                server-side continuation (bounded: one per turn) so the
+                work continues on its own - scheduled agents and
+                unattended chats included."""
                 try:
                     await add_message(conversation_id, "system", db_note)
                 except Exception as e:  # noqa: BLE001 - error survives
@@ -6362,6 +6377,55 @@ async def _run_agent_claimed(
                             "type": "queued_autosend",
                             "items": remaining,
                         })
+                # #1471: the fold-committed auto-resume. One per turn
+                # (the flag is set here, so a resume that overflows and
+                # settles again never fires a second one). A user Stop
+                # is terminal: cancel_ev set -> no resume. The fire goes
+                # through the detached continuation machinery (the same
+                # path as a queued notice): a continuation turn with no
+                # generation stamp, fired after this run's claim release
+                # so it never sees this run as busy. The resume text is
+                # the session's own last user message - the run replays
+                # from the database (folded) and continues the work.
+                if (
+                    resume_after_fold
+                    and not cancel_ev.is_set()
+                    and not _overflow_resume_fired
+                ):
+                    _overflow_resume_fired = True
+                    try:
+                        from backend.agent import detached as _detached
+
+                        _resume_text = await get_last_user_message(
+                            conversation_id
+                        )
+                        if _resume_text:
+                            _detached.deliver_notices(
+                                conversation_id,
+                                [{"text": _resume_text}],
+                                workspace=turn_workspace,
+                                model=model_override,
+                                effort=effort_override,
+                                subagent_scope=subagent_scope,
+                                scheduled=scheduled,
+                            )
+                            log.info(
+                                "overflow auto-resume (#1471): conv %s - "
+                                "fold committed, continuation fired",
+                                conversation_id,
+                            )
+                        else:
+                            log.warning(
+                                "overflow auto-resume (#1471): conv %s - "
+                                "no user message to resume from",
+                                conversation_id,
+                            )
+                    except Exception:  # noqa: BLE001 - the settle survives
+                        log.exception(
+                            "overflow auto-resume (#1471): conv %s - fire "
+                            "failed; the turn settles as stopped",
+                            conversation_id,
+                        )
 
             # The retry must wrap the whole stream consumption, not just the
             # chat() call: with stream=True the HTTP request only fires when
@@ -6974,6 +7038,8 @@ async def _run_agent_claimed(
                                 # NEVER resend the rejected prompt (it is
                                 # byte-identical) and never claim a folded
                                 # retry. Stop with the accurate state.
+                                # #1471: the resume IS the retry - fire it
+                                # server-side, once.
                                 async for _ev in _settle_overflow_error(
                                     "turn stopped: the request exceeds the "
                                     "model's context window; the escalation "
@@ -6982,8 +7048,9 @@ async def _run_agent_claimed(
                                     "The request exceeds the model's context "
                                     "window and the folded history could not "
                                     "be reloaded into this session. The turn "
-                                    "was stopped - a new message retries "
-                                    "with the folded history.",
+                                    "was stopped - resuming with the folded "
+                                    "history.",
+                                    resume_after_fold=True,
                                 ):
                                     yield _ev
                                 return
@@ -7065,7 +7132,8 @@ async def _run_agent_claimed(
                             # byte-identical rejected prompt while the note
                             # claims a folded retry. Stop with the accurate
                             # state; a new message replays from the database
-                            # (folded).
+                            # (folded). #1471: the resume IS that new
+                            # message - fire it server-side, once.
                             async for _ev in _settle_overflow_error(
                                 "turn stopped: the request exceeds the "
                                 "model's context window; the fold committed "
@@ -7074,8 +7142,9 @@ async def _run_agent_claimed(
                                 "The request exceeds the model's context "
                                 "window and the folded history could not be "
                                 "reloaded into this session. The turn was "
-                                "stopped - a new message retries with the "
-                                "folded history.",
+                                "stopped - resuming with the folded "
+                                "history.",
+                                resume_after_fold=True,
                             ):
                                 yield _ev
                             return
@@ -7243,6 +7312,8 @@ async def _run_agent_claimed(
                             # the prompt could not be rebuilt - never resend
                             # the rejected prompt, never claim a folded
                             # retry. Stop with the accurate state.
+                            # #1471: the resume IS the retry - fire it
+                            # server-side, once.
                             async for _ev in _settle_overflow_error(
                                 "turn stopped: the request exceeds the "
                                 "model's context window; the escalation "
@@ -7251,8 +7322,9 @@ async def _run_agent_claimed(
                                 "The request exceeds the model's context "
                                 "window and the folded history could not be "
                                 "reloaded into this session. The turn was "
-                                "stopped - a new message retries with the "
-                                "folded history.",
+                                "stopped - resuming with the folded "
+                                "history.",
+                                resume_after_fold=True,
                             ):
                                 yield _ev
                             return
