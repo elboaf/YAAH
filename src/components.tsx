@@ -705,7 +705,11 @@ export function AskRoundCard({ pending, remote }: { pending: PendingQuestion; re
     if (pair) {
       setRoundPin(pair)
       setAmbiguousFor(null)
-      setPicks((prev) => prev.map((p, i) => (i === pair.row ? pair.label : p)))
+      // #1477: the voice-apply path is a picks writer too - it must go
+      // through setPicksApplied so the ref stays fresh for the approve
+      // listener (a raw setPicks left the ref at the pre-voice picks and
+      // a later approve submitted them).
+      setPicksApplied(picksRef.current.map((p, i) => (i === pair.row ? pair.label : p)))
       setCustomFor((prev) => { const m = new Map(prev); m.delete(pair.row); return m })
       setOpenIdx(pair.row)
       return
