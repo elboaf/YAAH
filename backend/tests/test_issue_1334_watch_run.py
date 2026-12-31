@@ -1305,10 +1305,15 @@ async def test_live_path_empty_final_message_falls_back():
     an earlier same-run message's text via a backward scan."""
     b = await create_conversation("empty-final", workspace=WS)
     await add_message(b, "user", "the ask")
+    # Round 5 (CodeRabbit): the boundary is captured BEFORE the run's
+    # rows persist (the production claim captures the max id before the
+    # claimed body runs) - the window holds BOTH assistant rows, so the
+    # assertion actually tests the stop-at-newest-row behavior.
+    boundary = await database.get_max_message_id(b)
     await add_message(b, "assistant", "Earlier text of the same run.")
     await add_message(b, "assistant", "")  # empty final message
-    boundary = await database.get_max_message_id(b)
-    # The boundary excludes the ask; the window holds both assistant rows.
+    # The window holds both assistant rows; the scan stops at the
+    # newest (empty) one and never surfaces the earlier row.
     status = await watch._target_last_assistant_status(b, since_id=boundary)
     assert status == "", status
 
@@ -1379,6 +1384,35 @@ async def test_idle_path_empty_final_emission_resets_status(monkeypatch):
     meta = await database.get_conversation_meta(b)
     assert meta["last_settled_status"] == "", meta
 
+
+@pytest.mark.asyncio
+async def test_idle_path_say_title_after_text_keeps_status(monkeypatch):
+    """Round 5 (CodeRabbit, loop.py:5174): a real run emits ``say`` and
+    ``title`` AFTER the final assistant message. Those frames carry no
+    emission text - the old shape let each one reset the captured status
+    to '', so the idle notice fell back to the end-state word even
+    though the run authored a real final message. The status survives."""
+    import backend.agent.loop as loop_mod
+
+    b = await create_conversation("say-title-status", workspace=WS)
+    orig = loop_mod.run_agent
+
+    async def _fake_claimed(*a, **kw):
+        # The final assistant message, then the post-text frames.
+        for line in (
+                {"type": "text", "text": "The final message."},
+                {"type": "say", "text": "spoken briefing."},
+                {"type": "title", "title": "A title"},
+                {"type": "done"},
+        ):
+            yield json.dumps(line)
+
+    monkeypatch.setattr(loop_mod, "_run_agent_claimed", _fake_claimed)
+    events = await _collect(orig(b, "go", WS))
+    assert events[-1]["type"] == "done"
+    meta = await database.get_conversation_meta(b)
+    # The say/title frames did NOT reset the captured status.
+    assert meta["last_settled_status"] == "The final message.", meta
 
 
 def test_wrapper_orders_stamp_after_claim_release_with_gen_guard():

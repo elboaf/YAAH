@@ -5239,6 +5239,18 @@ async def run_agent(
             if isinstance(payload, dict):
                 if payload.get("type") == "text":
                     _status_emission += str(payload.get("text") or "")
+                elif payload.get("type") in ("say", "title"):
+                    # Round 5 (CodeRabbit, loop.py:5174): the run-end
+                    # trailer frames (a say, a title) carry no emission
+                    # text - they close the current emission into the
+                    # captured status but NEVER reset it to ''. The old
+                    # shape let each one replace the captured text with
+                    # '' on every post-text say/title, so the idle
+                    # notice fell back to the end-state word even
+                    # though the run authored a real final message.
+                    if _status_emission:
+                        _final_assistant_status = _status_emission
+                        _status_emission = ""
                 elif payload.get("type") not in (
                         "model_call", "usage", "done", "error", "stopped"):
                     # A non-text frame ends the current emission's text:
@@ -5246,7 +5258,10 @@ async def run_agent(
                     # terminal frames (done/error/stopped) and the
                     # truncation frame belong to the FINAL emission -
                     # they must not reset the status (the finally's
-                    # fold-in below reads it).
+                    # fold-in below reads it). An empty trailing
+                    # emission (a tool-only tail after real text)
+                    # resets the captured status to '' - the round-4
+                    # empty-final-emission case.
                     _final_assistant_status = _status_emission
                     _status_emission = ""
             # The finally flushes the trailing emission into the stamp.
@@ -5286,6 +5301,11 @@ async def run_agent(
         # trailing emission (the final message's deltas, never closed by
         # a non-text frame) into the run's final status before the
         # stamp below reads it.
+        # Round 5 (CodeRabbit, loop.py:5174): fold the trailing
+        # emission into the captured status. The say/title frames
+        # close their emission into the captured status at the frame
+        # itself (they never reset it), so a trailing emission here is
+        # always real text - the fold-in is unconditional.
         if _status_emission:
             _final_assistant_status = _status_emission
             _status_emission = ""
