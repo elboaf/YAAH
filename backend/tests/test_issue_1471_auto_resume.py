@@ -46,6 +46,7 @@ from backend.db.database import (
     add_message,
     create_conversation,
     get_conversation,
+    get_messages,
     set_conversation_usage,
 )
 
@@ -103,15 +104,27 @@ async def _foldable_conversation(title: str):
     return cid
 
 
-def _flaky_rebuild(monkeypatch, client):
+def _flaky_rebuild(monkeypatch, client, strict_only=False):
     """load_history fails only AFTER the first model call - the rebuild's
     read fails while the turn-start build (before the overflow) works.
     The rebuild's bounded retry fails both attempts -> the fold-committed
-    settle runs."""
+    settle runs.
+
+    ``strict_only`` (review #1475): ONLY the strict rebuild reads fail
+    (``strict_fold=True``); the ordinary turn-start/history loads keep
+    working. The real follow-up run drives its own turn-start load, so a
+    test that executes the follow-up needs this variant - the plain one
+    would kill the follow-up's history read too."""
     orig = agent_loop.load_history
 
     async def _flaky(*a, **kw):
-        if len(client.calls) >= 1:
+        # Plain: EVERY read after the first model call fails (the rebuild's
+        # strict read included). strict_only: ONLY the strict rebuild reads
+        # fail - the ordinary turn-start/history loads keep working, so a
+        # test that drives the real follow-up can run its own history read.
+        if len(client.calls) >= 1 and (
+                (strict_only and kw.get("strict_fold", False))
+                or not strict_only):
             raise RuntimeError("db read gone")
         return await orig(*a, **kw)
 
@@ -194,12 +207,29 @@ async def test_release_flush_fires_the_resume_idle(monkeypatch, _capture):
 
 @pytest.mark.asyncio
 async def test_second_fold_committed_settle_holds_no_second_resume(
-        monkeypatch, _capture):
+        monkeypatch):
     """One per TURN, not per settle: the resume that overflows and settles
-    again in the same run never holds a second continuation."""
+    again in the same run never holds a second continuation.
+
+    Review #1475: the follow-up is DRIVEN for real (the fire route runs,
+    the second run claims and overflows again), so the assertion proves
+    the bound - removing the guard would let the chain continue and this
+    test would fail. The flaky rebuild fails only the STRICT reads, so
+    the follow-up's own turn-start history load works while its rebuild
+    still settles fold-committed."""
     _small_window(monkeypatch, window=256_000)
     cid = await _foldable_conversation("1471-once")
-    flushes, fires = _capture
+    # The flush is spied but the FIRE IS REAL: _capture stubs
+    # deliver_notices with a list append, which would never start the
+    # follow-up - this test drives the actual chain instead.
+    flushes: list[list[dict]] = []
+    real_flush = agent_loop._flush_pending_notices
+
+    def _spy_flush(cid, **kw):
+        flushes.append(list(agent_loop._pending_notices.get(cid, [])))
+        return real_flush(cid, **kw)
+
+    monkeypatch.setattr(agent_loop, "_flush_pending_notices", _spy_flush)
 
     client = StepClient([
         ("overflow", 262_197, 262_144),
@@ -207,16 +237,26 @@ async def test_second_fold_committed_settle_holds_no_second_resume(
         ("text", "done"),
     ])
     monkeypatch.setattr(agent_loop.model_client, "chat", client.chat)
-    _flaky_rebuild(monkeypatch, client)
+    _flaky_rebuild(monkeypatch, client, strict_only=True)
 
     out = [json.loads(l) async for l in agent_loop.run_agent(
         cid, "CONTINUE-THE-WORK " + "g" * 40, ".")]
     assert not any(e["type"] == "done" for e in out)
-    # The first settle held the resume; the second settle held none:
-    # exactly one item ever reached the flush, exactly one fire.
+    # The first settle held the resume; the flush fired it; the fire
+    # route delivered the item to _followup_turn, which started the
+    # SECOND run (the second scripted overflow). Drain the detached
+    # fire task so the second run completes before the assertions.
+    while detached._run_tasks:
+        tasks = list(detached._run_tasks)
+        detached._run_tasks.clear()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    # BOTH overflow calls happened: the follow-up really ran.
+    assert len(client.calls) >= 2, client.calls
+    # The second settle held NO second resume: exactly one item ever
+    # reached the flush (the chain bound stopped the second hold).
     held_items = [it for f in flushes for it in f]
     assert len(held_items) == 1, flushes
-    assert len(fires) == 1, fires
+    assert _held(cid) == [], _held(cid)
 
 
 @pytest.mark.asyncio
@@ -415,3 +455,205 @@ async def test_interactive_resume_is_not_unattended_stamped(
     held_items = [it for f in flushes for it in f]
     assert len(held_items) == 1, flushes
     assert not held_items[0].get("unattended_stamp"), held_items
+
+
+@pytest.mark.asyncio
+async def test_fold_committed_settle_persists_the_visible_notice(
+        monkeypatch, _capture):
+    """#1471 acceptance (review #1475): when the resume is HELD, the
+    transcript carries the visible notice - the owner sees why a new
+    turn appeared after reload."""
+    _small_window(monkeypatch, window=256_000)
+    cid = await _foldable_conversation("1471-notice")
+    flushes, _fires = _capture
+
+    client = StepClient([
+        ("overflow", 262_197, 262_144),
+        ("text", "done"),
+    ])
+    monkeypatch.setattr(agent_loop.model_client, "chat", client.chat)
+    _flaky_rebuild(monkeypatch, client)
+
+    out = [json.loads(l) async for l in agent_loop.run_agent(
+        cid, "CONTINUE-THE-WORK " + "g" * 40, ".")]
+    assert not any(e["type"] == "done" for e in out)
+    held_items = [it for f in flushes for it in f]
+    assert len(held_items) == 1, flushes
+    # The notice is a persisted system row with the issue's wording.
+    rows = await get_messages(cid)
+    notices = [r["content"] for r in rows
+               if r["role"] == "system"
+               and "resuming with the folded history" in r["content"]]
+    assert notices, rows
+    assert any("context overflow" in n for n in notices), notices
+
+
+@pytest.mark.asyncio
+async def test_held_resume_carries_the_generation_stamp(
+        monkeypatch, _capture):
+    """Review #1475: the held item carries the generation it was made
+    under, so a newer user run makes it ineligible (the stale filter
+    drops it) instead of landing later as ordinary user text."""
+    _small_window(monkeypatch, window=256_000)
+    cid = await _foldable_conversation("1471-gen")
+    flushes, _fires = _capture
+
+    client = StepClient([
+        ("overflow", 262_197, 262_144),
+        ("text", "done"),
+    ])
+    monkeypatch.setattr(agent_loop.model_client, "chat", client.chat)
+    _flaky_rebuild(monkeypatch, client)
+
+    out = [json.loads(l) async for l in agent_loop.run_agent(
+        cid, "CONTINUE-THE-WORK " + "g" * 40, ".")]
+    assert not any(e["type"] == "done" for e in out)
+    held_items = [it for f in flushes for it in f]
+    assert len(held_items) == 1, flushes
+    it = held_items[0]
+    assert it.get("resume_after_fold") is True, it
+    assert it.get("run_generation") is not None, it
+    # A plain interactive run stamps no origin: a newer user run
+    # (the generation moves) drops it as stale.
+    assert it.get("origin") is None, it
+    # The stale filter itself: a moved generation drops the item.
+    gen = detached._generation_of(cid)
+    detached.note_run_started(cid)  # a newer user run claims
+    current = detached._generation_of(cid)
+    assert current > gen
+    eligible = (it.get("run_generation") is None
+                or it["run_generation"] == current
+                or (it.get("origin") is not None
+                    and int(it["origin"]) == int(current)))
+    assert not eligible, it
+
+
+@pytest.mark.asyncio
+async def test_stop_during_the_resume_lookup_holds_nothing(
+        monkeypatch, _capture):
+    """Review #1475: a Stop landing DURING the settle's DB lookup
+    (cancel_ev set after the guard ran) is rechecked before the hold
+    - nothing is held behind the user's back."""
+    _small_window(monkeypatch, window=256_000)
+    cid = await _foldable_conversation("1471-race")
+    flushes, fires = _capture
+
+    real_lookup = agent_loop.get_last_user_message
+
+    async def _slow_lookup(cid2):
+        text = await real_lookup(cid2)
+        # The Stop lands in the lookup window: cancel_ev is set
+        # AFTER the settle's first guard ran.
+        ev = agent_loop._cancel_events.get(cid2)
+        if ev is not None:
+            ev.set()
+        return text
+
+    monkeypatch.setattr(agent_loop, "get_last_user_message",
+                        _slow_lookup)
+
+    client = StepClient([
+        ("overflow", 262_197, 262_144),
+        ("text", "done"),
+    ])
+    monkeypatch.setattr(agent_loop.model_client, "chat", client.chat)
+    _flaky_rebuild(monkeypatch, client)
+
+    out = [json.loads(l) async for l in agent_loop.run_agent(
+        cid, "CONTINUE-THE-WORK " + "g" * 40, ".")]
+    assert not any(e["type"] == "done" for e in out)
+    # The recheck caught the Stop: nothing held, nothing fired.
+    assert all(f == [] for f in flushes), flushes
+    assert fires == [], fires
+    assert _held(cid) == [], _held(cid)
+
+
+@pytest.mark.asyncio
+async def test_scheduled_fire_consumes_its_own_recovery(
+        monkeypatch):
+    """Review #1475: a scheduled fire's fold-committed resume is its
+    OWN continuation - the fire route delivers it (persist_user=
+    False) instead of re-queueing it into a strand. Driven for real:
+    the flush fires, _followup_turn runs the recovery, and the second
+    run claims and settles."""
+    _small_window(monkeypatch, window=256_000)
+    cid = await _foldable_conversation("1471-sched-fire")
+
+    flushes: list[list[dict]] = []
+    real_flush = agent_loop._flush_pending_notices
+
+    def _spy_flush(cid2, **kw):
+        flushes.append(list(agent_loop._pending_notices.get(cid2, [])))
+        return real_flush(cid2, **kw)
+
+    monkeypatch.setattr(agent_loop, "_flush_pending_notices", _spy_flush)
+
+    client = StepClient([
+        ("overflow", 262_197, 262_144),
+        ("overflow", 262_197, 262_144),
+        ("text", "done"),
+    ])
+    monkeypatch.setattr(agent_loop.model_client, "chat", client.chat)
+    _flaky_rebuild(monkeypatch, client, strict_only=True)
+
+    out = [json.loads(l) async for l in agent_loop.run_agent(
+        cid, "CONTINUE-THE-WORK " + "g" * 40, ".", scheduled=True)]
+    assert not any(e["type"] == "done" for e in out)
+    # Drain the real fire task: the scheduled fire's OWN recovery
+    # runs (the second scripted overflow) instead of being stranded.
+    while detached._run_tasks:
+        tasks = list(detached._run_tasks)
+        detached._run_tasks.clear()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    assert len(client.calls) >= 2, client.calls
+    # The recovery was held exactly once (the chain bound stopped the
+    # second hold) and never re-queued into the message queue.
+    held_items = [it for f in flushes for it in f]
+    assert len(held_items) == 1, flushes
+    assert agent_loop.queue_items(cid) == [], agent_loop.queue_items(cid)
+
+
+@pytest.mark.asyncio
+async def test_recovery_fire_does_not_persist_a_second_user_row(
+        monkeypatch):
+    """Review #1475: the recovery route fires with persist_user=False
+    - the replay reads the STORED request, no duplicate user row."""
+    _small_window(monkeypatch, window=256_000)
+    cid = await _foldable_conversation("1471-nodup")
+
+    flushes: list[list[dict]] = []
+    real_flush = agent_loop._flush_pending_notices
+
+    def _spy_flush(cid2, **kw):
+        flushes.append(list(agent_loop._pending_notices.get(cid2, [])))
+        return real_flush(cid2, **kw)
+
+    monkeypatch.setattr(agent_loop, "_flush_pending_notices", _spy_flush)
+
+    client = StepClient([
+        ("overflow", 262_197, 262_144),
+        ("text", "done"),
+    ])
+    monkeypatch.setattr(agent_loop.model_client, "chat", client.chat)
+    _flaky_rebuild(monkeypatch, client, strict_only=True)
+
+    _out = [json.loads(l) async for l in agent_loop.run_agent(
+        cid, "CONTINUE-THE-WORK " + "g" * 40, ".")]
+    # The FIRST run persists its own user row (persist_user defaults
+    # True - the fixture pre-seeds the text, the run stores it again
+    # before the fold). Snapshot AFTER the first run and BEFORE the
+    # fire tasks drain: the recovery's contribution is measured in
+    # that window, and it must be zero rows.
+    mid = await get_messages(cid)
+    user_rows_mid = sum(1 for r in mid if r["role"] == "user")
+    while detached._run_tasks:
+        tasks = list(detached._run_tasks)
+        detached._run_tasks.clear()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    after = await get_messages(cid)
+    user_rows_after = sum(1 for r in after if r["role"] == "user")
+    # The recovery fired for real (the follow-up ran) but persisted NO
+    # new user row: the replay read the stored request.
+    assert len(client.calls) >= 2, client.calls
+    assert user_rows_after == user_rows_mid, (user_rows_mid,
+                                               user_rows_after)
