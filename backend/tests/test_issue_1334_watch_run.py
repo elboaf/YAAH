@@ -242,6 +242,9 @@ async def test_all_end_states_fire():
     for state, word in states.items():
         c = await create_conversation(f"st-{state}", workspace=WS)
         _mark_running(a)
+        # The target reads as LIVE: this test pins the SETTLE delivery,
+        # not the subscribe-time idle shortcut.
+        _mark_running(c)
         await _watch(a, f"st-{state}")
         loop._message_queues.clear()
         await watch.fire_watch_notices(c, state, workspace=WS)
@@ -261,6 +264,9 @@ async def test_status_is_first_sentence_of_final_assistant_message():
                       "Refactored the payment service. Three files "
                       "changed. All tests pass.")
     _mark_running(a)
+    # The target reads as LIVE: this test pins the SETTLE delivery, not
+    # the subscribe-time idle shortcut.
+    _mark_running(b)
     await _watch(a, "status-target")
     loop._message_queues.clear()
     await watch.fire_watch_notices(b, "done", workspace=WS)
@@ -277,6 +283,9 @@ async def test_status_falls_back_to_end_state(monkeypatch):
     a = await create_conversation("fallback-sub", workspace=WS)
     b = await create_conversation("fallback-target", workspace=WS)
     _mark_running(a)
+    # The target reads as LIVE: this test pins the SETTLE delivery, not
+    # the subscribe-time idle shortcut.
+    _mark_running(b)
     await _watch(a, "fallback-target")
     loop._message_queues.clear()
     monkeypatch.setattr(watch, "_target_last_assistant_status",
@@ -306,6 +315,9 @@ async def test_notice_costs_zero_model_calls(monkeypatch):
     b = await create_conversation("zero-target", workspace=WS)
     await add_message(b, "assistant", "Done and dusted.")
     _mark_running(a)
+    # The target reads as LIVE: a settle-time test pins the WAIT path,
+    # not the subscribe-time idle shortcut (which fires immediately).
+    _mark_running(b)
     await _watch(a, "zero-target")
     loop._message_queues.clear()
     await watch.fire_watch_notices(b, "done", workspace=WS)
@@ -323,6 +335,10 @@ async def test_second_watch_replaces_first_one_fires():
     a = await create_conversation("replace-sub", workspace=WS)
     b = await create_conversation("replace-target", workspace=WS)
     _mark_running(a)
+    # #1334 review (CodeRabbit): the TARGET must read as live - an idle
+    # target takes the immediate-fire shortcut (the row retires as
+    # 'fired'), which is not the active-row replace this test pins.
+    _mark_running(b)
     await _watch(a, "replace-target")
     await _watch(a, "replace-target", timeout_hours=2)
     listing = await _list(a)
@@ -536,6 +552,198 @@ async def test_watch_run_in_mutating_tools():
     assert "watch_run" in tools_mod._MUTATING_TOOLS
     assert "watch_run" not in tools_mod._READ_TOOLS
     assert "watch_run" not in tools_mod._SHELL_TOOLS
+
+
+# --------------------------------------------- streaming dispatch path
+# #1334 review (CodeRabbit, MAJOR, tools.py:5262): the REAL parent
+# dispatch reaches execute_tool only through ``_execute_with_progress`` -
+# create / list / cancel must work through it, not only through a direct
+# execute_tool call (the #1462/#1333 twin: without the kwargs injection
+# there, every real dispatch sent conversation_id=None and watch_run
+# refused with "needs a calling conversation").
+
+class _FakeStream:
+    def __init__(self, events):
+        self._events = list(events)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if not self._events:
+            raise StopAsyncIteration
+        return self._events.pop(0)
+
+
+class _WatchToolClient:
+    """Step 1 emits the three watch_run calls; step 2 answers."""
+
+    def __init__(self, tool_args_list):
+        self.calls = 0
+        self.tool_args_list = tool_args_list
+
+    async def chat(self, messages, tools=None, stream=False, **kw):
+        self.calls += 1
+        if self.calls == 1:
+            calls = [{
+                "id": f"w{i}",
+                "type": "function",
+                "function": {
+                    "name": "watch_run",
+                    "arguments": json.dumps(args),
+                },
+            } for i, args in enumerate(self.tool_args_list)]
+            return _FakeStream(
+                [{"type": "tool_calls", "tool_calls": calls},
+                 {"type": "finish"}])
+        return _FakeStream(
+            [{"type": "content", "text": "done"}, {"type": "finish"}])
+
+
+@pytest.fixture()
+def patch_model(monkeypatch):
+    import backend.agent.model_client as mc
+
+    def _install(client):
+        async def fake_chat(messages, tools=None, stream=False,
+                            model="", effort=""):
+            return await client.chat(messages, tools=tools, stream=stream)
+
+        monkeypatch.setattr(mc, "chat", fake_chat)
+
+    return _install
+
+
+async def _collect(gen):
+    out = []
+    async for line in gen:
+        out.append(json.loads(line))
+    return out
+
+
+@pytest.mark.asyncio
+async def test_dispatch_watch_create_list_cancel_through_streaming(
+        patch_model):
+    """create -> list -> cancel through the streaming dispatch: each
+    call carries the calling conversation (the injection
+    _execute_with_progress must make), and the durable row lands in
+    between."""
+    import backend.agent.loop as loop_mod
+
+    sub = await create_conversation("disp-sub", workspace=WS)
+    tgt = await create_conversation("disp-target", workspace=WS)
+    _mark_running(tgt)
+    patch_model(_WatchToolClient([
+        {"target": "disp-target"},
+        {},
+        {"target": "disp-target", "cancel": True},
+    ]))
+    events = await _collect(loop_mod.run_agent(sub, "go", WS))
+    results = [e for e in events
+               if e["type"] == "tool_result" and e["name"] == "watch_run"]
+    assert len(results) == 3, results
+    create, listing, cancel = (r["result"] for r in results)
+    assert create.get("watching") is True, create
+    assert listing.get("count") == 1, listing
+    assert cancel.get("cancelled") is True, cancel
+
+
+@pytest.mark.asyncio
+async def test_watch_dispatch_injects_caller_and_posture(monkeypatch):
+    """The kwargs contract of the dispatch injection, pinned directly:
+    conversation_id AND scheduled ride _execute_with_progress for the
+    watch tools (the #1441 scheduled-posture twin)."""
+    from backend.agent import loop as loop_mod
+
+    seen: dict = {}
+
+    async def _fake_execute_tool(name, arguments, workspace, **kw):
+        seen["kw"] = kw
+        return {"ok": True}
+
+    monkeypatch.setattr(loop_mod, "execute_tool", _fake_execute_tool)
+
+    box: dict = {}
+    async for _ in loop_mod._execute_with_progress(
+        "watch_run", {}, ".", "tc1", box,
+        conversation_id=7, scheduled=False,
+    ):
+        pass
+    assert seen["kw"].get("conversation_id") == 7, seen
+    assert seen["kw"].get("scheduled") is False, seen
+
+    seen.clear()
+    box = {}
+    async for _ in loop_mod._execute_with_progress(
+        "watch_run", {}, ".", "tc2", box,
+        conversation_id=7, scheduled=True,
+    ):
+        pass
+    assert seen["kw"].get("conversation_id") == 7, seen
+    assert seen["kw"].get("scheduled") is True, seen
+
+
+def test_watch_check_sits_outside_the_stop_hold_guard():
+    """#1334 review (CodeRabbit, MAJOR, loop.py:5190) structural pin:
+    the run-end watch check is dedented OUT of the Stop-hold guard - the
+    guard body sits one indent level deeper than the check, so a
+    re-indent back inside the guard fails here."""
+    import inspect
+    import textwrap
+
+    from backend.agent import loop as loop_mod
+
+    src = textwrap.dedent(inspect.getsource(loop_mod.run_agent))
+    guard = "if not (_is_cont and _held_gen is not None"
+    assert guard in src, "the Stop-hold guard shape changed"
+    tail = src.split(guard, 1)[1]
+    check_line = next((ln for ln in tail.splitlines()
+                       if "fire_watch_notices(" in ln), None)
+    assert check_line is not None, "no run-end watch check in run_agent"
+    check_indent = len(check_line) - len(check_line.lstrip())
+    guard_body_indent = next(
+        (len(ln) - len(ln.lstrip()) for ln in tail.splitlines()[1:]
+         if ln.strip()), None)
+    assert guard_body_indent is not None
+    assert check_indent < guard_body_indent, (
+        "the watch check sits inside the Stop-hold guard again")
+
+
+@pytest.mark.asyncio
+async def test_stopped_run_still_fires_its_watches():
+    """#1334 review (CodeRabbit, MAJOR, loop.py:5190) behavior twin: a
+    hard-stopped run's settle still fires its watches with 'cancelled'
+    (every end state fires); the hold only guards this run's OWN queued
+    notices."""
+    a = await create_conversation("stopped-sub", workspace=WS)
+    b = await create_conversation("stopped-target", workspace=WS)
+    _mark_running(a)
+    _mark_running(b)
+    await _watch(a, "stopped-target")
+    loop.note_run_stopped(b, 0)  # the run hard-stops on generation 0
+    n = await watch.fire_watch_notices(b, "cancelled", workspace=WS)
+    assert n == 1
+    items = loop.queue_items(a)
+    assert items[0]["watch_notice"]["end_state"] == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_running_subscriber_idle_target_fires_immediately():
+    """#1334 review (CodeRabbit, MAJOR, watch.py:397): a RUNNING
+    subscriber watching an already-IDLE target still takes the
+    immediate-fire path (the notice queues at its next boundary) - the
+    idle decision reads the target's state only."""
+    a = await create_conversation("rs-sub", workspace=WS)
+    b = await create_conversation("rs-target", workspace=WS)
+    await add_message(b, "assistant", "All done there.")
+    _mark_running(a)  # the SUBSCRIBER runs; the target is idle
+    res = await _watch(a, "rs-target")
+    assert res.get("fired_immediately") is True, res
+    items = loop.queue_items(a)
+    assert items and items[0]["watch_notice"]["end_state"] == "done"
+    listing = await _list(a)
+    # The fired row retires the moment the notice is delivered.
+    assert listing["watches"][0]["state"] == "fired"
 
 
 def test_sub_agents_excluded():

@@ -51,6 +51,7 @@ from backend.agent.tools import (
     MEMORY_TOOLS,
     _BOARD_TOOL_NAMES,
     _PEER_TOOL_NAMES,
+    _WATCH_TOOL_NAMES,
     execute_tool,
     get_schemas,
     memory_workspace_for,
@@ -1238,10 +1239,14 @@ def _default_system_prompt(workspace: str = "",
             "post_board (append one entry to the shared agent board; one "
             "post per run per chat)",
         ]
-    # #1333: the peer-note channel is offered to interactive parent chats
-    # only (get_schemas strips both schemas for scheduled fires); the
-    # prose rides the same posture so the #181 drift guard stays green.
-    if not scheduled:
+    # #1333: the peer-note channel and #1334's watch_run are offered to
+    # LOCAL-INTERACTIVE parent chats only, and the prose rides the SAME
+    # posture as get_schemas' schema strip (namespaced OR a resolved host
+    # = remote, exactly like the condition above) so the #181 drift guard
+    # stays green: a remote or scheduled prompt never sees a tool the
+    # executor would refuse.
+    if (not scheduled and remote_mod.parse_ns(workspace) is None
+            and host is None):
         core_tools += [
             "list_peers (the other live chats in this workspace, with "
             "their name and running/idle state)",
@@ -4103,12 +4108,14 @@ async def _execute_with_progress(
         # conversation_id=None and post_board would refuse everything).
         tool_kwargs["conversation_id"] = conversation_id
         tool_kwargs["scheduled"] = scheduled
-    if name in _PEER_TOOL_NAMES:
-        # #1333: the peer-note channel is conversation-scoped too - the
-        # sender IS the calling conversation, and the executor's scheduled
-        # guard needs the run's posture. Without both, every real
-        # dispatch injected conversation_id=None (send_note refused
-        # everything) and the scheduled posture never reached the guard.
+    if name in _PEER_TOOL_NAMES or name in _WATCH_TOOL_NAMES:
+        # #1333: the peer-note channel and #1334's watch tools are
+        # conversation-scoped too - the sender/subscriber IS the calling
+        # conversation, and the executor's scheduled guard needs the
+        # run's posture. Without both, every real dispatch injected
+        # conversation_id=None (send_note / watch_run refused everything
+        # with "needs a calling conversation") and the scheduled posture
+        # never reached the guard.
         tool_kwargs["conversation_id"] = conversation_id
         tool_kwargs["scheduled"] = scheduled
     if name in MEMORY_TOOLS:
@@ -5176,22 +5183,26 @@ async def run_agent(
                     log.exception(
                         "claim-release watch sweep on %s failed",
                         conversation_id)
-                # #1334: the run-end watch check - this release is the
-                # settle point for EVERY run shape (interactive, wake,
-                # notification), the scheduled twin sits in
-                # _run_and_settle. A missed fire's release never reaches
-                # here (the missed path returns before the finally).
-                # Best-effort: a watch failure never kills the release.
-                try:
-                    from backend.agent import watch as watch_mod
-                    await watch_mod.fire_watch_notices(
-                        int(conversation_id), _ended_state,
-                        workspace=str(workspace or ""),
-                    )
-                except Exception:  # noqa: BLE001
-                    log.exception(
-                        "claim-release watch check on %s failed",
-                        conversation_id)
+            # #1334 review (CodeRabbit, MAJOR): the run-end watch check
+            # sits OUTSIDE the Stop-hold guard. The hold suppresses this
+            # run's OWN queued notices - it must never suppress a
+            # SUBSCRIBER's notice: a stopped notification/wake run still
+            # settles, and every end state fires (the owner's ruling), so
+            # a watch on it owes its `cancelled` notice like any other.
+            # This release is the settle point for EVERY run shape
+            # (interactive, wake, notification). A missed fire's release
+            # never reaches here (the missed path returns before the
+            # finally). Best-effort: a watch failure never kills release.
+            try:
+                from backend.agent import watch as watch_mod
+                await watch_mod.fire_watch_notices(
+                    int(conversation_id), _ended_state,
+                    workspace=str(workspace or ""),
+                )
+            except Exception:  # noqa: BLE001
+                log.exception(
+                    "claim-release watch check on %s failed",
+                    conversation_id)
 
 
 async def _run_agent_claimed(

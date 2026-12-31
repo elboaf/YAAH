@@ -393,8 +393,13 @@ async def watch_run_create(subscriber_id: int, target, workspace: str | None,
         }
     row = await upsert_run_watch(subscriber_id, target_id, hours)
     target_name = str(conv.get("title") or "another chat")
-    if (loop_mod.agent_is_running(target_id)
-            or loop_mod.agent_is_running(subscriber_id)):
+    # #1334 review (CodeRabbit, MAJOR): the idle decision reads the
+    # TARGET's running state ONLY. A running SUBSCRIBER watching an
+    # already-idle target still owes the immediate notice
+    # (deliver_watch_notice queues it at the subscriber's next boundary)
+    # - gating on the subscriber's state sent that watch into the
+    # waiting branch, where nothing fires unless the target runs again.
+    if loop_mod.agent_is_running(target_id):
         return {
             "watching": True,
             "target_conversation_id": target_id,
