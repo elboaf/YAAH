@@ -561,3 +561,63 @@ async def test_memory_off_budget_exhausted_reports_prune_not_folds(monkeypatch):
         f"the settle reported folds, not the prune budget: {msg}"
     )
     assert "folds" not in msg, msg
+
+
+@pytest.mark.asyncio
+async def test_missing_rejection_limit_still_prunes_limited(monkeypatch):
+    """Review #1470 (re-check): when the provider omits the limit, the
+    target derives from the RESOLVED window (capped by the fixed 4k only
+    when the window itself is unknown) - a large window prompt is NOT
+    stubbed wholesale. Two eligible older results with SHORT arguments:
+    pruning stops after the first stub (the target is exceeded before
+    the second is reached), and the retry prompt still carries the
+    second result's text."""
+    _small_window(monkeypatch, window=64_000)
+    cid = await create_conversation("1470-no-limit", ".")
+    await add_message(cid, "user", "GOAL")
+    await set_conversation_usage(cid, 200_000, "m")
+
+    # Two eligible older rounds (each result 6k chars, well over the
+    # 4k floor - the relaxed per-result pass makes them candidates),
+    # then a limit-omitting overflow (request 10k tokens, limit None).
+    # With the fixed floor pinned, stubbing a alone drops the prompt
+    # under the target: the loop STOPS and b survives - pruning is
+    # limited, never "stub every eligible older result".
+    client = StepClient([
+        ("tool", "read_file", {"path": "a " + "x" * 6_000}, "c0"),
+        ("tool", "read_file", {"path": "b " + "x" * 6_000}, "c1"),
+        ("overflow", 10_000, None),   # limit omitted -> window-derived
+        ("text", "done"),
+    ])
+    # Pin the fixed floor: the derived target (64k window -> ~107k
+    # chars) sits ABOVE this prompt's size, so the pruner's total
+    # <= keep_chars early-out would stub nothing and mask the shape
+    # this slice tests. The floor is what an unknown-window provider
+    # leaves behind - and the finding's ask: even at the floor, the
+    # newest-round guard plus the stop-early loop keep the test below.
+    monkeypatch.setattr(agent_loop, "TOOL_RESULT_PRUNE_TARGET_CHARS", 4_000)
+    monkeypatch.setattr(agent_loop.model_client, "chat", client.chat)
+
+    out = [
+        json.loads(l)
+        async for l in agent_loop.run_agent(
+            cid, "GOAL", ".", include_history=False
+        )
+    ]
+    assert any(e["type"] == "done" for e in out), [
+        e for e in out if e["type"] == "error"
+    ]
+    retry = client.calls[-1]
+    stubs = [
+        m for m in retry
+        if m.get("role") == "tool"
+        and m.get("content") == agent_loop.PRUNE_STUB_NOTE
+    ]
+    # LIMITED pruning: exactly ONE of the TWO older results was stubbed -
+    # the loop stops the moment the target is met, so the second older
+    # result (b) survives. The newest round never gets stubbed at all.
+    assert len(stubs) == 1, [
+        m.get("content") for m in retry if m.get("role") == "tool"
+    ]
+    tool_texts = [str(m.get("content")) for m in retry if m.get("role") == "tool"]
+    assert any("b " + "x" * 6_000 in c for c in tool_texts), tool_texts
