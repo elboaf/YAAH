@@ -161,8 +161,12 @@ describe('round dictate-before-approve (#1456 review round 2)', () => {
     // the same way and check the SUBMITTED payload carries the applied
     // answer, not the pre-dictation picks.
     window.dispatchEvent(new CustomEvent('yaah-round-approve', { detail: { callId: 'r1' } }))
-    await waitFor(() => expect(fetchMock).toHaveBeenCalled())
-    const [, init] = fetchMock.mock.calls[0]
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
+    // #1477 review (re-check): afterEach already mockResets fetchMock,
+    // so no prior test's call can leak in; read the LAST call anyway -
+    // if a stale-closure duplicate ever fires, the earlier wrong
+    // submission cannot stand in for this test's.
+    const [, init] = fetchMock.mock.calls[fetchMock.mock.calls.length - 1]
     const payload = JSON.parse((init as RequestInit).body as string).answer
     expect(JSON.parse(payload as string)).toEqual([
       { question: 'Test on the VM harness?', answer: 'Myself', changed: true },
@@ -224,8 +228,12 @@ describe('round dictate-before-approve (#1456 review round 2)', () => {
     // listener re-subscribes with the fresh picks on that render.
     await waitFor(() => expect(screen.getByText('picked')).toBeTruthy())
     window.dispatchEvent(new CustomEvent('yaah-round-approve', { detail: { callId: 'r2' } }))
-    await waitFor(() => expect(fetchMock).toHaveBeenCalled())
-    const [, init] = fetchMock.mock.calls[0]
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
+    // #1477 review (re-check): afterEach already mockResets fetchMock,
+    // so no prior test's call can leak in; read the LAST call anyway -
+    // if a stale-closure duplicate ever fires, the earlier wrong
+    // submission cannot stand in for this test's.
+    const [, init] = fetchMock.mock.calls[fetchMock.mock.calls.length - 1]
     const payload = JSON.parse((init as RequestInit).body as string).answer
     expect(JSON.parse(payload as string)).toEqual([
       { question: 'Commit directly?', answer: 'Yes', changed: false },
@@ -247,8 +255,12 @@ describe('round dictate-before-approve (#1456 review round 2)', () => {
     // The applied pick re-renders the row - wait for the badge.
     await waitFor(() => expect(screen.getByText('picked')).toBeTruthy())
     window.dispatchEvent(new CustomEvent('yaah-round-approve', { detail: { callId: 'r1' } }))
-    await waitFor(() => expect(fetchMock).toHaveBeenCalled())
-    const [, init] = fetchMock.mock.calls[0]
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
+    // #1477 review (re-check): afterEach already mockResets fetchMock,
+    // so no prior test's call can leak in; read the LAST call anyway -
+    // if a stale-closure duplicate ever fires, the earlier wrong
+    // submission cannot stand in for this test's.
+    const [, init] = fetchMock.mock.calls[fetchMock.mock.calls.length - 1]
     const payload = JSON.parse((init as RequestInit).body as string).answer
     expect(JSON.parse(payload as string)).toEqual([
       { question: 'Test on the VM harness?', answer: 'Myself', changed: true },
@@ -259,22 +271,94 @@ describe('round dictate-before-approve (#1456 review round 2)', () => {
   it('an ordinal transcript ("the second one") lands on the labeled row, not a shared-label collapse', async () => {
     setup()
     render(<AskRoundCard pending={ROUND} />)
+    // #1477 review (re-check, corrected): "the second one" is POSITION 2
+    // across the round's flattened (question, label) pairs - row 1's
+    // "Myself", NOT row 2's recommendation. The badge-barrier test below
+    // proves it: the applied payload carries "Myself" with changed:true
+    // (row 1's recommendation is "VM harness").
+    const dictated = onceDictated()
     window.dispatchEvent(new CustomEvent('yaah-round-dictate', {
       detail: { callId: 'r1', text: 'the second one', requestId: 3 },
     }))
-    // "the second one" -> "No" equals the pre-filled recommendation, so
-    // no `picked` badge appears; wait for the card's applied report.
-    const applied = await onceDictated()
-    expect(applied).toBe(true)
+    expect(await dictated).toBe(true)
+    // The amber badge IS the render barrier for this pick (changed:true
+    // renders only after the commit that carries it).
+    await waitFor(() => expect(screen.getByText('picked')).toBeTruthy())
     window.dispatchEvent(new CustomEvent('yaah-round-approve', { detail: { callId: 'r1' } }))
-    await waitFor(() => expect(fetchMock).toHaveBeenCalled())
-    const [, init] = fetchMock.mock.calls[0]
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
+    // #1477 review (re-check): afterEach already mockResets fetchMock,
+    // so no prior test's call can leak in; read the LAST call anyway -
+    // if a stale-closure duplicate ever fires, the earlier wrong
+    // submission cannot stand in for this test's.
+    const [, init] = fetchMock.mock.calls[fetchMock.mock.calls.length - 1]
     const payload = JSON.parse((init as RequestInit).body as string).answer
-    // "the second one" resolves positionally to "No" (row 2); question 1
-    // keeps its recommendation and the row map never re-matches the
-    // shared "No" label back to row 1's options.
+    // Position 2 = row 1's "Myself" (changed:true); row 2 keeps its
+    // recommendation ("No"). The ordinal lands on the row it counts, not
+    // on the shared-label first occurrence.
+    expect(JSON.parse(payload as string)).toEqual([
+      { question: 'Test on the VM harness?', answer: 'Myself', changed: true },
+      { question: 'Commit directly?', answer: 'No', changed: false },
+    ])
+  })
+
+  // #1477 review (re-check): the race-window proof test - an ordinal pick
+  // that DIFFERS from the row's recommendation ("the third one" = row 2's
+  // "Yes" vs its recommendation "No"), waited on the `picked` badge before
+  // the approve. Proven against the tree: approving in the applied
+  // report's own tick (no badge wait) submits the PRE-dictation picks;
+  // waiting on the badge bridges the re-subscription and the fresh pick
+  // submits. The production handshake now carries picksRef (components.tsx
+  // AskRoundCard.approve reads the ref written in the dictate pass), so
+  // even the un-bridged window submits the applied answer.
+  it('an ordinal pick that differs from the recommendation submits the applied answer (badge barrier)', async () => {
+    setup()
+    render(<AskRoundCard pending={ROUND} />)
+    const dictated = onceDictated()
+    window.dispatchEvent(new CustomEvent('yaah-round-dictate', {
+      detail: { callId: 'r1', text: 'the third one', requestId: 12 },
+    }))
+    // "the third one" -> position 3 = row 2's "Yes"; the recommendation is
+    // "No", so the row swaps and the amber badge appears.
+    expect(await dictated).toBe(true)
+    // The badge IS the render barrier: it only renders after the commit
+    // that carries the new picks, so the approve listener has re-subscribed
+    // by the time it is on screen.
+    await waitFor(() => expect(screen.getByText('picked')).toBeTruthy())
+    window.dispatchEvent(new CustomEvent('yaah-round-approve', { detail: { callId: 'r1' } }))
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
+    const [, init] = fetchMock.mock.calls[fetchMock.mock.calls.length - 1]
+    const payload = JSON.parse((init as RequestInit).body as string).answer
     expect(JSON.parse(payload as string)).toEqual([
       { question: 'Test on the VM harness?', answer: 'VM harness', changed: false },
+      { question: 'Commit directly?', answer: 'Yes', changed: true },
+    ])
+  })
+
+  // #1477 review (re-check, the Major finding's second demand): a test
+  // that DELAYS the commit relative to approval. The approve fires inside
+  // the card's applied report's own tick - before any React commit
+  // re-subscribes the approve listener - with a DIFFERING pick, so a
+  // listener holding the pre-dictation closure submits the OLD picks.
+  // Proven against the tree: without the picksRef fix this test fails with
+  // the stale payload; with it, the applied pick submits.
+  it('an approve in the report tick (before the commit) still submits the applied pick', async () => {
+    setup()
+    render(<AskRoundCard pending={ROUND} />)
+    // "Myself" differs from row 1's recommendation ("VM harness"): a
+    // stale approve listener submits "VM harness" and fails this payload.
+    const dictated = onceDictated()
+    window.dispatchEvent(new CustomEvent('yaah-round-dictate', {
+      detail: { callId: 'r1', text: 'Myself', requestId: 21 },
+    }))
+    expect(await dictated).toBe(true)
+    // NO badge wait: approve inside the report's own tick, the window
+    // where the approve listener still holds the pre-dictation closure.
+    window.dispatchEvent(new CustomEvent('yaah-round-approve', { detail: { callId: 'r1' } }))
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
+    const [, init] = fetchMock.mock.calls[fetchMock.mock.calls.length - 1]
+    const payload = JSON.parse((init as RequestInit).body as string).answer
+    expect(JSON.parse(payload as string)).toEqual([
+      { question: 'Test on the VM harness?', answer: 'Myself', changed: true },
       { question: 'Commit directly?', answer: 'No', changed: false },
     ])
   })
