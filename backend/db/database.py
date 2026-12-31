@@ -2401,6 +2401,23 @@ async def get_message_rows(
     return [_decode_message_row(r) for r in rows]
 
 
+async def get_max_message_id(conversation_id: int) -> int:
+    """#1334 review (CodeRabbit, watch.py:122): the run-end watch's status
+    lookup bounds its scan to the ended run. The wrapper captures the
+    conversation's max message id BEFORE the claimed body runs (the run's
+    trigger row is already persisted); the scan then reads only rows with
+    id > that boundary, so a failed run that wrote no assistant message
+    never reports a previous run's text. 0 when the conversation has no
+    rows (the scan is then unbounded - nothing to bound against)."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT COALESCE(MAX(id), 0) FROM messages WHERE conversation_id = ?",
+            (int(conversation_id),),
+        )
+        row = await cur.fetchone()
+        return int(row[0]) if row else 0
+
+
 async def get_message_rows_lazy(conversation_id: int):
     """#1207 review: the transcript rows WITHOUT the UI-only payloads.
 
@@ -3250,10 +3267,19 @@ async def fire_run_watches_for_target(target_id: int) -> list[dict]:
         for row in rows:
             # Expired-at-claim: retire instead of firing (the lazy expiry,
             # no timer thread). An expired watch never fires.
+            # #1334 review (CodeRabbit, database.py:3256): the UPDATE
+            # carries the SAME expiry check as the read. Without it, a
+            # subscriber who REPLACES the watch in the gap between the
+            # SELECT and the UPDATE (upsert resets expires_at to +12h)
+            # would have the NEW watch marked expired by this UPDATE -
+            # the subscriber gets no notice for the next run end. The
+            # expiry check on the UPDATE makes it apply only to rows that
+            # are STILL overdue at write time.
             if str(row.get("expires_at") or "") <= now_iso:
                 await db.execute(
                     "UPDATE run_watches SET state = 'expired' WHERE id=?"
-                    " AND state = 'active'", (row["id"],))
+                    " AND state = 'active' AND expires_at <= ?",
+                    (row["id"], now_iso))
                 continue
             cur = await db.execute(
                 "UPDATE run_watches SET state = 'fired' WHERE id=?"
@@ -3281,14 +3307,21 @@ async def sweep_expired_run_watches(subscriber_id: int | None = None) -> None:
 
 
 async def retire_run_watch(subscriber_id: int, target_id: int,
-                           state: str) -> None:
+                           state: str) -> bool:
     """Retire one pair's ACTIVE watch (the idle shortcut's immediate fire:
     the row is claimed AND retired the moment the notice is delivered -
-    the CAS shape keeps a concurrent settle from resurrecting it)."""
+    the CAS shape keeps a concurrent settle from resurrecting it).
+
+    #1334 review (CodeRabbit, watch.py:424): returns True when THIS call
+    claimed the row (the CAS flipped an 'active' row), False when a
+    concurrent settle already claimed it. The idle shortcut delivers only
+    after a successful claim, so a concurrent settle cannot deliver the
+    same watch a second time."""
     async with open_db() as db:
-        await db.execute(
+        cur = await db.execute(
             "UPDATE run_watches SET state = ?"
             " WHERE subscriber_conversation_id=? AND target_conversation_id=?"
             " AND state = 'active'",
             (state, int(subscriber_id), int(target_id)))
         await db.commit()
+        return cur.rowcount > 0

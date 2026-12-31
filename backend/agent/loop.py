@@ -85,6 +85,7 @@ from backend.db.database import (
     get_conversation_meta,
     get_db,
     get_last_user_message,
+    get_max_message_id,
     get_message_rows_lazy,
     get_messages,
     set_conversation_usage,
@@ -2577,8 +2578,21 @@ def _watch_notices_at_claim_release(conversation_id: int) -> list[dict]:
              if isinstance(it.get("watch_notice"), dict)]
     if not items:
         return []
-    if conversation_id in _stopped_generations:
-        return items  # a hard Stop holds the queue; nothing auto-fires
+    # #1334 review (CodeRabbit, loop.py:2575): the Stop hold is
+    # generation-keyed, not membership-based. A later normal run advances
+    # the detached generation but leaves _stopped_generations unchanged;
+    # the old membership check still held a notice that arrived during
+    # the later run's finalization. Compare the held generation with the
+    # current detached generation: the hold is live only while the
+    # generation has NOT moved past it (the same key discipline as
+    # hold_after_stop and the peer rescue's post-release check).
+    _held_gen = _stopped_generations.get(int(conversation_id))
+    if _held_gen is not None:
+        _cur_gen = detached_mod._generation_of(conversation_id)
+        if _cur_gen <= _held_gen:
+            return items  # a hard Stop holds the queue; nothing auto-fires
+        # The generation moved past the held marker: the Stop is stale
+        # (a later run claimed the conversation). Fall through and fire.
     batch = []
     for it in items:
         if remove_queued(conversation_id, int(it["id"])):
@@ -4894,6 +4908,19 @@ async def run_agent(
     # terminal frame's type as it consumes the claimed body; the finally
     # below reads it (see the assignment sites in the consume loop).
     _terminal_type: str | None = None
+    # #1334 review (CodeRabbit, watch.py:122): the run-end watch's status
+    # scan is bounded to THIS run. The boundary is the conversation's max
+    # message id captured BEFORE the claimed body runs (the run's trigger
+    # row is already persisted); the scan reads only rows with id > this,
+    # so a failed run that wrote no assistant message never reports a
+    # previous run's text. Best-effort: a read failure leaves the boundary
+    # None (unbounded scan - the old behavior, never a killed run).
+    _watch_since_id: int | None = None
+    try:
+        _watch_since_id = await get_max_message_id(conversation_id)
+    except Exception:  # noqa: BLE001
+        log.exception("watch run-boundary capture on %s failed",
+                      conversation_id)
 
     _own_tape = scheduler_mod.rearm_interactive_tape(
         conversation_id, scheduled=scheduled, reserved=tape_reserved,
@@ -5198,6 +5225,7 @@ async def run_agent(
                 await watch_mod.fire_watch_notices(
                     int(conversation_id), _ended_state,
                     workspace=str(workspace or ""),
+                    since_id=_watch_since_id,
                 )
             except Exception:  # noqa: BLE001
                 log.exception(

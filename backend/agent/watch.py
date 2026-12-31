@@ -105,22 +105,34 @@ def _first_sentence(text: str) -> str:
     return t
 
 
-async def _target_last_assistant_status(target_id: int) -> str:
+async def _target_last_assistant_status(target_id: int,
+                                        since_id: int | None = None) -> str:
     """The one-line status: the target's LAST assistant message's first
     sentence, read from the already-persisted transcript (the issue's
     zero-extra-model-calls rule - a notice never costs tokens in the
-    watched conversation). '' when no message exists."""
+    watched conversation). '' when no message exists.
+
+    #1334 review (CodeRabbit, watch.py:122): ``since_id`` bounds the scan
+    to the ended run - rows with id <= since_id belong to earlier runs and
+    must never supply the status. A failed run that wrote no assistant
+    message (the model-error path persists a SYSTEM row) therefore falls
+    back to the end-state word, never a previous run's success text. The
+    backward scan past an empty assistant row is kept ONLY within the
+    bounded window (an empty row mid-run is still this run's)."""
     try:
         from backend.db.database import get_message_rows
 
         rows = await get_message_rows(int(target_id), limit=200)
+        if since_id is not None:
+            rows = [r for r in rows if int(r.get("id") or 0) > int(since_id)]
         for row in reversed(rows or []):
             if row.get("role") != "assistant":
                 continue
             status = _first_sentence(row.get("content") or "")
             if status:
                 return status
-            # An empty assistant row: keep looking further back.
+            # An empty assistant row: keep looking further back (within
+            # the bounded window - an earlier run's text never leaks in).
     except Exception:  # noqa: BLE001 - a missing message never blocks the notice
         log.exception("watch status read for target %s failed", target_id)
     return ""
@@ -147,10 +159,17 @@ def notice_text(target_name: str, end_state: str, status: str) -> str:
 
 
 async def fire_watch_notices(target_id: int, end_state: str, *,
-                             workspace: str = "") -> int:
+                             workspace: str = "",
+                             since_id: int | None = None) -> int:
     """The settle-time check (#1334): claim the target's active watches
     and deliver one notice per watch. Called at the scheduler's settle
     point (scheduled fires) and at the claim release (every run shape).
+
+    ``since_id`` (#1334 review, CodeRabbit, watch.py:122) bounds the
+    status scan to the ended run: the wrapper captures the conversation's
+    max message id BEFORE the claimed body runs, so a failed run that
+    wrote no assistant message never reports a previous run's text. None
+    = unbounded (the test/legacy callers that have no run boundary).
 
     Returns the number of notices claimed (0 = nothing watching). Every
     step is best-effort: a failure logs and leaves the rows claimed
@@ -161,7 +180,8 @@ async def fire_watch_notices(target_id: int, end_state: str, *,
     if not claimed:
         return 0
     name = await _target_name(target_id)
-    status = await _target_last_assistant_status(target_id)
+    status = await _target_last_assistant_status(target_id,
+                                                 since_id=since_id)
     for row in claimed:
         subscriber_id = int(row["subscriber_conversation_id"])
         text = notice_text(name, end_state, status)
@@ -230,13 +250,23 @@ def _schedule_watch_rescue(conversation_id: int, item: dict) -> None:
                 # A hard Stop holds the queue on purpose (the #1333
                 # round-8/9 discipline: the watcher matches the release
                 # sweep's Stop-hold check).
+                # #1334 review (CodeRabbit, watch.py:233): the hold is
+                # generation-keyed against the DETACHED generation, not
+                # the run generation. current_run_generation is popped on
+                # claim release, so a post-release check saw None and the
+                # stale marker held the notice even though a later run
+                # had moved the generation past the Stop. The detached
+                # generation (_convs) persists after release: compare the
+                # held generation with it. The hold is live only while the
+                # generation has NOT moved past it.
                 _held = loop_mod._stopped_generations.get(conversation_id)
-                _gen = loop_mod.current_run_generation(conversation_id)
                 if _held is not None:
-                    if _gen is None:
-                        return  # post-release: the marker holds the queue
-                    if _gen <= _held:
+                    _det_gen = detached_mod._generation_of(conversation_id)
+                    if _det_gen <= _held:
                         return  # hard Stop: the notice stays held
+                    # The generation moved past the held marker: the Stop
+                    # is stale (a later run claimed the conversation).
+                    # Fall through and deliver.
                 # Taken by a consumer (a boundary drain)? Stay silent.
                 if not loop_mod.remove_queued(conversation_id, item_id):
                     return
@@ -412,16 +442,19 @@ async def watch_run_create(subscriber_id: int, target, workspace: str | None,
         }
     # The idle shortcut (Claude Code's shape): no live run means the watch
     # fires IMMEDIATELY with the target's last state; the row retires.
+    # #1334 review (CodeRabbit, watch.py:424): claim the row FIRST (the
+    # CAS flip to 'fired'), then deliver only when THIS call claimed it.
+    # A concurrent settle that already claimed the row (fire_run_watches_
+    # for_target's CAS) makes retire_run_watch return False - the notice
+    # is NOT delivered here (the settle's delivery covers it), so the
+    # subscriber never receives two notices for one watch.
     end_state = await _last_end_state(target_id)
     name = target_name
     status = await _target_last_assistant_status(target_id)
     text = notice_text(name, end_state, status)
-    deliver_watch_notice(int(subscriber_id), text, target_id, name,
-                         end_state, workspace=sender_ws or "")
-    # The fired subscription retires the moment the notice is delivered
-    # (the issue's generation-stamp note: a fired watch is done - nothing
-    # waits, nothing fires twice).
-    await retire_run_watch(subscriber_id, target_id, "fired")
+    if await retire_run_watch(subscriber_id, target_id, "fired"):
+        deliver_watch_notice(int(subscriber_id), text, target_id, name,
+                             end_state, workspace=sender_ws or "")
     return {
         "watching": False,
         "fired_immediately": True,

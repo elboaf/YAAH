@@ -295,7 +295,7 @@ async def test_status_falls_back_to_end_state(monkeypatch):
     assert items[0]["text"].endswith("(error) - error")
 
 
-async def _empty_status(target_id: int) -> str:
+async def _empty_status(target_id: int, since_id: int | None = None) -> str:
     return ""
 
 

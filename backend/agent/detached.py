@@ -204,6 +204,14 @@ def _requeue_items(conversation_id: int, items: list[dict]) -> None:
             # (busy drain, claim race, failed fire) lands the SAME labeled
             # row instead of plain user text.
             peer_note=item.get("peer_note"),
+            # #1334 review (CodeRabbit, loop.py:2547): same discipline for
+            # the watch-notice stamp -- a re-queued watch notice keeps its
+            # target identity, so every recovery route lands the SAME
+            # labeled row instead of plain user text (the notice would
+            # otherwise drain without watch metadata: the persisted row
+            # loses the label and the watch framing, and a run-end drain
+            # classifies it as ordinary client-bound input).
+            watch_notice=item.get("watch_notice"),
             # PR #1135 review: keep the queue id (only for real ints --
             # synthesized hand-off items may lack it or carry sentinels;
             # enqueue_message falls back to a fresh id then).

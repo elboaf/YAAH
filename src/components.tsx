@@ -8555,7 +8555,16 @@ export function RunHubMirror() {
             meta: { watch_notice: ev.watch_notice },
           })
           const nextId = st.appendMirroredAssistantEmissionAfterUser(key)
-          if (nextId) curId = nextId
+          // #1334 review (CodeRabbit, components.tsx:8558): the notice
+          // boundary opens a NEW assistant row. textLengths still holds
+          // the PREVIOUS row's committed lengths; the catch-up trim
+          // (8888-8896) would sum them and eat the new row's text. Clear
+          // the accounting at the boundary: the previous row's committed
+          // text is already persisted (restoreTail handles it), and the
+          // new row starts fresh. Narration suppression rides the new
+          // row's marker (appendMirroredAssistantEmissionAfterUser
+          // registers it in the same step).
+          if (nextId) { curId = nextId; textLengths.clear() }
         } else if (ev.peer_note && typeof ev.peer_note === 'object') {
           st.appendRawMessage(key, {
             id: `inj-${ev.id ?? `${key}-${Date.now()}`}`,
@@ -8572,8 +8581,11 @@ export function RunHubMirror() {
           // initiating client owns the voice). A null return (buffer
           // does not end with the user row) leaves curId untouched -
           // no empty row is appended.
+          // #1334 review (CodeRabbit, components.tsx:8558): same
+          // textLengths clearing as the watch-notice branch above - the
+          // boundary opens a new row, the catch-up trim must not eat it.
           const nextId = st.appendMirroredAssistantEmissionAfterUser(key)
-          if (nextId) curId = nextId
+          if (nextId) { curId = nextId; textLengths.clear() }
         }
       }
 
