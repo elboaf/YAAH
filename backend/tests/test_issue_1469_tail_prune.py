@@ -230,12 +230,16 @@ async def test_memory_off_overflow_prunes_tail_and_completes(monkeypatch):
     client = StepClient([
         ("tool", "read_file", {"path": "a " + "x" * 60_000}, "c0"),
         ("tool", "read_file", {"path": "b " + "x" * 60_000}, "c1"),
-        ("overflow", 262_197, 262_144),
+        ("overflow", 262_197, 50_000),
         ("text", "done"),
     ])
     # The scripted window resolves to a derived target; pin the fixed
     # one so this slice tests the prune mechanics, not the derivation
-    # (the derivation gets its own test below).
+    # (the derivation gets its own test below). The scripted overflow's
+    # reported limit is arbitrary test data: 50k tokens derives a
+    # 90k-char target, under this prompt's ~140k size, so the prune
+    # path runs (a barely-over-limit overflow would legitimately
+    # derive a target the prompt already fits under).
     monkeypatch.setattr(agent_loop, "TOOL_RESULT_PRUNE_TARGET_CHARS", 4_000)
     monkeypatch.setattr(agent_loop.model_client, "chat", client.chat)
 
@@ -356,7 +360,7 @@ async def test_full_results_stay_persisted(monkeypatch):
         ("tool", "read_file", {"path": "a " + "x" * 60_000}, "c0"),
         ("tool", "read_file", {"path": "b " + "x" * 60_000}, "c1"),
         ("tool", "read_file", {"path": "c " + "x" * 60_000}, "c2"),
-        ("overflow", 262_197, 262_144),
+        ("overflow", 262_197, 50_000),
         ("text", "done"),
     ])
     monkeypatch.setattr(agent_loop.model_client, "chat", client.chat)
@@ -433,6 +437,82 @@ def test_prune_skips_existing_stubs():
     assert n == 0  # only the newest (untouchable) result is over target
 
 
+def test_prune_relaxed_target_stubs_moderate_accumulation():
+    """Review #1470 (re-check, Moderate shape): the bot's isolated run -
+    99 results of 3,900 chars, newest round protected - pruned NOTHING
+    under the fixed 4k per-result cutoff. With the overflow caller's
+    relaxed per-result target (the stub note's length) every older
+    moderate result becomes a candidate and the prune stops as soon as
+    the derived prompt target is met."""
+    messages = [{"role": "system", "content": "sys"}]
+    for i in range(99):
+        messages.append({
+            "role": "tool", "tool_call_id": f"c{i}",
+            "content": "x" * 3_900,
+        })
+    messages.append({"role": "assistant", "content": None, "tool_calls": [
+        _tool_call("read_file", {"path": "new"}, "cnew")]})
+    messages.append({
+        "role": "tool", "tool_call_id": "cnew", "content": "newest result"})
+    n = agent_loop._prune_old_tool_results(
+        messages, keep_chars=100_000,
+        per_result_target=len(agent_loop.PRUNE_STUB_NOTE),
+    )
+    assert n > 0  # the fixed-cutoff shape pruned zero here
+    # Oldest-first: the first result is stubbed, the newest is untouched.
+    assert messages[1]["content"] == agent_loop.PRUNE_STUB_NOTE
+    assert messages[-1]["content"] == "newest result"
+
+
+@pytest.mark.asyncio
+async def test_rejection_derived_target_exceeds_fixed_floor(monkeypatch):
+    """Review #1470 (re-check, the target finding): a big-window prompt
+    that barely overflowed must NOT stub every eligible older result -
+    the rejection-reported limit drives the target above the fixed 4k,
+    so ONE stub frees enough and the retry completes."""
+    _small_window(monkeypatch, window=256_000)
+    cid = await create_conversation("1470-derived", ".")
+    await add_message(cid, "user", "GOAL")
+    await set_conversation_usage(cid, 200_000, "m")
+
+    # One old round (60k result), then the newest round, then the
+    # provider rejects the ~15k-token prompt against a 15,500-token
+    # limit: the rejection-derived target is 15,500 * 2.0 * 0.9 =
+    # 27,900 chars - far above the 4k fixed floor. One 60k stub gets
+    # the retry prompt under the target.
+    client = StepClient([
+        ("tool", "read_file", {"path": "a " + "x" * 60_000}, "c0"),
+        ("tool", "read_file", {"path": "b " + "x" * 6_000}, "c1"),
+        ("overflow", 15_000, 15_500),
+        ("text", "done"),
+    ])
+    monkeypatch.setattr(agent_loop.model_client, "chat", client.chat)
+
+    out = [
+        json.loads(l)
+        async for l in agent_loop.run_agent(
+            cid, "GOAL", ".", include_history=False
+        )
+    ]
+    assert any(e["type"] == "done" for e in out), [
+        e for e in out if e["type"] == "error"
+    ]
+    # Limited pruning: exactly the ONE older over-floor result was
+    # stubbed; the newest round (both results) stayed whole.
+    retry = client.calls[-1]
+    stubs = [
+        m for m in retry
+        if m.get("role") == "tool"
+        and m.get("content") == agent_loop.PRUNE_STUB_NOTE
+    ]
+    assert len(stubs) == 1, [m.get("content") for m in retry if m.get("role") == "tool"]
+    newest = [
+        str(m.get("content")) for m in retry if m.get("role") == "tool"
+    ]
+    assert "x" * 60_000 not in newest
+    assert any("b " + "x" * 6_000 in c for c in newest), newest
+
+
 @pytest.mark.asyncio
 async def test_memory_off_budget_exhausted_reports_prune_not_folds(monkeypatch):
     """Review #1470 (Minor): after three prune recoveries the outer
@@ -454,13 +534,13 @@ async def test_memory_off_budget_exhausted_reports_prune_not_folds(monkeypatch):
     client = StepClient([
         ("tool", "read_file", {"path": "a " + "x" * 60_000}, "c0"),
         ("tool", "read_file", {"path": "b " + "x" * 60_000}, "c1"),
-        ("overflow", 262_197, 262_144),   # prune 1 (stub c0; c1 protected)
+        ("overflow", 262_197, 50_000),   # prune 1 (stub c0; c1 protected)
         ("tool", "read_file", {"path": "c " + "x" * 60_000}, "c2"),
-        ("overflow", 262_197, 262_144),   # prune 2 (stub c1; c2 protected)
+        ("overflow", 262_197, 50_000),   # prune 2 (stub c1; c2 protected)
         ("tool", "read_file", {"path": "d " + "x" * 60_000}, "c3"),
-        ("overflow", 262_197, 262_144),   # prune 3 (stub c2) - turn bound
+        ("overflow", 262_197, 50_000),   # prune 3 (stub c2) - turn bound
         ("tool", "read_file", {"path": "e " + "x" * 60_000}, "c4"),
-        ("overflow", 262_197, 262_144),   # bound guard fires (turn = 3)
+        ("overflow", 262_197, 50_000),   # bound guard fires (turn = 3)
     ])
     # Pin the fixed target: the derived ceiling (window * rate) sits
     # ABOVE the scripted prompt's char size, so the derivation's
