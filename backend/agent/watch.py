@@ -33,6 +33,7 @@ from backend.db.database import (
     cancel_run_watch,
     fire_run_watches_for_target,
     get_conversation_meta,
+    get_last_run_boundary,
     list_run_watches,
     open_db,
     retire_run_watch,
@@ -450,7 +451,25 @@ async def watch_run_create(subscriber_id: int, target, workspace: str | None,
     # subscriber never receives two notices for one watch.
     end_state = await _last_end_state(target_id)
     name = target_name
-    status = await _target_last_assistant_status(target_id)
+    # #1334 review (CodeRabbit, watch.py:453): the idle path's status
+    # scan is bounded to the target's LAST RUN - the boundary is the
+    # max message id of any SYSTEM row (the model-error path persists
+    # one). Without it a target whose last run FAILED (no assistant
+    # message) would fall back through the unbounded scan to an earlier
+    # run's success text. A capture failure leaves the boundary None
+    # (the old unbounded scan - best-effort, never a killed watch).
+    try:
+        _idle_boundary = await get_last_run_boundary(target_id)
+    except Exception:  # noqa: BLE001
+        log.exception("idle watch run-boundary capture on %s failed",
+                      target_id)
+        _idle_boundary = None
+    if not _idle_boundary:
+        # 0 = no SYSTEM row ever persisted: nothing to bound against,
+        # the scan stays unbounded (the old behavior).
+        _idle_boundary = None
+    status = await _target_last_assistant_status(
+        target_id, since_id=_idle_boundary)
     text = notice_text(name, end_state, status)
     if await retire_run_watch(subscriber_id, target_id, "fired"):
         deliver_watch_notice(int(subscriber_id), text, target_id, name,
@@ -469,9 +488,22 @@ async def watch_run_create(subscriber_id: int, target, workspace: str | None,
 
 
 async def _last_end_state(target_id: int) -> str:
-    """The idle shortcut's end state: the agent-pinned chat's stored
-    last_status ('ok' -> done, 'error*' -> error) or 'done' (nothing ever
-    ran reads as a completed conversation)."""
+    """The idle shortcut's end state, for EVERY conversation shape
+    (#1334 review, CodeRabbit, watch.py:451): the run wrapper stamps
+    ``last_settled_state`` at settle ('done' / 'error' / 'cancelled'),
+    so an ORDINARY chat (no agents row) reads its true last end state.
+    The agent-pinned ``last_status`` ('ok' -> done, 'error*' -> error)
+    stays as the fallback for conversations whose settle stamp predates
+    the column; 'done' when nothing ever ran or settled."""
+    try:
+        from backend.db.database import get_conversation_meta
+
+        conv = await get_conversation_meta(int(target_id))
+        settled = str((conv or {}).get("last_settled_state") or "")
+        if settled in ("done", "error", "cancelled"):
+            return settled
+    except Exception:  # noqa: BLE001
+        pass
     try:
         from backend.db.database import get_agent_for_conversation
 

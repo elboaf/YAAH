@@ -559,6 +559,44 @@ async def _followup_turn(conversation_id: int, items: list[dict], *,
              and isinstance(user_meta.get("peer_rows"), list))
     if not mixed and len(_pn_stamps) > 1:
         mixed = True
+    # #1334 review (CodeRabbit, loop.py:2621): the watch twin of the
+    # mixed batch. A batch carrying watch notices from DIFFERENT targets
+    # (a ``watch_rows`` flag from the caller, or more than one disagreeing
+    # stamp on the items) splits: each notice fires as its OWN labeled
+    # follow-up - its target's frame, its own row. A uniform batch of one
+    # watch's notices joins (its identity rides ``watch_notice``) - one
+    # target's multiple notices are one row's worth of one sender.
+    _wn_stamps = [it.get("watch_notice") for it in items
+                  if isinstance(it.get("watch_notice"), dict)]
+    if not mixed and (
+            (isinstance(user_meta, dict)
+             and isinstance(user_meta.get("watch_rows"), list))
+            or any(w != _wn_stamps[0] for w in _wn_stamps[1:])
+    ):
+        mixed = True
+        wn_items = [it for it in items
+                    if isinstance(it.get("watch_notice"), dict)]
+        plain_items = [it for it in items
+                       if not isinstance(it.get("watch_notice"), dict)]
+        if plain_items:
+            _plain_meta = (None if isinstance(user_meta, dict)
+                           and user_meta.get("watch_rows") is not None
+                           else user_meta)
+            await _followup_turn(
+                conversation_id, plain_items,
+                workspace=workspace, model=model, effort=effort,
+                subagent_scope=subagent_scope,
+                user_meta=_plain_meta, scheduled=scheduled,
+            )
+        for it in wn_items:
+            await _followup_turn(
+                conversation_id, [it],
+                workspace=workspace, model=model, effort=effort,
+                subagent_scope=subagent_scope,
+                user_meta={"watch_notice": dict(it["watch_notice"])},
+                scheduled=scheduled,
+            )
+        return
     if mixed:
         peer_items = [it for it in items
                       if isinstance(it.get("peer_note"), dict)]

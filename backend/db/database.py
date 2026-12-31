@@ -465,6 +465,16 @@ async def get_db() -> aiosqlite.Connection:
         await db.execute(
             "ALTER TABLE conversations ADD COLUMN completion_tokens_total INTEGER"
         )
+    if "last_settled_state" not in conv_cols:
+        # #1334 review (CodeRabbit, watch.py:451): the run-end watch's
+        # idle shortcut needs the target's last run end state for EVERY
+        # conversation shape - an ordinary chat has no agents row, so
+        # last_status cannot establish it. The run wrapper stamps this
+        # column at settle ('done' / 'error' / 'cancelled'); NULL = no
+        # run has ever settled on this conversation.
+        await db.execute(
+            "ALTER TABLE conversations ADD COLUMN last_settled_state TEXT"
+        )
     if "chat_type" not in conv_cols:
         # 'chat' = a normal conversation; 'agent' = a scheduled agent's pinned
         # chat (issue #41). Existing rows are normal chats by default.
@@ -1280,7 +1290,8 @@ async def get_conversation(conversation_id: int) -> dict | None:
 _CONVERSATION_META_COLUMNS = (
     "id, title, workspace, created_at, updated_at, chat_type, model, effort,"
     " subagent_model, session_goal, session_todos, context_tokens,"
-    " context_model, cost_spent, completion_tokens_total"
+    " context_model, cost_spent, completion_tokens_total,"
+    " last_settled_state"
 )
 
 
@@ -2416,6 +2427,40 @@ async def get_max_message_id(conversation_id: int) -> int:
         )
         row = await cur.fetchone()
         return int(row[0]) if row else 0
+
+
+async def get_last_run_boundary(conversation_id: int) -> int:
+    """#1334 review (CodeRabbit, watch.py:453, the idle path): the run
+    boundary as seen at IDLE time - the max message id of a non-assistant
+    row (the run's trigger row: user / system / tool). The model-error
+    path persists a SYSTEM row and a failed run writes no assistant row,
+    so a boundary at the last non-assistant row excludes every EARLIER
+    run's assistant text while keeping a same-run empty assistant row
+    (mid-run) inside the bounded window. 0 when no such row exists (the
+    scan is then unbounded - nothing to bound against)."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT COALESCE(MAX(id), 0) FROM messages"
+            " WHERE conversation_id = ? AND role != 'assistant'",
+            (int(conversation_id),),
+        )
+        row = await cur.fetchone()
+        return int(row[0]) if row else 0
+
+
+async def stamp_conversation_settled(conversation_id: int, end_state: str) -> None:
+    """#1334 review (CodeRabbit, watch.py:451): persist the run's end
+    state on the conversation so the idle shortcut reads it for EVERY
+    conversation shape - an ordinary chat has no agents row, so
+    last_status can never establish its last run state. Best-effort: a
+    stamp failure never kills the settle (the idle shortcut keeps its
+    agent-pinned fallback)."""
+    async with open_db() as db:
+        await db.execute(
+            "UPDATE conversations SET last_settled_state = ? WHERE id = ?",
+            (str(end_state), int(conversation_id)),
+        )
+        await db.commit()
 
 
 async def get_message_rows_lazy(conversation_id: int):

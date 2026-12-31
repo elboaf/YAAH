@@ -749,3 +749,239 @@ async def test_running_subscriber_idle_target_fires_immediately():
 def test_sub_agents_excluded():
     from backend.agent.subagents import _ALWAYS_EXCLUDED
     assert "watch_run" in _ALWAYS_EXCLUDED
+# ------------------------------------- review round 2: bounded idle scan
+
+@pytest.mark.asyncio
+async def test_idle_shortcut_bounded_scan_never_reports_earlier_run(
+        monkeypatch):
+    """#1334 review round 2 (CodeRabbit, watch.py:453): the idle
+    shortcut's status scan is bounded to the target's LAST RUN - the
+    boundary is the max id of a non-assistant row (the failed run's
+    trigger row). A target whose last run FAILED (its old success text
+    sits BELOW the boundary) never reports that earlier text; the notice
+    falls back to the end-state word."""
+    fired: list[str] = []
+
+    def _fake_run_agent(conv_id, text, workspace, **kw):
+        fired.append(text)
+
+        async def _gen():
+            yield {"type": "done"}
+
+        return _gen()
+
+    monkeypatch.setattr(loop, "run_agent", _fake_run_agent)
+    a = await create_conversation("bs-sub", workspace=WS)
+    b = await create_conversation("bs-target", workspace=WS)
+    # Run 1 succeeded with assistant text...
+    await add_message(b, "user", "first ask")
+    await add_message(b, "assistant", "Run one succeeded fully.")
+    # ...run 2 failed: its trigger row (non-assistant) persists and no
+    # assistant row follows - the boundary lands at the trigger row.
+    await add_message(b, "system", "model error: the run never produced text")
+    res = await _watch(a, "bs-target")
+    assert res.get("fired_immediately") is True, res
+    tasks = [t for t in detached._run_tasks if not t.done()]
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    assert fired, "the follow-up turn must carry the notice"
+    assert "Run one succeeded" not in fired[-1]
+    assert "Run one succeeded" not in fired[-1] and "(done)" in fired[-1]
+
+
+@pytest.mark.asyncio
+async def test_idle_shortcut_keeps_same_run_assistant_rows(monkeypatch):
+    """The bounded window keeps this run's OWN rows: rows above the
+    boundary still supply the status, so a bounded scan never leaks an
+    EARLIER run's text while this run's assistant text remains readable."""
+    captured: list[str] = []
+
+    def _fake_run_agent(conv_id, text, workspace, **kw):
+        captured.append(text)
+
+        async def _gen():
+            yield {"type": "done"}
+
+        return _gen()
+
+    monkeypatch.setattr(loop, "run_agent", _fake_run_agent)
+    a = await create_conversation("ew-sub", workspace=WS)
+    b = await create_conversation("ew-target", workspace=WS)
+    # The target's last run: a trigger row, then its assistant text -
+    # both at/above the boundary.
+    await add_message(b, "user", "the ask")
+    await add_message(b, "assistant", "The real status of this run.")
+    res = await _watch(a, "ew-target")
+    assert res.get("fired_immediately") is True, res
+    tasks = [t for t in detached._run_tasks if not t.done()]
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    assert captured, "the follow-up turn must carry the notice"
+    assert "The real status of this run." in captured[-1]
+
+
+# ------------------------------------- review round 2: watch_rows split
+
+@pytest.mark.asyncio
+async def test_mixed_watch_batch_splits_per_target(monkeypatch):
+    """#1334 review round 2 (CodeRabbit, loop.py:2621): a batch of watch
+    notices from DIFFERENT targets never joins into one unlabeled row.
+    _server_batch_user_meta flags the batch (watch_rows) and
+    _followup_turn fires each notice as its OWN labeled follow-up."""
+    from backend.agent import loop as loop_mod
+
+    fired: list = []
+
+    def _fake_run_agent(cid, text, *a, **k):
+        fired.append((text, k.get("user_meta")))
+
+        async def _gen():
+            yield '{"type": "done"}'
+
+        return _gen()
+
+    monkeypatch.setattr(loop_mod, "run_agent", _fake_run_agent)
+    monkeypatch.setattr(loop_mod, "agent_is_running", lambda cid: False)
+    w1 = {"target_conversation_id": 101, "target_name": "alpha"}
+    w2 = {"target_conversation_id": 202, "target_name": "beta"}
+    items = [
+        {"id": 1, "text": "notice one", "watch_notice": w1},
+        {"id": 2, "text": "notice two", "watch_notice": w2},
+    ]
+    meta = loop._server_batch_user_meta(items)
+    assert isinstance(meta, dict) and isinstance(meta.get("watch_rows"), list)
+    await detached._followup_turn(
+        7, items, workspace="", model="", effort=None, subagent_scope="",
+        user_meta=meta,
+    )
+    while detached._run_tasks:
+        await asyncio.gather(*list(detached._run_tasks),
+                             return_exceptions=True)
+        await asyncio.sleep(0)
+    # Two fires, each its own labeled row - never one joined row.
+    assert len(fired) == 2, fired
+    metas = [m for _, m in fired]
+    names = {m["watch_notice"]["target_name"] for m in metas}
+    assert names == {"alpha", "beta"}
+
+
+@pytest.mark.asyncio
+async def test_uniform_watch_batch_joins_one_labeled_row():
+    """A batch of ONE watch's notices (same target) keeps the joined
+    single-row shape: the watch identity rides one labeled row."""
+    w = {"target_conversation_id": 101, "target_name": "alpha"}
+    items = [
+        {"id": 1, "text": "notice one", "watch_notice": w},
+        {"id": 2, "text": "notice two", "watch_notice": w},
+    ]
+    assert loop._server_batch_user_meta(items) == {"watch_notice": w}
+
+
+@pytest.mark.asyncio
+async def test_watch_batch_beside_plain_item_splits(monkeypatch):
+    """A watch notice beside a PLAIN item: the watch fires as its own
+    labeled follow-up and the plain item rides one unlabeled follow-up
+    (the peer_rows twin)."""
+    from backend.agent import loop as loop_mod
+
+    fired: list = []
+
+    def _fake_run_agent(cid, text, *a, **k):
+        fired.append((text, k.get("user_meta")))
+
+        async def _gen():
+            yield '{"type": "done"}'
+
+        return _gen()
+
+    monkeypatch.setattr(loop_mod, "run_agent", _fake_run_agent)
+    monkeypatch.setattr(loop_mod, "agent_is_running", lambda cid: False)
+    w = {"target_conversation_id": 101, "target_name": "alpha"}
+    items = [
+        {"id": 1, "text": "the plain item"},
+        {"id": 2, "text": "the watch notice", "watch_notice": w},
+    ]
+    meta = loop._server_batch_user_meta(items)
+    assert isinstance(meta, dict) and isinstance(meta.get("watch_rows"), list)
+    await detached._followup_turn(
+        7, items, workspace="", model="", effort=None, subagent_scope="",
+        user_meta=meta,
+    )
+    while detached._run_tasks:
+        await asyncio.gather(*list(detached._run_tasks),
+                             return_exceptions=True)
+        await asyncio.sleep(0)
+    assert len(fired) == 2, fired
+    labeled = [m for _, m in fired if isinstance(m, dict)
+               and "watch_notice" in m]
+    plain = [m for _, m in fired if not (isinstance(m, dict)
+                                         and "watch_notice" in m)]
+    assert len(labeled) == 1 and len(plain) == 1
+
+
+# ------------------------------------- review round 2: settled-state stamp
+
+def _agent_pinned(chat_id: int, **kw) -> dict:
+    """A minimal scheduled-agent row pinned to an existing chat."""
+    import uuid
+
+    fields = {
+        "id": str(uuid.uuid4()),
+        "workspace": WS,
+        "name": "pinned-agent",
+        "prompt": "do the thing",
+        "schedule_type": "interval",
+        "schedule_spec": '{"minutes": 30}',
+        "approval_policy": "sandbox-only",
+        "enabled": 1,
+        "memory_enabled": 1,
+        "conversation_id": chat_id,
+    }
+    fields.update(kw)
+    return fields
+
+
+@pytest.mark.asyncio
+async def test_idle_shortcut_reads_settled_state_ordinary_chat():
+    """#1334 review round 2 (CodeRabbit, watch.py:451): an ORDINARY chat
+    has no agents row - last_status can never establish its last run
+    state. The run wrapper's settle stamp (last_settled_state) is the
+    source: a target whose last settled run ended 'error' reads error."""
+    a = await create_conversation("ss-sub", workspace=WS)
+    b = await create_conversation("ss-target", workspace=WS)
+    await database.stamp_conversation_settled(b, "error")
+    assert await watch._last_end_state(b) == "error"
+
+
+@pytest.mark.asyncio
+async def test_idle_shortcut_settled_state_wins_over_agent_status():
+    """The stamp is the run wrapper's own record: when both the stamp and
+    an agents-row last_status exist, the stamp wins (it is the exact end
+    state; the agents row is a projection)."""
+    a = await create_conversation("sw-sub", workspace=WS)
+    b = await create_conversation("sw-target", workspace=WS)
+    agent = await database.create_agent(
+        _agent_pinned(b, last_status="running"))
+    await database.stamp_conversation_settled(b, "cancelled")
+    assert await watch._last_end_state(b) == "cancelled"
+    assert agent["id"]  # the pinned row exists
+
+
+@pytest.mark.asyncio
+async def test_idle_shortcut_falls_back_to_agent_status():
+    """No stamp (a conversation whose settle predates the column): the
+    agent-pinned last_status fallback still answers."""
+    a = await create_conversation("sf-sub", workspace=WS)
+    b = await create_conversation("sf-target", workspace=WS)
+    await database.create_agent(
+        _agent_pinned(b, last_status="error_quiet"))
+    assert await watch._last_end_state(b) == "error"
+
+
+@pytest.mark.asyncio
+async def test_idle_shortcut_no_stamp_no_agent_reads_done():
+    """Nothing ever settled and no agents row: a completed conversation
+    reads 'done' (the old default)."""
+    a = await create_conversation("sn-sub", workspace=WS)
+    b = await create_conversation("sn-target", workspace=WS)
+    assert await watch._last_end_state(b) == "done"

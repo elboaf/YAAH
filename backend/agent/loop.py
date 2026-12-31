@@ -2626,8 +2626,12 @@ def _server_batch_user_meta(items: list[dict]) -> dict | None:
     fires each sender's notes as its own labeled follow-up; the single-row
     persist shape cannot frame two senders. A plain batch returns None.
     #1334: a batch of ONE watch's notice carries the watch identity the
-    same way; a mixed batch keeps the peer_rows split (the watch row is
-    labeled by its own persist path)."""
+    same way; a batch of watch notices from DIFFERENT targets (or watch
+    notices beside other items) carries ``{"watch_rows": [...]}`` -- one
+    entry per notice ({"id", "user_meta"}) -- and ``_followup_turn``
+    splits the batch so each notice fires as its own labeled follow-up
+    (review round 1, CodeRabbit: the joined-text persist shape would
+    merge two targets' notices into one unlabeled row)."""
     wns = [it.get("watch_notice") for it in items
            if isinstance(it.get("watch_notice"), dict)]
     if (wns and len(wns) == len(items)
@@ -2647,6 +2651,23 @@ def _server_batch_user_meta(items: list[dict]) -> dict | None:
                 rows.append({"id": it.get("id"),
                              "user_meta": {"peer_note": dict(pn)}})
         return {"peer_rows": rows}
+    # #1334 review (CodeRabbit, loop.py:2621): the watch twin of the
+    # peer_rows split - a batch carrying watch notices that are NOT one
+    # uniform watch identity splits the same way.
+    if wns and not (len(wns) == len(items) and all(w == wns[0] for w in wns)):
+        rows = []
+        for it in items:
+            wn = it.get("watch_notice")
+            if isinstance(wn, dict):
+                rows.append({"id": it.get("id"),
+                             "user_meta": {"watch_notice": dict(wn)}})
+        # A watch batch beside PLAIN items: the peer_rows twin fires
+        # plain items as one unlabeled follow-up. A None entry marks
+        # them (_followup_turn splits on the flag, not the entry list).
+        if any(not isinstance(it.get("watch_notice"), dict)
+               for it in items):
+            rows.append({"id": None, "user_meta": None})
+        return {"watch_rows": rows}
     return None
 
 
@@ -5231,6 +5252,20 @@ async def run_agent(
                 log.exception(
                     "claim-release watch check on %s failed",
                     conversation_id)
+            # #1334 review (CodeRabbit, watch.py:451): persist this run's
+            # end state ON the conversation so the idle shortcut reads it
+            # for EVERY shape - an ordinary chat has no agents row, so
+            # last_status can never establish its last run state. AFTER
+            # the watch fire above: a concurrent idle-shortcut read must
+            # never see THIS run's state as its own 'last' state before
+            # the settle's notices are delivered.
+            try:
+                from backend.db.database import stamp_conversation_settled
+                await stamp_conversation_settled(
+                    int(conversation_id), _ended_state)
+            except Exception:  # noqa: BLE001
+                log.exception(
+                    "settled-state stamp on %s failed", conversation_id)
 
 
 async def _run_agent_claimed(
