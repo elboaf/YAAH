@@ -161,9 +161,11 @@ describe('round dictate-before-approve (#1456 review round 2)', () => {
     // the same way and check the SUBMITTED payload carries the applied
     // answer, not the pre-dictation picks.
     window.dispatchEvent(new CustomEvent('yaah-round-approve', { detail: { callId: 'r1' } }))
-    await waitFor(() => expect(fetchMock).toHaveBeenCalled())
-    // #1477: read the LAST call - a stale first call from a prior test
-    // can never pass for this test's submission.
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
+    // #1477 review (re-check): afterEach already mockResets fetchMock,
+    // so no prior test's call can leak in; read the LAST call anyway -
+    // if a stale-closure duplicate ever fires, the earlier wrong
+    // submission cannot stand in for this test's.
     const [, init] = fetchMock.mock.calls[fetchMock.mock.calls.length - 1]
     const payload = JSON.parse((init as RequestInit).body as string).answer
     expect(JSON.parse(payload as string)).toEqual([
@@ -226,9 +228,11 @@ describe('round dictate-before-approve (#1456 review round 2)', () => {
     // listener re-subscribes with the fresh picks on that render.
     await waitFor(() => expect(screen.getByText('picked')).toBeTruthy())
     window.dispatchEvent(new CustomEvent('yaah-round-approve', { detail: { callId: 'r2' } }))
-    await waitFor(() => expect(fetchMock).toHaveBeenCalled())
-    // #1477: read the LAST call - a stale first call from a prior test
-    // can never pass for this test's submission.
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
+    // #1477 review (re-check): afterEach already mockResets fetchMock,
+    // so no prior test's call can leak in; read the LAST call anyway -
+    // if a stale-closure duplicate ever fires, the earlier wrong
+    // submission cannot stand in for this test's.
     const [, init] = fetchMock.mock.calls[fetchMock.mock.calls.length - 1]
     const payload = JSON.parse((init as RequestInit).body as string).answer
     expect(JSON.parse(payload as string)).toEqual([
@@ -251,9 +255,11 @@ describe('round dictate-before-approve (#1456 review round 2)', () => {
     // The applied pick re-renders the row - wait for the badge.
     await waitFor(() => expect(screen.getByText('picked')).toBeTruthy())
     window.dispatchEvent(new CustomEvent('yaah-round-approve', { detail: { callId: 'r1' } }))
-    await waitFor(() => expect(fetchMock).toHaveBeenCalled())
-    // #1477: read the LAST call - a stale first call from a prior test
-    // can never pass for this test's submission.
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
+    // #1477 review (re-check): afterEach already mockResets fetchMock,
+    // so no prior test's call can leak in; read the LAST call anyway -
+    // if a stale-closure duplicate ever fires, the earlier wrong
+    // submission cannot stand in for this test's.
     const [, init] = fetchMock.mock.calls[fetchMock.mock.calls.length - 1]
     const payload = JSON.parse((init as RequestInit).body as string).answer
     expect(JSON.parse(payload as string)).toEqual([
@@ -272,17 +278,20 @@ describe('round dictate-before-approve (#1456 review round 2)', () => {
     // no `picked` badge appears; wait for the card's applied report.
     const applied = await onceDictated()
     expect(applied).toBe(true)
-    // #1477: NO extra macrotask hop before the approve - the applied
-    // report IS the render barrier: the card queues it from a microtask
-    // AFTER the setPicks state updates, so the approve listener has
-    // re-subscribed with the fresh picks by the time the report lands.
-    // (An act+setTimeout hop here was tried and made the stale-closure
-    // submission DETERMINISTIC - the composer's macrotask lands inside
-    // the test's own act window before the listener re-subscribes.)
+    // #1477 review (re-check): the applied report is NOT a render
+    // barrier - the card queues it from a microtask, but the approve
+    // listener re-subscribes with the fresh picks only after the React
+    // commit + effect that follows. Proven: approving in the report's
+    // own tick submits the PRE-dictation picks. This transcript cannot
+    // expose that ("the second one" = row 2's recommendation, so a stale
+    // and a fresh payload are identical); the differing-pick ordinal
+    // test below carries the badge barrier that does.
     window.dispatchEvent(new CustomEvent('yaah-round-approve', { detail: { callId: 'r1' } }))
-    await waitFor(() => expect(fetchMock).toHaveBeenCalled())
-    // #1477: read the LAST call - a stale first call from a prior test
-    // can never pass for this test's submission.
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
+    // #1477 review (re-check): afterEach already mockResets fetchMock,
+    // so no prior test's call can leak in; read the LAST call anyway -
+    // if a stale-closure duplicate ever fires, the earlier wrong
+    // submission cannot stand in for this test's.
     const [, init] = fetchMock.mock.calls[fetchMock.mock.calls.length - 1]
     const payload = JSON.parse((init as RequestInit).body as string).answer
     // "the second one" resolves positionally to "No" (row 2); question 1
@@ -291,6 +300,39 @@ describe('round dictate-before-approve (#1456 review round 2)', () => {
     expect(JSON.parse(payload as string)).toEqual([
       { question: 'Test on the VM harness?', answer: 'VM harness', changed: false },
       { question: 'Commit directly?', answer: 'No', changed: false },
+    ])
+  })
+
+  // #1477 review (re-check, the Major finding): the ordinal test above
+  // cannot expose the stale-closure race - "the second one" resolves to
+  // row 2's OWN recommendation, so a stale and a fresh payload are the
+  // same bytes. This is the shape that CAN: an ordinal pick that DIFFERS
+  // from the row's recommendation ("the third one" = row 2's "Yes" vs
+  // its recommendation "No"), waited on the `picked` badge before the
+  // approve. Proven against the tree: approving in the applied report's
+  // own tick (no badge wait) submits the PRE-dictation picks; waiting on
+  // the badge bridges the re-subscription and the fresh pick submits.
+  it('an ordinal pick that differs from the recommendation submits the applied answer (badge barrier)', async () => {
+    setup()
+    render(<AskRoundCard pending={ROUND} />)
+    const dictated = onceDictated()
+    window.dispatchEvent(new CustomEvent('yaah-round-dictate', {
+      detail: { callId: 'r1', text: 'the third one', requestId: 12 },
+    }))
+    // "the third one" -> position 3 = row 2's "Yes"; the recommendation is
+    // "No", so the row swaps and the amber badge appears.
+    expect(await dictated).toBe(true)
+    // The badge IS the render barrier: it only renders after the commit
+    // that carries the new picks, so the approve listener has re-subscribed
+    // by the time it is on screen.
+    await waitFor(() => expect(screen.getByText('picked')).toBeTruthy())
+    window.dispatchEvent(new CustomEvent('yaah-round-approve', { detail: { callId: 'r1' } }))
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
+    const [, init] = fetchMock.mock.calls[fetchMock.mock.calls.length - 1]
+    const payload = JSON.parse((init as RequestInit).body as string).answer
+    expect(JSON.parse(payload as string)).toEqual([
+      { question: 'Test on the VM harness?', answer: 'VM harness', changed: false },
+      { question: 'Commit directly?', answer: 'Yes', changed: true },
     ])
   })
 
