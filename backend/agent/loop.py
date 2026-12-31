@@ -1447,7 +1447,31 @@ def agent_is_running(conversation_id: int) -> bool:
 
 
 _run_gen: dict[int, int] = {}
+# #1334 review round 4 (CodeRabbit, loop.py:5218): the counter must
+# survive a backend restart. The settled stamp PERSISTS last_settled_gen
+# across boots; a counter reset to 0 made every post-restart stamp's
+# generation fall BELOW the stored one, so the generation guard refused
+# new stamps until the counter climbed past the stored value. Seeded
+# from the persisted maximum at the first claim (see
+# _seed_run_generation_next), the counter never regresses.
 _run_gen_next = 0
+
+
+async def _seed_run_generation_next() -> None:
+    """Lift the generation counter past every generation a persisted
+    stamp ever stored, so a post-restart run's stamp is never refused
+    by the guard below it. Called at the start of every claim (both
+    shapes). Best-effort: a failed read leaves the counter as-is (the
+    guard's refusal degrades to a missing stamp, never a killed run)."""
+    global _run_gen_next
+    if _run_gen_next:
+        return  # already seeded (or a live counter mid-flight)
+    try:
+        from backend.db.database import get_max_settled_generation
+        _run_gen_next = max(_run_gen_next,
+                            await get_max_settled_generation())
+    except Exception:  # noqa: BLE001
+        log.warning("run-generation seeding failed; counter kept")
 
 
 def current_run_generation(conversation_id: int) -> int | None:
@@ -1460,7 +1484,10 @@ def current_run_generation(conversation_id: int) -> int | None:
 
 
 def try_begin_run(conversation_id: int) -> bool:
-    """Atomically claim a conversation for a run; False if already claimed."""
+    """Atomically claim a conversation for a run; False if already
+    claimed. Sync test/helper path - the restart seeding lives in the
+    production claim (_try_begin_run_excluding_remote_lease), which
+    runs inside the claim's write transaction."""
     global _run_gen_next
     if conversation_id in _running_convs:
         return False
@@ -1507,7 +1534,15 @@ async def _try_begin_run_excluding_remote_lease(
         # chat until a backend restart. The release finally pops the
         # stamp; the exception path below discards the claim it may
         # have half-taken.
+        #
+        # #1334 review round 4 (CodeRabbit, loop.py:5218): restart-safe
+        # seeding - the counter is lifted past the persisted settled
+        # generations BEFORE this claim mints its own, so a post-restart
+        # run's stamp is never refused by the generation guard below a
+        # stored generation. Runs inside the claim's write transaction;
+        # a failed seed leaves the counter as-is (best-effort).
         global _run_gen_next
+        await _seed_run_generation_next()
         _run_gen_next += 1
         _run_gen[conversation_id] = _run_gen_next
         claimed = True
@@ -4972,12 +5007,17 @@ async def run_agent(
                       conversation_id)
     # #1334 review round 3 (CodeRabbit, watch.py:129): the final
     # assistant status of THIS run, captured from the stream's text
-    # deltas and persisted with the settled stamp. The idle shortcut
-    # reads the persisted status, so an empty final assistant message
-    # falls back to the end-state word instead of a backward scan
-    # surfacing an earlier message (the scan never crosses the run
-    # boundary anyway). '' = this run authored no assistant text.
+    # deltas and persisted with the settled stamp. Round 4 (CodeRabbit,
+    # loop.py:5127): the capture ACCUMULATES each emission's deltas and
+    # RESETS at every new emission - the final assistant message is the
+    # LAST emission's text, not the latest non-empty delta. The old
+    # keep-the-latest-delta shape returned an earlier message's text
+    # when the final message was empty (or its own earlier deltas when
+    # the final message carried none), and a message split across
+    # deltas kept only its last fragment. '' = this run authored no
+    # assistant text; the notice falls back to the end-state word.
     _final_assistant_status: str = ""
+    _status_emission: str = ""
     # #1334 review round 3 (CodeRabbit, loop.py:5166): the claim
     # generation of THIS run - the settled stamp is generation-keyed,
     # so a stale run's stamp (its claim released before the stamp
@@ -5117,17 +5157,31 @@ async def run_agent(
                     and payload.get("type") in ("done", "error", "stopped")
                     and _terminal_type is None):
                 _terminal_type = str(payload.get("type"))
-            # #1334 review round 3 (CodeRabbit, watch.py:129): keep the
-            # LATEST non-empty assistant text delta - the run's final
-            # status. Deltas of one emission arrive in order; an empty
-            # delta never overwrites an earlier non-empty one, so a
-            # run whose final message is empty keeps its last real text
-            # (the settled stamp persists it; the idle shortcut reads it
-            # without a backward scan).
-            if (isinstance(payload, dict)
-                    and payload.get("type") == "text"
-                    and str(payload.get("text") or "").strip()):
-                _final_assistant_status = str(payload.get("text"))
+            # #1334 review round 4 (CodeRabbit, loop.py:5127): the run's
+            # final status is the LAST emission's accumulated text. Text
+            # frames carry no emission boundary on the wire, so the
+            # accumulation resets at every NON-text event (a tool call,
+            # a thinking block, a say frame: anything that ends an
+            # emission's text) - a text-only emission is one message,
+            # and a multi-message run's status is its final message. An
+            # empty final emission therefore resets the status to ''
+            # (the notice falls back to the end-state word) instead of
+            # keeping an earlier message's text, and a message split
+            # across deltas accumulates whole.
+            if isinstance(payload, dict):
+                if payload.get("type") == "text":
+                    _status_emission += str(payload.get("text") or "")
+                elif payload.get("type") not in (
+                        "model_call", "usage", "done", "error", "stopped"):
+                    # A non-text frame ends the current emission's text:
+                    # the NEXT text frame starts a new message. The
+                    # terminal frames (done/error/stopped) and the
+                    # truncation frame belong to the FINAL emission -
+                    # they must not reset the status (the finally's
+                    # fold-in below reads it).
+                    _final_assistant_status = _status_emission
+                    _status_emission = ""
+            # The finally flushes the trailing emission into the stamp.
             if isinstance(payload, dict) and scheduler_mod._tape_append(
                 conversation_id, payload, expected=_own_tape
             ):
@@ -5160,6 +5214,13 @@ async def run_agent(
             else "cancelled" if _terminal_type == "stopped"
             else "error"
         )
+        # #1334 review round 4 (CodeRabbit, loop.py:5127): fold the
+        # trailing emission (the final message's deltas, never closed by
+        # a non-text frame) into the run's final status before the
+        # stamp below reads it.
+        if _status_emission:
+            _final_assistant_status = _status_emission
+            _status_emission = ""
         # #1229 review round 16 (CodeRabbit, components.tsx:10738): no
         # custody clear here either - the record survives the run's
         # retirement. The dead-session draft's guard (clear unless a
@@ -5201,6 +5262,33 @@ async def run_agent(
                 conversation_id, e,
             )
         finally:
+            # #1334 review round 4 (CodeRabbit, loop.py:5218): the settled
+            # stamp lands BEFORE the claim release - inside THIS nested
+            # finally (the unconditional release point), so a cancelled
+            # teardown still stamps. The old order (release -> watch fire
+            # -> stamp) left a window where an idle watch read the
+            # PREVIOUS state while this run's stamp was still in flight.
+            # The generation guard makes the new order safe: a run whose
+            # stamp loses the race (a newer run already stamped) is
+            # refused, so stamping early cannot clobber a successor's
+            # state. Best-effort: a stamp failure never kills the release.
+            try:
+                from backend.db.database import stamp_conversation_settled
+                await stamp_conversation_settled(
+                    int(conversation_id), _ended_state,
+                    status=_final_assistant_status,
+                    gen=_watch_gen,
+                    # Round 3 (CodeRabbit, watch.py:129): the run's OWN
+                    # captured boundary rides the stamp - the idle
+                    # shortcut's scan is bounded to THIS run exactly,
+                    # never to the get_last_run_boundary heuristic (the
+                    # file-change summary system row sits after the
+                    # final assistant message and would exclude it).
+                    boundary=_watch_since_id,
+                )
+            except Exception:  # noqa: BLE001
+                log.exception(
+                    "settled-state stamp on %s failed", conversation_id)
             # The claim release is UNCONDITIONAL - it must run even when the
             # best-effort persistence above is interrupted. A consumer
             # disconnect (the wedge) is delivered by Starlette's
@@ -5304,36 +5392,6 @@ async def run_agent(
                 log.exception(
                     "claim-release watch check on %s failed",
                     conversation_id)
-            # #1334 review (CodeRabbit, watch.py:451): persist this run's
-            # end state ON the conversation so the idle shortcut reads it
-            # for EVERY shape - an ordinary chat has no agents row, so
-            # last_status can never establish its last run state. AFTER
-            # the watch fire above: a concurrent idle-shortcut read must
-            # never see THIS run's state as its own 'last' state before
-            # the settle's notices are delivered.
-            # Round 3 (CodeRabbit, loop.py:5166): the stamp is
-            # generation-keyed - this run's claim released above, and a
-            # later run may have settled and stamped in the gap; the
-            # stored generation guard refuses a stale stamp. The
-            # captured final assistant status rides the stamp so the
-            # idle shortcut never backward-scans past this run.
-            try:
-                from backend.db.database import stamp_conversation_settled
-                await stamp_conversation_settled(
-                    int(conversation_id), _ended_state,
-                    status=_final_assistant_status,
-                    gen=_watch_gen,
-                    # Round 3 (CodeRabbit, watch.py:129): the run's OWN
-                    # captured boundary rides the stamp - the idle
-                    # shortcut's scan is bounded to THIS run exactly,
-                    # never to the get_last_run_boundary heuristic (the
-                    # file-change summary system row sits after the
-                    # final assistant message and would exclude it).
-                    boundary=_watch_since_id,
-                )
-            except Exception:  # noqa: BLE001
-                log.exception(
-                    "settled-state stamp on %s failed", conversation_id)
 
 
 async def _run_agent_claimed(

@@ -134,14 +134,18 @@ async def _target_last_assistant_status(target_id: int,
         # covers the settlement shape.
         if since_id is not None:
             rows = [r for r in rows if int(r.get("id") or 0) > int(since_id)]
+        # Round 4 (CodeRabbit, watch.py:137): the scan STOPS at the
+        # newest assistant row - an empty final message means THIS run
+        # authored no status, and scanning further back inside the
+        # window would surface an EARLIER message of the same run (or
+        # an earlier run's row when the boundary read failed and the
+        # scan is unbounded). '' falls back to the end-state word in
+        # notice_text; the idle path reads the settled stamp's captured
+        # status, which never scans at all.
         for row in reversed(rows or []):
             if row.get("role") != "assistant":
                 continue
-            status = _first_sentence(row.get("content") or "")
-            if status:
-                return status
-            # An empty assistant row: keep looking further back - but
-            # ONLY inside the bounded window (never past the boundary).
+            return _first_sentence(row.get("content") or "")
     except Exception:  # noqa: BLE001 - a missing message never blocks the notice
         log.exception("watch status read for target %s failed", target_id)
     return ""

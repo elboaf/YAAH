@@ -2500,30 +2500,59 @@ async def stamp_conversation_settled(
     run's state. ``status`` (round 3, watch.py:129) is the final
     assistant text the wrapper captured for this run; the idle shortcut
     reads it with the state, so an empty final message falls back to the
-    end-state word instead of a backward scan. Best-effort: a stamp
+    end-state word instead of a backward scan. Round 4 (CodeRabbit,
+    loop.py:5218/5322): the generation check and the UPDATE are ONE
+    locked statement - a BEGIN IMMEDIATE write transaction carrying the
+    stored generation in the WHERE. The old SELECT-then-UPDATE shape
+    let two concurrent stamps both pass the check, and an older stamp
+    overwrite a newer one in the gap between them. Best-effort: a stamp
     failure never kills the settle."""
     async with open_db() as db:
+        await db.execute("BEGIN IMMEDIATE")
         if gen is not None:
             cur = await db.execute(
-                "SELECT last_settled_gen FROM conversations WHERE id = ?",
-                (int(conversation_id),),
+                "UPDATE conversations"
+                " SET last_settled_state = ?, last_settled_status = ?,"
+                " last_settled_gen = ?, last_settled_boundary = ?"
+                " WHERE id = ?"
+                " AND (last_settled_gen IS NULL OR last_settled_gen < ?)",
+                (str(end_state), str(status or ""),
+                 int(gen),
+                 int(boundary) if boundary is not None else None,
+                 int(conversation_id), int(gen)),
             )
-            row = await cur.fetchone()
-            prev = int(row[0]) if row and row[0] is not None else -1
-            if int(gen) <= prev:
-                # A newer run already stamped: this run is stale.
+            if cur.rowcount == 0:
+                # A newer (or equal) generation already stamped: this
+                # run is stale. The guard rides the WHERE, so the check
+                # and the write are one locked step - a concurrent newer
+                # stamp can never be overtaken by an older one.
                 return
-        await db.execute(
-            "UPDATE conversations"
-            " SET last_settled_state = ?, last_settled_status = ?,"
-            " last_settled_gen = ?, last_settled_boundary = ?"
-            " WHERE id = ?",
-            (str(end_state), str(status or ""),
-             int(gen) if gen is not None else -1,
-             int(boundary) if boundary is not None else None,
-             int(conversation_id)),
-        )
+        else:
+            await db.execute(
+                "UPDATE conversations"
+                " SET last_settled_state = ?, last_settled_status = ?,"
+                " last_settled_gen = ?, last_settled_boundary = ?"
+                " WHERE id = ?",
+                (str(end_state), str(status or ""), -1,
+                 int(boundary) if boundary is not None else None,
+                 int(conversation_id)),
+            )
         await db.commit()
+
+
+async def get_max_settled_generation() -> int:
+    """#1334 review round 4 (CodeRabbit, loop.py:5218): the highest
+    generation any settled stamp on this backend instance's database
+    ever stored (0 when none). The run-generation counter is lifted
+    past this at claim time, so a backend restart (the in-memory
+    counter resets) can never mint generations BELOW a persisted
+    stamp's generation - the generation guard would refuse every new
+    stamp until the counter climbed back past the stored value."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT COALESCE(MAX(last_settled_gen), 0) FROM conversations")
+        row = await cur.fetchone()
+        return int(row[0]) if row else 0
 
 
 async def get_message_rows_lazy(conversation_id: int):

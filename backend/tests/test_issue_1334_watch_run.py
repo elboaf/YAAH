@@ -1207,27 +1207,200 @@ async def test_settled_stamp_generation_keyed():
     assert meta["last_settled_state"] == "cancelled", meta
     assert meta["last_settled_gen"] == 7, meta
 
+# ------------------- review round 4: release window, concurrency,
+# ------------------- restart, empty-final status, split deltas
+
+@pytest.mark.asyncio
+async def test_settled_stamp_lands_before_claim_release(monkeypatch):
+    """Round 4 (CodeRabbit, loop.py:5218): the run wrapper stamps
+    the settled state BEFORE the claim releases - the release window
+    the round-3 order left (an idle watch reading the PREVIOUS state
+    while the stamp was still in flight) no longer exists. Driven
+    through the real wrapper: the stamp lands while the claim is
+    still held."""
+    import backend.agent.loop as loop_mod
+
+    seen: dict = {}
+    real_stamp = database.stamp_conversation_settled
+
+    async def _spy_stamp(cid, state, **kw):
+        seen["running_at_stamp"] = loop_mod.agent_is_running(cid)
+        await real_stamp(cid, state, **kw)
+
+    orig = loop_mod.run_agent
+
+    async def _fake_claimed(*a, **kw):
+        yield json.dumps({"type": "text", "text": "wrapper ran."})
+        yield json.dumps({"type": "done"})
+
+    database.stamp_conversation_settled = _spy_stamp
+    try:
+        b = await create_conversation("release-window", workspace=WS)
+        with monkeypatch.context() as mp:
+            mp.setattr(loop_mod, "_run_agent_claimed", _fake_claimed)
+            events = await _collect(orig(b, "go", WS))
+        assert events[-1]["type"] == "done"
+    finally:
+        database.stamp_conversation_settled = real_stamp
+    assert seen, "the wrapper must stamp the settled state"
+    # The stamp landed while the claim was still held.
+    assert seen["running_at_stamp"] is True, seen
+
+
+@pytest.mark.asyncio
+async def test_concurrent_stamps_newest_generation_wins():
+    """Round 4 (CodeRabbit, loop.py:5322): two stamps racing - the
+    generation check and the write are ONE locked statement (the
+    stored generation rides the WHERE), so an older stamp can never
+    overwrite a newer one even when both run concurrently. The
+    interleaving the old SELECT-then-UPDATE shape lost: the newer
+    generation's state survives."""
+    b = await create_conversation("race-target", workspace=WS)
+    await asyncio.gather(
+        database.stamp_conversation_settled(
+            b, "done", status="newer run", gen=9),
+        database.stamp_conversation_settled(
+            b, "error", status="older run", gen=4),
+    )
+    meta = await database.get_conversation_meta(b)
+    assert meta["last_settled_state"] == "done", meta
+    assert meta["last_settled_status"] == "newer run", meta
+    assert meta["last_settled_gen"] == 9, meta
+
+@pytest.mark.asyncio
+async def test_stamp_after_restart_is_not_refused(monkeypatch):
+    """Round 4 (CodeRabbit, loop.py:5218): the generation counter
+    survives a restart - the claim seeds it from the persisted
+    maximum (get_max_settled_generation), so a post-restart run's
+    stamp is never refused by a stored generation above the
+    counter. The old shape reset the counter to 0 and refused
+    every new stamp until it climbed back past the stored value.
+    """
+    import backend.agent.loop as loop_mod
+
+    b = await create_conversation("restart-gen", workspace=WS)
+    await database.stamp_conversation_settled(b, "done", gen=50)
+    # --- the "restart": the in-memory counters reset, the DB persists.
+    loop_mod._run_gen_next = 0
+    loop_mod._run_gen.clear()
+    monkeypatch.setattr(database, "_migrated", set())
+    # The production claim path seeds from the persisted maximum.
+    claimed = await loop_mod._try_begin_run_excluding_remote_lease(b)
+    assert claimed is True
+    gen = loop_mod._run_gen[b]
+    assert gen > 50, gen
+    loop_mod._running_convs.discard(b)
+    loop_mod._run_gen.pop(b, None)
+    # The post-restart run's stamp LANDS (the guard no longer refuses).
+    await database.stamp_conversation_settled(b, "error", gen=gen)
+    meta = await database.get_conversation_meta(b)
+    assert meta["last_settled_state"] == "error", meta
+    assert meta["last_settled_gen"] == gen, meta
+
+@pytest.mark.asyncio
+async def test_live_path_empty_final_message_falls_back():
+    """Round 4 (CodeRabbit, watch.py:137): the live path's scan
+    stops at the newest assistant row - an empty final message
+    yields '' (the notice falls back to the end-state word), never
+    an earlier same-run message's text via a backward scan."""
+    b = await create_conversation("empty-final", workspace=WS)
+    await add_message(b, "user", "the ask")
+    await add_message(b, "assistant", "Earlier text of the same run.")
+    await add_message(b, "assistant", "")  # empty final message
+    boundary = await database.get_max_message_id(b)
+    # The boundary excludes the ask; the window holds both assistant rows.
+    status = await watch._target_last_assistant_status(b, since_id=boundary)
+    assert status == "", status
+
+@pytest.mark.asyncio
+async def test_idle_path_status_is_last_emission_not_latest_delta(monkeypatch):
+    """Round 4 (CodeRabbit, loop.py:5127): the wrapper's capture
+    accumulates each emission's deltas and resets at every non-text
+    frame - the settled status carries the LAST emission's whole
+    text (a message split across deltas stays whole; an earlier
+    message's text never survives). Driven through the real wrapper
+    with a scripted event stream."""
+    import backend.agent.loop as loop_mod
+
+    b = await create_conversation("split-deltas", workspace=WS)
+    orig = loop_mod.run_agent
+
+    async def _fake_claimed(*a, **kw):
+        # One emission split across deltas, then a tool frame,
+        # then the FINAL emission split across deltas.
+        for line in (
+                {"type": "text", "text": "Final an"},
+                {"type": "text", "text": "swer here."},
+                {"type": "tool_start", "name": "x",
+                 "call_id": "c1"},
+                {"type": "tool_result", "name": "x",
+                 "call_id": "c1", "result": "ok"},
+                {"type": "text", "text": "The last "},
+                {"type": "text", "text": "message."},
+                {"type": "done"},
+        ):
+            yield json.dumps(line)
+
+    monkeypatch.setattr(loop_mod, "_run_agent_claimed", _fake_claimed)
+    events = await _collect(orig(b, "go", WS))
+    assert events[-1]["type"] == "done"
+    meta = await database.get_conversation_meta(b)
+    # The stamp carries the LAST emission's whole text - not the
+    # latest delta fragment, not the earlier emission's text.
+    assert meta["last_settled_status"] == "The last message.", meta
+
+@pytest.mark.asyncio
+async def test_idle_path_empty_final_emission_resets_status(monkeypatch):
+    """Round 4 (CodeRabbit, loop.py:5127): a run whose FINAL
+    message is empty stamps '' - the earlier message's text does
+    NOT survive into the settled status (the notice falls back to
+    the end-state word). The old keep-the-latest-non-empty-delta
+    shape kept the earlier text; the emission-reset shape drops it.
+    """
+    import backend.agent.loop as loop_mod
+
+    b = await create_conversation("empty-final-emission", workspace=WS)
+    orig = loop_mod.run_agent
+
+    async def _fake_claimed(*a, **kw):
+        for line in (
+                {"type": "text", "text": "Earlier message."},
+                {"type": "tool_start", "name": "x",
+                 "call_id": "c1"},
+                {"type": "tool_result", "name": "x",
+                 "call_id": "c1", "result": "ok"},
+                {"type": "done"},  # final emission: no text
+        ):
+            yield json.dumps(line)
+
+    monkeypatch.setattr(loop_mod, "_run_agent_claimed", _fake_claimed)
+    events = await _collect(orig(b, "go", WS))
+    assert events[-1]["type"] == "done"
+    meta = await database.get_conversation_meta(b)
+    assert meta["last_settled_status"] == "", meta
+
+
 
 def test_wrapper_orders_stamp_after_claim_release_with_gen_guard():
-    """Round 3 (CodeRabbit, loop.py:5166): the run wrapper stamps AFTER
-    the claim release (the finally order is fixed: release -> watch fire
-    -> stamp) AND the stamp carries the run's claim generation - a
-    stale stamp is refused by the generation guard, so an earlier run
-    that settles late never overwrites a newer run's state. This test
-    exercises the WRAPPER's ordering contract end to end: claim, run,
-    release, then the generation-keyed stamp - the ordering the direct
-    stamp writes never covered."""
+    """Round 3 (CodeRabbit, loop.py:5166), retargeted round 4: the run
+    wrapper stamps the settled state BEFORE the claim release (the
+    release window the round-3 order left no longer exists) AND the
+    stamp carries the run's claim generation - a stale stamp is refused
+    by the generation guard, so an earlier run that settles late never
+    overwrites a newer run's state."""
     import asyncio as _a
     import inspect
 
     src = inspect.getsource(loop.run_agent)
-    # The wrapper's finally: the claim release pops the generation, the
-    # watch fire follows, and the stamp lands last - carrying the run's
-    # generation (_watch_gen) into the generation-keyed stamp.
+    # Round 4 (CodeRabbit, loop.py:5218): the stamp lands BEFORE the
+    # claim release - the release window no longer exists (an idle watch
+    # can never read the previous state while this run's stamp is in
+    # flight). The generation guard makes the new order safe: a stale
+    # stamp is refused. The watch fire follows the release.
+    i_stamp = src.index("stamp_conversation_settled(")
     i_release = src.index("gen = _run_gen.pop(conversation_id, None)")
     i_watch = src.index("fire_watch_notices(")
-    i_stamp = src.index("stamp_conversation_settled(")
-    assert i_release < i_watch < i_stamp
+    assert i_stamp < i_release < i_watch
     assert "gen=_watch_gen" in src[i_stamp:], src[i_stamp:i_stamp + 400]
 
     async def _run():
