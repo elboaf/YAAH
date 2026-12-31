@@ -162,7 +162,9 @@ describe('round dictate-before-approve (#1456 review round 2)', () => {
     // answer, not the pre-dictation picks.
     window.dispatchEvent(new CustomEvent('yaah-round-approve', { detail: { callId: 'r1' } }))
     await waitFor(() => expect(fetchMock).toHaveBeenCalled())
-    const [, init] = fetchMock.mock.calls[0]
+    // #1477: read the LAST call - a stale first call from a prior test
+    // can never pass for this test's submission.
+    const [, init] = fetchMock.mock.calls[fetchMock.mock.calls.length - 1]
     const payload = JSON.parse((init as RequestInit).body as string).answer
     expect(JSON.parse(payload as string)).toEqual([
       { question: 'Test on the VM harness?', answer: 'Myself', changed: true },
@@ -225,7 +227,9 @@ describe('round dictate-before-approve (#1456 review round 2)', () => {
     await waitFor(() => expect(screen.getByText('picked')).toBeTruthy())
     window.dispatchEvent(new CustomEvent('yaah-round-approve', { detail: { callId: 'r2' } }))
     await waitFor(() => expect(fetchMock).toHaveBeenCalled())
-    const [, init] = fetchMock.mock.calls[0]
+    // #1477: read the LAST call - a stale first call from a prior test
+    // can never pass for this test's submission.
+    const [, init] = fetchMock.mock.calls[fetchMock.mock.calls.length - 1]
     const payload = JSON.parse((init as RequestInit).body as string).answer
     expect(JSON.parse(payload as string)).toEqual([
       { question: 'Commit directly?', answer: 'Yes', changed: false },
@@ -248,7 +252,9 @@ describe('round dictate-before-approve (#1456 review round 2)', () => {
     await waitFor(() => expect(screen.getByText('picked')).toBeTruthy())
     window.dispatchEvent(new CustomEvent('yaah-round-approve', { detail: { callId: 'r1' } }))
     await waitFor(() => expect(fetchMock).toHaveBeenCalled())
-    const [, init] = fetchMock.mock.calls[0]
+    // #1477: read the LAST call - a stale first call from a prior test
+    // can never pass for this test's submission.
+    const [, init] = fetchMock.mock.calls[fetchMock.mock.calls.length - 1]
     const payload = JSON.parse((init as RequestInit).body as string).answer
     expect(JSON.parse(payload as string)).toEqual([
       { question: 'Test on the VM harness?', answer: 'Myself', changed: true },
@@ -266,9 +272,18 @@ describe('round dictate-before-approve (#1456 review round 2)', () => {
     // no `picked` badge appears; wait for the card's applied report.
     const applied = await onceDictated()
     expect(applied).toBe(true)
+    // #1477: NO extra macrotask hop before the approve - the applied
+    // report IS the render barrier: the card queues it from a microtask
+    // AFTER the setPicks state updates, so the approve listener has
+    // re-subscribed with the fresh picks by the time the report lands.
+    // (An act+setTimeout hop here was tried and made the stale-closure
+    // submission DETERMINISTIC - the composer's macrotask lands inside
+    // the test's own act window before the listener re-subscribes.)
     window.dispatchEvent(new CustomEvent('yaah-round-approve', { detail: { callId: 'r1' } }))
     await waitFor(() => expect(fetchMock).toHaveBeenCalled())
-    const [, init] = fetchMock.mock.calls[0]
+    // #1477: read the LAST call - a stale first call from a prior test
+    // can never pass for this test's submission.
+    const [, init] = fetchMock.mock.calls[fetchMock.mock.calls.length - 1]
     const payload = JSON.parse((init as RequestInit).body as string).answer
     // "the second one" resolves positionally to "No" (row 2); question 1
     // keeps its recommendation and the row map never re-matches the
