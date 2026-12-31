@@ -2367,6 +2367,8 @@ def purge_conversation_state(conversation_id: int,
     _continuation_origins.pop(cid, None)
     # Notices held at the run-end drain + handoff custody records.
     _pending_notices.pop(cid, None)
+    # #1471: the recovery chain ends with the conversation.
+    _overflow_resume_chain_reset(cid)
     # Compaction registries (#883/#884): the circuit breaker and the last
     # successful fold's token baseline. Without these pops a deleted
     # conversation's breaker (an open one would suppress a reused id's
@@ -2457,6 +2459,8 @@ def enqueue_message(
     origin: int | None = None,
     unattended_stamp: bool = False,
     peer_note: dict | None = None,
+    resume_after_fold: bool = False,
+    resume_hops: int | None = None,
 ) -> dict:
     """Queue a user message for the running conversation; returns the item.
 
@@ -2532,6 +2536,15 @@ def enqueue_message(
     # recovery route lands the SAME labeled row.
     if peer_note is not None:
         item["peer_note"] = dict(peer_note)
+    # #1475: a fold-committed recovery re-queued through the queue keeps
+    # its route stamp (the next consumer fires it through the recovery
+    # path -- persist_user=False -- instead of persisting the resume
+    # text as a new user row) and its chain hop count (the settle's
+    # bound check reads the live count from the held/queued items).
+    if resume_after_fold:
+        item["resume_after_fold"] = True
+    if resume_hops is not None:
+        item["resume_hops"] = int(resume_hops)
     _message_queues.setdefault(conversation_id, []).append(item)
     return item
 
@@ -2692,10 +2705,19 @@ def _handoff_end_items(
     peer = [it for it in items
             if it.get("run_generation") is None
             and isinstance(it.get("peer_note"), dict)]
-    server = stamped + peer
+    # #1475: a re-queued fold-committed recovery rides the SERVER-side
+    # continuation too -- the client hand-off would persist the resume
+    # text as a fresh user row (the duplication the recovery route
+    # exists to prevent), and the server path fires it with
+    # persist_user=False.
+    recovery = [it for it in items
+                if it.get("run_generation") is None
+                and it.get("resume_after_fold")]
+    server = stamped + peer + recovery
     plain = [it for it in items
              if it.get("run_generation") is None
-             and not isinstance(it.get("peer_note"), dict)]
+             and not isinstance(it.get("peer_note"), dict)
+             and not it.get("resume_after_fold")]
     if server:
         from backend.agent import detached as _detached
 
@@ -2813,6 +2835,29 @@ def clear_handoff_custody_if_matches(conversation_id: int,
 # ``_handoff_end_items`` and ``_flush_pending_notices``.
 _pending_notices: dict[int, list[dict]] = {}
 
+# #1471 review round (chain bound): the fold-committed auto-resume is
+# ONE hop per recovery chain. A small per-conversation registry tracks
+# the chain's hop count: the settle's hold BUMPS it, a newer USER run
+# (note_run_started - the generation moves, the chain is over) and the
+# conversation purge CLEAR it. The fire does NOT clear it: the chain
+# continues through the delivery (the resume that overflows again is
+# the same chain's second settle, and the bound stops it there).
+_OVERFLOW_RESUME_CHAIN_BOUND = 1
+_overflow_resume_chain: dict[int, int] = {}
+
+
+def _overflow_resume_chain_bump(conversation_id: int) -> int:
+    """Bump and return the conversation's recovery chain hop count."""
+    n = _overflow_resume_chain.get(int(conversation_id), 0) + 1
+    _overflow_resume_chain[int(conversation_id)] = n
+    return n
+
+
+def _overflow_resume_chain_reset(conversation_id: int) -> None:
+    """End the conversation's recovery chain (a new user run claimed, or
+    the conversation was purged)."""
+    _overflow_resume_chain.pop(int(conversation_id), None)
+
 
 def _flush_pending_notices(conversation_id: int, *, workspace: str,
                            model: str = "", effort=None,
@@ -2899,7 +2944,14 @@ def _drain_queue(conversation_id: int, *, held_stop: bool = False,
         current = _detached._generation_of(conversation_id)
         items = [it for it in items
                  if it.get("run_generation") is None
-                 or it["run_generation"] == current]
+                 or it["run_generation"] == current
+                 # #1475: the fire's OWN recovery exemption - a stamped
+                 # item carrying the draining continuation's origin is
+                 # that continuation's own recovery (the #1421 exemption
+                 # keeps continuations on the same generation); it rides
+                 # the drain instead of being dropped by its own stamp.
+                 or (it.get("origin") is not None
+                     and int(it["origin"]) == int(current))]
     # #1441: a notice spawned by an UNATTENDED (scheduled) run carries the
     # unattended stamp. A scheduled fire keeps the generation (the #1421
     # exemption), so the generation filter above lets such a notice pass
@@ -2948,6 +3000,18 @@ async def _take_injections(
                          held_stop_origin=held_stop_origin,
                          scheduled=scheduled,
                          plain_unattended=plain_unattended)
+    # #1475: a re-queued fold-committed recovery must NOT be persisted as
+    # a user row here -- the request is already stored and the replay
+    # carries it. Hand it to the server-side continuation (the same
+    # hold-then-flush discipline the run-end drain uses) and keep it out
+    # of the injection list. The drain runs MID-TURN (the run holds its
+    # claim), so the item is HELD for this run's release flush rather
+    # than fired into the busy conversation.
+    _recovery_items = [it for it in items if it.get("resume_after_fold")]
+    if _recovery_items:
+        items = [it for it in items if not it.get("resume_after_fold")]
+        _pending_notices.setdefault(
+            conversation_id, []).extend(_recovery_items)
     for it in items:
         pn = it.get("peer_note")
         # #1333: the labeled meta rides the ONE builder, so the drain,
@@ -4820,6 +4884,10 @@ async def run_agent(
         # continuation's origin marker is stale (its items are now
         # superseded) and must not tag this run's enqueues.
         _drop_continuation_origin(conversation_id)
+        # #1475 review round (chain bound): a NEW USER run ends the
+        # conversation's recovery chain - the user took over; the next
+        # fold-committed settle starts a fresh chain.
+        _overflow_resume_chain_reset(conversation_id)
     else:
         # #1421 review: the generation-keyed Stop hold protects the
         # STOPPED run's finalization window - a queued notice must stay
@@ -6069,6 +6137,10 @@ async def _run_agent_claimed(
     # budget - a 4-step turn could fold 12 times); the step counter and
     # the escalation state are per-step and stay inside.
     _reactive_folds_this_turn = 0
+    # #1471: the fold-committed overflow auto-resume fires at most once
+    # per turn (a resume that overflows and settles again must not fire
+    # a second continuation - the bound is the turn, not the settle).
+    _overflow_resume_fired = False
 
     state: dict = {}
     try:
@@ -6324,11 +6396,33 @@ async def _run_agent_claimed(
             # the queued_autosend hand-off so the queued message still
             # fires without waiting for another run.
             async def _settle_overflow_error(
-                db_note: str, user_message: str
+                db_note: str, user_message: str,
+                *, resume_after_fold: bool = False,
+                resume_db_note: str = "",
             ) -> AsyncIterator[str]:
                 """Persist the note best-effort, yield the error event +
                 the queued-message hand-off. Non-recoverable overflow
-                exits inside the step loop."""
+                exits inside the step loop.
+
+                #1471: ``resume_after_fold`` marks the settle where the
+                fold COMMITTED (summary + watermark persisted) but the
+                in-session prompt could not be rebuilt: the database
+                state is already better than at turn start, and a NEW
+                run replays the folded history and succeeds. Instead of
+                waiting for a human to click Resume turn, fire one
+                server-side continuation (bounded across the whole
+                recovery CHAIN: one hold per run, one hop per item) so
+                the work continues on its own - scheduled agents and
+                unattended chats included.
+
+                ``resume_db_note`` (review #1475) is the PERSISTED
+                transcript note for the fold-committed settle. The
+                terminal ``db_note`` must say the turn stopped (it does
+                on the wire), but when a resume is actually HELD the
+                persisted row must not claim the turn stays stopped -
+                it carries the visible "context overflow - resuming"
+                notice instead (issue #1471 acceptance: the transcript
+                shows why a new turn appeared)."""
                 try:
                     await add_message(conversation_id, "system", db_note)
                 except Exception as e:  # noqa: BLE001 - error survives
@@ -6362,6 +6456,200 @@ async def _run_agent_claimed(
                             "type": "queued_autosend",
                             "items": remaining,
                         })
+                # #1471: the fold-committed auto-resume. The bound covers
+                # the whole recovery CHAIN (review #1475): ONE hold per
+                # run (the flag) and ONE hop per item (the resume_hops
+                # counter rides the held item). The resume rides the
+                # held-notices mechanism (_pending_notices): run_agent's
+                # finally flushes it AFTER the claim release, so the
+                # continuation never sees the ending run as busy. The
+                # resume text is the session's own last user message -
+                # the run replays from the database (folded) and
+                # continues the work.
+                nonlocal _overflow_resume_fired
+                # Stop discipline (#1421): never auto-fire behind a hard
+                # Stop hold - the durable form of "the user stopped" (the
+                # hold survives even when cancel_ev is already clear at
+                # settle time). A user Stop is terminal for the resume.
+                from backend.agent import detached as _detached
+                if (
+                    resume_after_fold
+                    and not cancel_ev.is_set()
+                    and not hold_after_stop(
+                        conversation_id,
+                        _detached._generation_of(conversation_id),
+                    )
+                    and not _overflow_resume_fired
+                ):
+                    _overflow_resume_fired = True
+                    try:
+                        _resume_text = await get_last_user_message(
+                            conversation_id
+                        )
+                        # #1475 review round (Stop-after-await): the DB
+                        # lookup above awaits; a Stop landing DURING it
+                        # set cancel_ev (or stamped the hard-Stop hold)
+                        # after the guard above ran. Recheck BOTH live
+                        # signals before holding - a user Stop is
+                        # terminal for the resume even when it lands in
+                        # this window.
+                        if _resume_text and (
+                            cancel_ev.is_set()
+                            or hold_after_stop(
+                                conversation_id,
+                                _detached._generation_of(conversation_id),
+                            )
+                        ):
+                            _resume_text = None
+                            log.info(
+                                "overflow auto-resume (#1471): conv %s - "
+                                "Stop landed during the resume lookup; "
+                                "no continuation held",
+                                conversation_id,
+                            )
+                        if _resume_text:
+                            # The claim-race rule (same as the run-end
+                            # hand-off, #1133 review): the OWNING run
+                            # still HOLDS its claim at settle time, so a
+                            # direct deliver_notices fire would see the
+                            # ending run as busy, re-queue the item and
+                            # strand it (no rescue watches an unstamped
+                            # item). The resume rides the SAME held-
+                            # notices mechanism instead: run_agent's
+                            # finally flushes it AFTER the claim release,
+                            # so the continuation never sees busy.
+                            # #1475 review round (generation stamp): the
+                            # item carries the generation it was made
+                            # under, so a newer USER run (the only runs
+                            # that advance the generation - continuations
+                            # keep it under the #1421 exemption) makes the
+                            # pending recovery ineligible instead of
+                            # landing later as ordinary user text. The
+                            # delivery side exempts the fire's OWN
+                            # generation (origin, the same shape the
+                            # queue items carry).
+                            _resume_gen = _detached._generation_of(
+                                conversation_id)
+                            # The origin exempts the fire's OWN delivery
+                            # from the generation filter (the #1421
+                            # exemption keeps continuations on the same
+                            # generation): a CONTINUATION run (scheduled /
+                            # notification / wake -- the claimed body
+                            # knows it as ``continuation`` or
+                            # ``scheduled``) stamps the generation IT
+                            # claimed under, so its held recovery
+                            # survives to its own fire. A plain
+                            # interactive run stamps no origin - a newer
+                            # user run's delivery drops it as stale.
+                            _resume_origin = (
+                                _resume_gen
+                                if (continuation or scheduled) else None)
+                            # #1475 review round (chain bound): ONE hop
+                            # per recovery chain. The registry count is
+                            # bumped at the hold and survives the flush's
+                            # pop: a settle whose chain already ran a hop
+                            # is the chain's SECOND settle (the resume
+                            # ran, overflowed again, settled here) and
+                            # past the bound it settles terminal instead
+                            # of holding - the issue's acceptance: no
+                            # loop, no unbounded retries.
+                            _resume_hops = (
+                                _overflow_resume_chain.get(
+                                    conversation_id, 0) + 1)
+                            if _resume_hops > _OVERFLOW_RESUME_CHAIN_BOUND:
+                                _resume_text = None
+                                log.info(
+                                    "overflow auto-resume (#1471): conv "
+                                    "%s - chain bound (%s) reached; the "
+                                    "resume settles terminal",
+                                    conversation_id,
+                                    _OVERFLOW_RESUME_CHAIN_BOUND,
+                                )
+                            else:
+                                _overflow_resume_chain[conversation_id] = (
+                                    _resume_hops)
+                            if _resume_text:
+                                _held_item = {
+                                    "text": _resume_text,
+                                    "unattended_stamp": bool(scheduled),
+                                    "resume_after_fold": True,
+                                    "run_generation": _resume_gen,
+                                    "origin": _resume_origin,
+                                    "resume_hops": _resume_hops,
+                                }
+                                _pending_notices.setdefault(
+                                    conversation_id, [],
+                                ).append(_held_item)
+                                # #1471 acceptance: the visible transcript
+                                # notice, persisted ONLY now that the hold
+                                # succeeded - the row never promises a
+                                # resume that was not queued.
+                                if resume_db_note:
+                                    try:
+                                        await add_message(
+                                            conversation_id, "system",
+                                            resume_db_note,
+                                        )
+                                    except Exception as e:  # noqa: BLE001
+                                        log.warning(
+                                            "overflow_resume_notice_failed "
+                                            "conv=%s: %s",
+                                            conversation_id, e,
+                                        )
+                                # #1475 review round (Stop after the hold):
+                                # the notice write above awaits; a Stop
+                                # landing in THAT window set cancel_ev (or
+                                # stamped the hard-Stop hold) after the item
+                                # was appended - and the claim-release flush
+                                # never rechecks, so the held item would
+                                # fire behind the user's back. Drop it
+                                # (by identity): a user Stop is terminal
+                                # for the resume even when it lands here.
+                                if (
+                                    cancel_ev.is_set()
+                                    or hold_after_stop(
+                                        conversation_id,
+                                        _detached._generation_of(
+                                            conversation_id),
+                                    )
+                                ):
+                                    _held = _pending_notices.get(
+                                        conversation_id) or []
+                                    for _i, _it in enumerate(_held):
+                                        if _it is _held_item:
+                                            del _held[_i]
+                                            break
+                                    log.info(
+                                        "overflow auto-resume (#1471): conv "
+                                        "%s - Stop landed during the notice "
+                                        "write; the held continuation was "
+                                        "dropped",
+                                        conversation_id,
+                                    )
+                            # The bound's per-run half: this run never
+                            # holds a second resume (a second settle in
+                            # the SAME run - the resume that overflows
+                            # and settles again - hits _overflow_resume_
+                            # fired above).
+                            _overflow_resume_fired = True
+                            log.info(
+                                "overflow auto-resume (#1471): conv %s - "
+                                "fold committed, continuation held for "
+                                "the claim-release flush (hop %s)",
+                                conversation_id, _resume_hops,
+                            )
+                        else:
+                            log.warning(
+                                "overflow auto-resume (#1471): conv %s - "
+                                "no user message to resume from",
+                                conversation_id,
+                            )
+                    except Exception:  # noqa: BLE001 - the settle survives
+                        log.exception(
+                            "overflow auto-resume (#1471): conv %s - fire "
+                            "failed; the turn settles as stopped",
+                            conversation_id,
+                        )
 
             # The retry must wrap the whole stream consumption, not just the
             # chat() call: with stream=True the HTTP request only fires when
@@ -6974,6 +7262,8 @@ async def _run_agent_claimed(
                                 # NEVER resend the rejected prompt (it is
                                 # byte-identical) and never claim a folded
                                 # retry. Stop with the accurate state.
+                                # #1471: the resume IS the retry - fire it
+                                # server-side, once.
                                 async for _ev in _settle_overflow_error(
                                     "turn stopped: the request exceeds the "
                                     "model's context window; the escalation "
@@ -6982,8 +7272,13 @@ async def _run_agent_claimed(
                                     "The request exceeds the model's context "
                                     "window and the folded history could not "
                                     "be reloaded into this session. The turn "
-                                    "was stopped - a new message retries "
-                                    "with the folded history.",
+                                    "was stopped - resuming with the folded "
+                                    "history.",
+                                    resume_after_fold=True,
+                                    resume_db_note=(
+                                        "context overflow - resuming with "
+                                        "the folded history"
+                                    ),
                                 ):
                                     yield _ev
                                 return
@@ -7065,7 +7360,8 @@ async def _run_agent_claimed(
                             # byte-identical rejected prompt while the note
                             # claims a folded retry. Stop with the accurate
                             # state; a new message replays from the database
-                            # (folded).
+                            # (folded). #1471: the resume IS that new
+                            # message - fire it server-side, once.
                             async for _ev in _settle_overflow_error(
                                 "turn stopped: the request exceeds the "
                                 "model's context window; the fold committed "
@@ -7074,8 +7370,13 @@ async def _run_agent_claimed(
                                 "The request exceeds the model's context "
                                 "window and the folded history could not be "
                                 "reloaded into this session. The turn was "
-                                "stopped - a new message retries with the "
-                                "folded history.",
+                                "stopped - resuming with the folded "
+                                "history.",
+                                resume_after_fold=True,
+                                resume_db_note=(
+                                    "context overflow - resuming with "
+                                    "the folded history"
+                                ),
                             ):
                                 yield _ev
                             return
@@ -7243,6 +7544,8 @@ async def _run_agent_claimed(
                             # the prompt could not be rebuilt - never resend
                             # the rejected prompt, never claim a folded
                             # retry. Stop with the accurate state.
+                            # #1471: the resume IS the retry - fire it
+                            # server-side, once.
                             async for _ev in _settle_overflow_error(
                                 "turn stopped: the request exceeds the "
                                 "model's context window; the escalation "
@@ -7251,8 +7554,13 @@ async def _run_agent_claimed(
                                 "The request exceeds the model's context "
                                 "window and the folded history could not be "
                                 "reloaded into this session. The turn was "
-                                "stopped - a new message retries with the "
-                                "folded history.",
+                                "stopped - resuming with the folded "
+                                "history.",
+                                resume_after_fold=True,
+                                resume_db_note=(
+                                    "context overflow - resuming with "
+                                    "the folded history"
+                                ),
                             ):
                                 yield _ev
                             return

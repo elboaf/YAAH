@@ -204,6 +204,16 @@ def _requeue_items(conversation_id: int, items: list[dict]) -> None:
             # (busy drain, claim race, failed fire) lands the SAME labeled
             # row instead of plain user text.
             peer_note=item.get("peer_note"),
+            # #1475: same discipline for the fold-committed recovery
+            # route -- a re-queued recovery keeps its stamp, so the next
+            # consumer fires it through the recovery path (persist_user=
+            # False) instead of persisting the resume text as a new user
+            # row.
+            resume_after_fold=bool(item.get("resume_after_fold")),
+            # The chain hop count rides the re-queue too, so a recovery
+            # that hops through a claim race still carries its chain's
+            # count for the settle's bound check.
+            resume_hops=item.get("resume_hops"),
             # PR #1135 review: keep the queue id (only for real ints --
             # synthesized hand-off items may lack it or carry sentinels;
             # enqueue_message falls back to a fresh id then).
@@ -495,7 +505,16 @@ async def _followup_turn(conversation_id: int, items: list[dict], *,
     current_gen = _generation_of(conversation_id)
     items = [it for it in items
              if it.get("run_generation") is None
-             or it["run_generation"] == current_gen]
+             or it["run_generation"] == current_gen
+             # #1475 review round (the fire's own delivery): a stamped
+             # item carrying the fire's OWN origin passes even when the
+             # generation moved on -- the #1421 exemption keeps
+             # continuations on the same generation, so the recovery the
+             # fire itself holds would otherwise be dropped by its own
+             # stamp. A superseded run's item (no origin, or an origin
+             # from another generation) still fails the filters above.
+             or (it.get("origin") is not None
+                 and int(it["origin"]) == int(current_gen))]
     # #1441: an unattended fire never persists ANOTHER unattended run's
     # notice as its model input. The boundary drain applies the same
     # filter; this is the fire-side twin (the notice's own fire path),
@@ -503,20 +522,58 @@ async def _followup_turn(conversation_id: int, items: list[dict], *,
     # scheduled fire either. The unattended notices are RE-QUEUED (stamp
     # kept) for the next interactive/wake consumer -- they must not
     # vanish; the user is owed the completion.
+    # #1475 review round (the scheduled fire's OWN recovery): a
+    # fold-committed resume stamped unattended IS this fire's
+    # continuation -- re-queueing it stranded the scheduled agent's own
+    # recovery (the item has no queue id, so no rescue arms; a later
+    # scheduled fire then refuses it forever). The recovery route rides
+    # the flush's own delivery instead: it fires NOW (below) and a
+    # LATER scheduled fire never sees the item again.
     if scheduled:
-        kept = [it for it in items if not it.get("unattended_stamp")]
-        dropped = [it for it in items if it.get("unattended_stamp")]
+        kept = [it for it in items
+                if not it.get("unattended_stamp")
+                or it.get("resume_after_fold")]
+        dropped = [it for it in items if it not in kept]
         if dropped:
             _requeue_items(conversation_id, dropped)
         items = kept
     if not items:
         return
+    # #1475 review round (the recovery route): a fold-committed resume
+    # replays the FOLDED history from the database -- the request row is
+    # already stored, so persisting the resume text AGAIN would duplicate
+    # the user row, and on an escalation fold (which watermarks EVERY row
+    # above the prior watermark) the duplicate would sit above the
+    # watermark and restore the oversized request into the replay. The
+    # recovery fires with persist_user=False; every other hand-off item
+    # keeps the normal persistence path. A batch mixing recovery and
+    # ordinary items splits: recovery fires alone, the rest ride their
+    # own follow-up.
+    _recovery = [it for it in items if it.get("resume_after_fold")]
+    _rest = [it for it in items if not it.get("resume_after_fold")]
+    _resume_persist = False
+    if _recovery:
+        if _rest:
+            await _followup_turn(
+                conversation_id, _rest,
+                workspace=workspace, model=model, effort=effort,
+                subagent_scope=subagent_scope,
+                user_meta=user_meta, scheduled=scheduled,
+            )
+        items = _recovery
+        _resume_persist = True
     # Claim race: the user (or another continuation) claimed the
     # conversation in the gap. Queue the items -- the running turn's
     # next boundary drains them through the normal path.
     if loop_mod.agent_is_running(conversation_id):
         _requeue_items(conversation_id, items)
         return
+    # #1475 review round (chain bound, fire side): the recovery hop is
+    # spent when the fire STARTS the continuation - the settle's chain
+    # count derives from the LIVE held items, and this fire consumed
+    # them. Nothing extra to record: the item leaves _pending_notices
+    # at the flush, so the next settle in the SAME conversation reads a
+    # fresh chain (the bound is per chain, not per conversation).
 
     text = "\n\n".join(str(item.get("text") or "") for item in items)
     images: list = []
@@ -606,6 +663,13 @@ async def _followup_turn(conversation_id: int, items: list[dict], *,
                 # scheduled fire's notice delivery, its own drain keeps
                 # the unattended-notice filter (scheduled=True).
                 scheduled=scheduled,
+                # #1475 review round: a fold-committed recovery replays
+                # the FOLDED history from the database -- the request row
+                # is already stored, so persisting the resume text again
+                # would duplicate the user row (and on an escalation
+                # fold, above the watermark, could recreate the oversized
+                # prompt). Ordinary notices keep the normal persist.
+                persist_user=not _resume_persist,
             ):
                 accepted = True
                 # Remote edit lease refusal (review #1112 round 5): the
