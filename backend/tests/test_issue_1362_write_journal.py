@@ -211,6 +211,22 @@ async def test_null_writer_row_never_witnesses(tmp_path):
     assert "witness" not in r
 
 
+@pytest.mark.asyncio
+async def test_null_current_writer_never_witnesses(tmp_path):
+    # Review round: the guard must cover BOTH directions - a NULL
+    # CURRENT writer (a direct call outside any run) is not a different
+    # conversation, so it gets no witness line even when the prior row
+    # carries a real conversation id.
+    ws = _repo(tmp_path)
+    cid_a, _cid_b = await _two_conversations()
+    r1 = await tools_mod.write_file(ws, "w.txt", "A\n", conversation_id=cid_a)
+    assert "error" not in r1
+    (tmp_path / "repo" / "w.txt").write_text("stale\n", encoding="utf-8")
+    r2 = await tools_mod.write_file(ws, "w.txt", "B\n", conversation_id=None)
+    assert "error" not in r2
+    assert "witness" not in r2
+
+
 # ---- AC3: the marker's live-writer signal
 
 

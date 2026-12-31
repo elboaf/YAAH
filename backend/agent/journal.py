@@ -65,20 +65,42 @@ def _sha256_bytes(data: bytes | None) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-async def _content_hash(path: Path) -> str:
-    """Post-write content hash, reusing the tree's read primitive.
+def _hash_file(path: Path) -> str:
+    """Chunked content hash - the worker-thread half of _content_hash.
 
-    A missing/unreadable path (a delete, or a vanished file) hashes to
-    the empty string - the record still exists, it just carries no
-    content hash.
-
-    The read+hash runs in a worker thread (asyncio.to_thread): the
-    journal must never block the event loop on a large file's bytes -
-    the same shape file_changes.py uses for its snapshot reads.
+    Bounded buffers (1 MiB): a move_file on a large binary must not
+    allocate the whole file in one bytes object, and the read itself
+    must never run on the event loop. Missing-file and symlink behavior
+    matches file_changes._read_path exactly (a missing/unreadable path
+    hashes to the empty string; a symlink hashes its link target).
     """
-    from backend.agent.file_changes import _read_path
+    import os
 
-    return await asyncio.to_thread(_sha256_bytes, _read_path(path))
+    h = hashlib.sha256()
+    try:
+        if path.is_symlink():
+            h.update(os.fsencode(os.readlink(path)))
+        else:
+            with open(path, "rb") as f:
+                while True:
+                    chunk = f.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+    except OSError:
+        return ""
+    return h.hexdigest()
+
+
+async def _content_hash(path: Path) -> str:
+    """Post-write content hash, read+hash fully off the event loop.
+
+    The WHOLE read+hash runs in a worker thread (asyncio.to_thread):
+    a review round caught the earlier shape evaluating _read_path on
+    the loop and only threading the hash - the whole-file read still
+    blocked the loop. _hash_file keeps the read chunked and bounded.
+    """
+    return await asyncio.to_thread(_hash_file, path)
 
 
 def _ws_root(workspace: str) -> Path:
@@ -281,7 +303,12 @@ async def begin_witness(
             # identified a different conversation - the record_write
             # contract says a NULL writer never witnesses.
             return None
-        if conversation_id is not None and prior == int(conversation_id):
+        if conversation_id is None:
+            # A NULL CURRENT writer (a direct call outside any run) is
+            # not a different conversation either: a witness line is a
+            # signal to a run, and a direct call has no run to signal.
+            return None
+        if prior == int(conversation_id):
             return None  # same conversation re-editing: always silent
         if not _within_lookback(str(entry.get("written_at") or "")):
             return None
