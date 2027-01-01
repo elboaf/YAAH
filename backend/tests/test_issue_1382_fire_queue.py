@@ -90,15 +90,21 @@ async def test_busy_slot_queues_and_idle_drain_runs_with_chip(monkeypatch):
         assert len(pending) == 1, "a busy slot must append one queue row"
         assert pending[0]["source"] == "scheduled"
         assert pending[0]["state"] == "pending"
-        # The agent goes idle: the next tick drains the row.
+        # The agent goes idle: the next tick drains the row. The drain
+        # runs inside _tick, which fires EVERY due agent and drains EVERY
+        # pending row in the shared suite DB - a foreign test's leaked
+        # stale-due agent can land in `ran` before this test's own run.
+        # Assert on this test's OWN row only (cid == conv), never ran[0].
         loop._running_convs.discard(conv)
         await sched._tick()
-        assert await wait_until(lambda: len(ran) >= 1), "drain must start the run"
+        assert await wait_until(
+            lambda: any(r[0] == conv for r in ran)
+        ), "drain must start this agent's run"
         await drain_pending()
-        assert ran[0][0] == conv
-        assert ran[0][1].startswith("summarize commits")
+        mine = next(r for r in ran if r[0] == conv)
+        assert mine[1].startswith("summarize commits")
         # The transcript chip is labeled with the fire slot (#1382 AC 9).
-        meta = ran[0][2] or {}
+        meta = mine[2] or {}
         assert meta.get("agent_prompt") is True
         assert meta.get("fire_label"), "a drained fire's chip carries its slot label"
     finally:
@@ -316,7 +322,9 @@ async def test_backlog_newest_drains_older_superseded(monkeypatch):
     monkeypatch.setattr(loop, "run_agent", fake_run)
     await sched._tick()
     await drain_pending()
-    assert await wait_until(lambda: len(ran) >= 1), "the newest fire must drain"
+    # The drain runs inside _tick (shared suite DB): wait for THIS
+    # agent's own drain, never a foreign test's leaked run.
+    assert await wait_until(lambda: conv in ran), "the newest fire must drain"
     from backend.db.database import open_db
 
     async with open_db() as db:
