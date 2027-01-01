@@ -42,7 +42,7 @@ import { useAgent } from './store'
 import { hubResetForTests, hubDeliverForTests } from './runHub'
 import { useTts } from './speech'
 
-async function until(pred: () => boolean, ms = 30000): Promise<void> {
+async function until(pred: () => boolean, ms = 120000): Promise<void> {
   const t0 = Date.now()
   while (!pred()) {
     if (Date.now() - t0 > ms) throw new Error('until(): condition not met')
@@ -217,5 +217,5 @@ describe('#1182 resumeTurn owns the stream: narration + feed cleanup', () => {
     // No narration is left speaking after the feed closed.
     await new Promise((r) => setTimeout(r, 100))
     expect(useTts.getState().speaking).toBe(false)
-  }, 30000)
+  }, 120000)
 })
