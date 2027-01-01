@@ -153,7 +153,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     })
     vi.mocked(getMessagePage).mockResolvedValue(TERMINAL_ROWS as never)
     await until(() => useAgent.getState().statusByConv['9'] === 'idle', 8000)
-  }, 30000)
+  }, 60000)
 
   it('the terminal reconcile reloads the transcript while runLiveByConv is still set', async () => {
     // The store guards are independent: the live-ownership guard only

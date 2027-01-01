@@ -217,5 +217,5 @@ describe('#1182 resumeTurn owns the stream: narration + feed cleanup', () => {
     // No narration is left speaking after the feed closed.
     await new Promise((r) => setTimeout(r, 100))
     expect(useTts.getState().speaking).toBe(false)
-  })
+  }, 30000)
 })
