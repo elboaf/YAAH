@@ -6255,6 +6255,16 @@ async def _run_agent_claimed(
         # head without the shelf. Either way the CURRENT shelf rides the
         # tail message below, so every frozen turn still gets it.
         _shelf_in_head = "# Persistent memory" in (frozen_prompt or "")
+        # Review round: the heal is tail-only. The head stays FROZEN
+        # (frozen_turn stays True): rebuilding it this turn would refreeze
+        # the CURRENT shelf into the head bytes, and a changed selection
+        # would heal-and-refreeze every later turn - the shelf riding
+        # BOTH the head and the tail. Instead the stale bytes are cleared
+        # from the row so the NEXT turn freezes clean, and THIS turn's
+        # head replays the stale bytes with the CURRENT shelf riding the
+        # tail (one stale replay is the price of never mutating the
+        # frozen head). The frozen branch below is skipped: frozen_turn
+        # never flips, so the head path cannot re-append the shelf.
         if frozen_prompt and _shelf_in_head:
             try:
                 await update_conversation(
@@ -6265,25 +6275,6 @@ async def _run_agent_claimed(
                 )
             except Exception as e:  # noqa: BLE001 - healing must not break
                 log.warning("frozen_shelf_heal_failed: %s", e)
-            frozen_prompt = None
-            frozen_turn = False
-            # This turn rebuilds the head fresh (the else path below is
-            # skipped once frozen_turn flipped): rebuild it from the same
-            # base the turn-start read used, so the freeze-write at the
-            # bottom captures clean shelf-free bytes.
-            system_prompt = (
-                _override_prompt
-                or _default_system_prompt(workspace, scheduled=scheduled)
-            )
-        try:
-            _frozen_shelf_tail = await _shelf_block(
-                conversation_id, workspace, turn_user_text or "",
-                scheduled=scheduled,
-                model_override=model_override,
-                effort_override=effort_override,
-            )
-        except Exception:  # noqa: BLE001 - the shelf never breaks a turn
-            _frozen_shelf_tail = ""
         # Self-heal for rows frozen by the pre-guard bug: an invoked-skill
         # turn could persist its "# Invoked skills" block permanently into
         # the head (reached via the frozen-replay freeze-write). Those bytes
@@ -6305,6 +6296,21 @@ async def _run_agent_claimed(
                 conv.get("system_prompt_override")
                 or _default_system_prompt(workspace, scheduled=scheduled)
             )
+
+    # #1383 review round: the shelf rides the TAIL on EVERY turn
+    # (frozen replays and freeze turns alike): the head stays
+    # byte-stable and shelf-free, so a changed selection can never
+    # ride into the head bytes. Appended after history at the tail
+    # slot below.
+    try:
+        _frozen_shelf_tail = await _shelf_block(
+            conversation_id, workspace, turn_user_text or "",
+            scheduled=scheduled,
+            model_override=model_override,
+            effort_override=effort_override,
+        )
+    except Exception:  # noqa: BLE001 - the shelf never breaks a turn
+        _frozen_shelf_tail = ""
 
     # Explicitly invoked skills (/s name or a chip): their instruction
     # bodies are appended to the system prompt for THIS turn only — never
@@ -6351,23 +6357,6 @@ async def _run_agent_claimed(
         notes = await _agents_notes_async(workspace)
         if notes:
             system_prompt = f"{system_prompt}\n\n---\n\n{notes}"
-
-        # Persistent per-project memory: the saved-memory index travels with
-        # the workspace across conversations, so read it fresh each turn too.
-        # #1383: shelf-aware - the conversation's cached relevance selection
-        # renders a two-tier block when one exists; any failure falls back
-        # to the full index (_shelf_block never raises). The selector's
-        # task input: the conversation's opening user message for
-        # interactive turns, the fire prompt for a scheduled fire (the
-        # fire's user_text IS its prompt - _shelf_block resolves both).
-        memory_notes = await _shelf_block(
-            conversation_id, workspace, turn_user_text or "",
-            scheduled=scheduled,
-            model_override=model_override,
-            effort_override=effort_override,
-        )
-        if memory_notes:
-            system_prompt = f"{system_prompt}\n\n---\n\n{memory_notes}"
 
         # Plan mode tells the model what it cannot do, so it plans instead of
         # hitting blocked-tool errors all turn.
