@@ -893,6 +893,165 @@ async def _agents_notes_async(workspace: str) -> str:
     return _agents_notes(workspace)
 
 
+# ---- #1383: the memory shelf ------------------------------------------------
+# A render-time relevance selection between the memory store and the prompt.
+# The selector call, cache, and two-tier render live in memory_shelf.py; the
+# helpers below are the loop's wiring: the conversation's cached selection,
+# the refresh rule (one selector call at most once per 10 new user messages,
+# never mid-run), and the render seam the injection site calls.
+
+_SHELF_RENDER_CACHE: dict = {}
+
+
+def _shelf_render(workspace: str, state: dict | None) -> str:
+    """The memory block for this turn: the cached shelf's two-tier render,
+    or today's full-index render when no selection is cached (or the
+    selector failed). Never raises - the prompt block must never fail to
+    build (the same never-raises contract index_for_prompt follows)."""
+    from backend.agent import memory_shelf
+
+    try:
+        # The enabled-gated seam: _memory_notes suppresses the block
+        # entirely when memory.enabled is off (ADR-0037 / #169), and the
+        # test suite monkeypatches it - the shelf rides the same seam.
+        full = _memory_notes(workspace)
+    except Exception:  # noqa: BLE001
+        return ""
+    lines = memory_shelf.parse_index_lines(full)
+    selections = (state or {}).get("selections") or []
+    if not selections:
+        return full
+    # The tier-2 line's trimmed count is a property of the store's render
+    # size, not the conversation: cache it per (workspace, entry count).
+    key = (workspace, len(lines))
+    trimmed = _SHELF_RENDER_CACHE.get(key)
+    if trimmed is None:
+        try:
+            trimmed = memory_shelf.trimmed_count(workspace)
+        except Exception:  # noqa: BLE001
+            trimmed = 0
+        _SHELF_RENDER_CACHE[key] = trimmed
+    return memory_shelf.render_shelf(full, lines, selections, trimmed)
+
+
+async def _shelf_selection_now(conversation_id: int) -> list | None:
+    """The parent conversation's CURRENT cached shelf selection for a
+    spawn: the selection list when a shelf is cached, else None (the sub
+    renders the full index - today's behavior). Re-read at the spawn site:
+    this turn's refresh may have landed after the turn-start row read.
+    Never raises."""
+    from backend.agent import memory_shelf
+    from backend.db import database
+
+    try:
+        conv = await database.get_conversation(conversation_id)
+        state = memory_shelf.cache_state(conv)
+    except Exception:  # noqa: BLE001
+        return None
+    if not state:
+        return None
+    return state.get("selections") or None
+
+
+async def _shelf_opening_text(conversation_id: int) -> str:
+    """The conversation's opening user message - the selector's task
+    input for interactive turns (#1383: "the conversation's first user
+    message (or the fire prompt)"). Falls back to the current turn's text
+    when the row is gone (a fresh conversation's first turn). Empty on
+    any read failure."""
+    from backend.db import database
+
+    try:
+        async with database.open_db() as db:
+            cur = await db.execute(
+                "SELECT content FROM messages"
+                " WHERE conversation_id = ? AND role = 'user'"
+                " ORDER BY id ASC LIMIT 1",
+                (conversation_id,),
+            )
+            row = await cur.fetchone()
+            return str(row[0] or "") if row else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+async def _shelf_user_turns(conversation_id: int) -> int:
+    """The conversation's persisted user-message count - the refresh
+    rule's turn clock. 0 on any read failure (the caller treats that as
+    "refresh due", the safe direction: one selector call, never a loop)."""
+    from backend.db import database
+
+    try:
+        async with database.open_db() as db:
+            cur = await db.execute(
+                "SELECT COUNT(*) FROM messages"
+                " WHERE conversation_id = ? AND role = 'user'",
+                (conversation_id,),
+            )
+            row = await cur.fetchone()
+            return int(row[0] or 0)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+async def _shelf_block(
+    conversation_id: int,
+    workspace: str,
+    task_text: str,
+    *,
+    scheduled: bool = False,
+) -> str:
+    """The persistent-memory block for one turn, shelf-aware.
+
+    Refresh rule (settled in #1383): the selector runs at most once per
+    SHELF_REFRESH_TURNS new user messages, evaluated at the turn boundary
+    only - never mid-run. The selector's task input is the conversation's
+    opening user message for interactive turns, the fire prompt for a
+    scheduled fire (`task_text` - a scheduled fire's user_text IS its
+    prompt). Any selector failure falls back to today's full-index render,
+    and the render itself never raises. Best-effort end to end: a DB
+    failure in the cache path degrades to the full index, never a broken
+    turn."""
+    from backend.agent import memory_shelf
+    from backend.db import database
+
+    state = None
+    try:
+        conv = await database.get_conversation(conversation_id)
+        state = memory_shelf.cache_state(conv)
+    except Exception:  # noqa: BLE001
+        state = None
+    try:
+        turns = await _shelf_user_turns(conversation_id)
+    except Exception:  # noqa: BLE001
+        turns = 0
+    if memory_shelf.should_refresh(state, turns):
+        # The selector's task input: the fire prompt for a scheduled fire,
+        # the conversation's opening user message for interactive turns.
+        opening = (
+            task_text if scheduled
+            else (await _shelf_opening_text(conversation_id) or task_text or "")
+        )
+        fresh = None
+        try:
+            fresh = await memory_shelf.refresh(
+                conversation_id, workspace, opening,
+                refreshed_turns=turns,
+            )
+        except Exception:  # noqa: BLE001
+            fresh = None
+        if fresh is not None:
+            state = fresh
+        else:
+            # Selector failed / small store / no provider: keep the old
+            # cache (if any) and render what it says - full index when
+            # nothing is cached. The fallback IS the retry policy: no
+            # retry storm, the next turn boundary re-evaluates.
+            pass
+    return _shelf_render(workspace, state)
+
+
+
 def _memory_notes(workspace: str) -> str:
     """Persistent-memory block: the project's MEMORY.md index plus the
     save/read/delete guidance. Empty for a fresh project (no memories
@@ -6117,7 +6276,16 @@ async def _run_agent_claimed(
 
         # Persistent per-project memory: the saved-memory index travels with
         # the workspace across conversations, so read it fresh each turn too.
-        memory_notes = _memory_notes(workspace)
+        # #1383: shelf-aware - the conversation's cached relevance selection
+        # renders a two-tier block when one exists; any failure falls back
+        # to the full index (_shelf_block never raises). The selector's
+        # task input: the conversation's opening user message for
+        # interactive turns, the fire prompt for a scheduled fire (the
+        # fire's user_text IS its prompt - _shelf_block resolves both).
+        memory_notes = await _shelf_block(
+            conversation_id, workspace, turn_user_text or "",
+            scheduled=scheduled,
+        )
         if memory_notes:
             system_prompt = f"{system_prompt}\n\n---\n\n{memory_notes}"
 
@@ -10197,6 +10365,14 @@ async def _run_agent_claimed(
                         # parent's ceiling does NOT silently include
                         # children (the child's spend still counts into
                         # the shared per-conversation token counter).
+                        # #1383: the parent's cached shelf selection and
+                        # task text - subs inherit the parent's shelf; a
+                        # spawn whose prompt differs gets one selector
+                        # call of its own.
+                        shelf_selection=await _shelf_selection_now(
+                            conversation_id
+                        ),
+                        parent_task_text=turn_user_text or "",
                     )
                 )
 

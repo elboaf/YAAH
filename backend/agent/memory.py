@@ -44,6 +44,18 @@ MAX_INDEX_CHARS = 25_000
 MANIFEST_FILE_LIMIT = 200
 MAX_SLUG_LEN = 80
 
+# The heading of the full-index memory block. #1383: the shelf reuses it
+# verbatim so slotcache's cut marker and both render shapes stay in sync.
+MEMORY_HEADING = (
+    "# Persistent memory (yours — for THIS project)\n\n"
+    "The full list of this project's saved memories, reloaded every turn "
+    "and across every conversation. This is authoritative context: read "
+    "it before you start a task, and consult it on every turn. A fact you "
+    "saved is knowledge you no longer have to re-derive — check it before "
+    "assuming you don't already know the answer.\n\n"
+)
+
+
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,%d}$" % (MAX_SLUG_LEN - 1))
 
 MEMORY_TEMPLATE = """# Persistent memory
@@ -438,12 +450,7 @@ def index_for_prompt(workspace: str | None) -> str:
     # the return text (longer intro, different footer spacing) so a body right
     # at the budget still overshot the cap by ~70 chars.
     heading = (
-        "# Persistent memory (yours — for THIS project)\n\n"
-        "The full list of this project's saved memories, reloaded every turn "
-        "and across every conversation. This is authoritative context: read "
-        "it before you start a task, and consult it on every turn. A fact you "
-        "saved is knowledge you no longer have to re-derive — check it before "
-        "assuming you don't already know the answer.\n\n"
+        MEMORY_HEADING +
         "Each line links a file you can read with the memory_read tool.\n\n"
     )
     footer = (
