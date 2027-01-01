@@ -260,6 +260,14 @@ def cache_state(conv: dict | None) -> dict | None:
         data.get("selections"), list
     ):
         return None
+    if "workspace" not in data:
+        # Review round: no stamp = legacy row (predates the stamp
+        # discipline) - never reusable for ANY workspace. Rejection here
+        # makes every consumer (turn boundary, sub-agent lane) reject it,
+        # and a missing stamp can never silently equal a moved-to-Default
+        # conversation's stamp (which refresh writes as an explicit
+        # False).
+        return None
     return data
 
 
@@ -381,7 +389,7 @@ async def refresh(
     refreshed_turns: int = 0,
     model: str = "",
     effort: str | None = "",
-    workspace_stamp: str | None = None,
+    workspace_stamp: str | None | bool = None,
 ) -> dict | None:
     """Run one selector call for the conversation and cache the answer on
     its record. `refreshed_turns` stamps the refresh clock (the persisted
@@ -401,10 +409,13 @@ async def refresh(
     if state is None:
         return None
     state["refreshed_turns"] = refreshed_turns
-    if workspace_stamp is not None:
+    if workspace_stamp is not None or workspace_stamp is False:
         # Review round: stamp the canonical workspace the selection was
         # made for - a conversation moved to another workspace must not
-        # reuse this selection.
+        # reuse this selection. The Default pseudo-workspace (NULL at
+        # rest) is stamped EXPLICITLY as False, so a cached state always
+        # carries the key and a legacy row (no stamp) can never compare
+        # equal to a moved-to-Default conversation's stamp.
         state["workspace"] = workspace_stamp
     try:
         await database.update_conversation(

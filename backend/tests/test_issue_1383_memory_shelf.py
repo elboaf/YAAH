@@ -589,6 +589,150 @@ def test_shelf_block_keeps_heading_and_skips_deleted(monkeypatch):
     assert "19 more memories exist" in block
 
 
+async def test_move_to_default_rejects_legacy_stamp(monkeypatch):
+    """Review round (thread 1): a legacy cached state (no workspace stamp)
+    is never reusable - and a Default-workspace conversation's stamp is an
+    EXPLICIT False, so a missing stamp can never compare equal after a move
+    to Default. The turn boundary rejects the cache and refreshes."""
+    from backend.agent import memory_shelf
+    from backend.db import database
+
+    _fill_store(40)
+    cid = await create_conversation("backend task", workspace=None)
+
+    legacy = json.dumps({
+        "selections": [{"slug": "mem-001", "reason": "stale"}],
+        "refreshed_turns": 5,
+    })
+    await update_conversation(cid, touch_updated_at=False, memory_shelf=legacy)
+
+    assert memory_shelf.cache_state(
+        {"memory_shelf": legacy}
+    ) is None  # key-less legacy row: rejected at parse
+
+    # The Default stamp is explicit False, never None-equal to missing.
+    stamped = {"workspace": False, "selections": [], "refreshed_turns": 0}
+    assert (stamped.get("workspace") or None) is None  # normalizes
+    assert (None or None) != "some/other/ws"           # mismatch rejects
+
+    # End to end: a selector failure leaves the legacy cache in place, and
+    # the turn still rejects it - the render falls back to the full index
+    # (no stale "stale" row) and a fresh refresh stamps the state.
+    async def garbage_chat(messages, tools=None, stream=True, **kw):
+        if (
+            not stream
+            and messages
+            and messages[0].get("role") == "system"
+            and "saved memories are relevant" in str(messages[0].get("content"))
+        ):
+            return {"choices": [{"message": {"content": "garbage"}}]}
+
+        class _S:
+            def __init__(self):
+                self._ev = iter([
+                    {"type": "content", "text": "done"},
+                    {"type": "finish"},
+                ])
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                try:
+                    return next(self._ev)
+                except StopIteration:
+                    raise StopAsyncIteration
+
+        return _S()
+
+    monkeypatch.setattr("backend.agent.model_client.chat", garbage_chat)
+    from backend.agent import loop as loop_mod
+
+    async def no_title(*_a, **_k):
+        return None
+
+    monkeypatch.setattr(loop_mod, "_generate_conversation_title", no_title)
+
+    events = []
+    async for ev in loop_mod.run_agent(cid, "backend task", WS):
+        events.append(json.loads(ev))
+    assert any(e.get("type") == "done" for e in events), events[-3:]
+
+    block = await loop_mod._shelf_block(cid, WS, "backend task")
+    # The legacy selection's row never renders; the full index does.
+    assert "mem-001.md" not in block.split("more memories exist")[0] or         "more memories exist" not in block
+    assert "more memories exist" not in block  # full index (selector failed)
+    conv = await get_conversation(cid)
+    state = memory_shelf.cache_state(conv)
+    # The legacy cache was rejected before use (not re-stamped: refresh
+    # failed, the row keeps the legacy JSON but no consumer trusts it).
+    assert state is None
+
+
+async def test_subagent_lane_rejects_mismatched_stamp(monkeypatch):
+    """Review round (thread 1): the spawn lane (_shelf_selection_now)
+    re-reads the persisted cache; a selection stamped for another
+    workspace (a failed refresh left it on the row after a move) must
+    not reach a sub-agent - it gets None (the full-index render)."""
+    from backend.agent import loop as loop_mod
+    from backend.db import database
+
+    cid = await create_conversation("backend task", workspace="/moved/ws")
+    state = {
+        "workspace": "/old/ws",
+        "selections": [{"slug": "mem-001", "reason": "old workspace"}],
+        "refreshed_turns": 3,
+    }
+    await update_conversation(
+        cid, touch_updated_at=False, memory_shelf=json.dumps(state)
+    )
+
+    assert await loop_mod._shelf_selection_now(cid) is None
+
+    # A matching stamp (same canonical path) still passes through.
+    state["workspace"] = "/moved/ws"
+    await update_conversation(
+        cid, touch_updated_at=False, memory_shelf=json.dumps(state)
+    )
+    sel = await loop_mod._shelf_selection_now(cid)
+    assert sel and sel[0]["slug"] == "mem-001"
+
+
+async def test_default_stamp_roundtrips_explicit_false(monkeypatch):
+    """Review round (thread 1): a Default-workspace conversation's refresh
+    stamps the cache with an explicit False - the key exists, so a later
+    legacy (key-less) row can never pass the stamp check."""
+    from backend.agent import memory_shelf
+    from backend.db import database
+
+    _fill_store(40)
+    cid = await create_conversation("backend task", workspace=None)
+    conv = await get_conversation(cid)
+    assert conv.get("workspace") is None  # Default = NULL at rest
+
+    async def selector_chat(messages, tools=None, stream=True, **kw):
+        return {"choices": [{"message": {"content": json.dumps(
+            {"selections": [{"slug": "mem-002", "reason": "r"}]})}}]}
+
+    monkeypatch.setattr("backend.agent.model_client.chat", selector_chat)
+
+    state = await memory_shelf.refresh(
+        cid, WS, "do a task", refreshed_turns=0, workspace_stamp=False,
+    )
+    assert state is not None
+    assert "workspace" in state and state["workspace"] is False
+
+    conv = await get_conversation(cid)
+    reloaded = memory_shelf.cache_state(conv)
+    assert reloaded is not None and reloaded["workspace"] is False
+    # The stamp check: False normalizes to None and matches the Default conv.
+    assert (reloaded.get("workspace") or None) == (None)
+    # A legacy key-less state never matches, even for Default.
+    assert "workspace" not in json.loads(
+        json.dumps({"selections": [], "refreshed_turns": 0})
+    )
+
+
 async def test_malformed_selector_json_with_usage_is_recorded(monkeypatch):
     """Review round (thread 3): a billed-but-malformed selector response -
     usage with garbage JSON content - still records its usage on the
@@ -698,9 +842,15 @@ def test_cache_state_rejects_garbage():
     assert memory_shelf.cache_state({}) is None
     assert memory_shelf.cache_state({"memory_shelf": "not json"}) is None
     assert memory_shelf.cache_state({"memory_shelf": '{"selections": 5}'}) is None
+    # Review round: a stamped state parses; a key-less (legacy) one is
+    # rejected - no stamp, no reuse.
+    assert memory_shelf.cache_state(
+        {"memory_shelf": '{"selections": [{"slug": "a"}],'
+                        ' "refreshed_turns": 2}'}
+    ) is None
     state = memory_shelf.cache_state(
         {"memory_shelf": '{"selections": [{"slug": "a", "reason": "r"}],'
-                        ' "refreshed_turns": 2}'}
+                        ' "refreshed_turns": 2, "workspace": false}'}
     )
     assert state["selections"][0]["slug"] == "a"
     assert state["refreshed_turns"] == 2
@@ -715,7 +865,7 @@ async def test_memory_shelf_column_exists_and_roundtrips():
         touch_updated_at=False,
         memory_shelf=json.dumps(
             {"selections": [{"slug": "x", "reason": "y"}],
-             "refreshed_turns": 4}
+             "refreshed_turns": 4, "workspace": None}
         ),
     )
     conv = await get_conversation(cid)

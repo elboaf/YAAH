@@ -946,9 +946,19 @@ async def _shelf_selection_now(conversation_id: int) -> list | None:
     try:
         conv = await database.get_conversation(conversation_id)
         state = memory_shelf.cache_state(conv)
+        raw_ws = (conv or {}).get("workspace")
     except Exception:  # noqa: BLE001
         return None
     if not state:
+        return None
+    # Review round: the spawn lane reads the SAME persisted cache the turn
+    # boundary consults - a refresh failure or cache-write failure can
+    # leave an old-workspace selection on the row. Validate the stamp
+    # here too (same normalization as _shelf_block): a stamp that
+    # disagrees with the conversation's canonical workspace never reaches
+    # a sub-agent (the sub renders the full index instead).
+    conv_ws = None if not raw_ws else str(raw_ws)
+    if (state.get("workspace") or None) != conv_ws:
         return None
     return state.get("selections") or None
 
@@ -1021,7 +1031,13 @@ async def _shelf_block(
     conv_ws = None
     try:
         conv = await database.get_conversation(conversation_id)
-        conv_ws = (conv or {}).get("workspace")
+        raw_ws = (conv or {}).get("workspace")
+        # Review round: the stamp is the canonical workspace identity -
+        # Default (NULL at rest) normalizes to None and is carried as an
+        # explicit False stamp (refresh writes it, cache_state rejects a
+        # key-less legacy row), so a move to/from Default can never
+        # compare equal to a missing stamp.
+        conv_ws = None if not raw_ws else str(raw_ws)
         state = memory_shelf.cache_state(conv)
     except Exception:  # noqa: BLE001
         state = None
@@ -1030,7 +1046,7 @@ async def _shelf_block(
     # API) must not reuse the old workspace's relevance reasons - a
     # mismatched stamp rejects the cache (refresh is due, and a failed
     # refresh renders the full index).
-    if state is not None and state.get("workspace") != conv_ws:
+    if state is not None and (state.get("workspace") or None) != conv_ws:
         state = None
     try:
         turns = await _shelf_user_turns(conversation_id)
@@ -1050,7 +1066,7 @@ async def _shelf_block(
                 refreshed_turns=turns,
                 model=model_override,
                 effort=effort_override,
-                workspace_stamp=conv_ws,
+                workspace_stamp=conv_ws if conv_ws else False,
             )
         except Exception:  # noqa: BLE001
             fresh = None
