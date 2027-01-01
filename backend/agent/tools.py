@@ -815,9 +815,9 @@ _SEND_NOTE_SCHEMA = {
             "the note. Target by the peer's NAME as list_peers shows it "
             "(a unique name resolves; an ambiguous or unknown name is "
             "refused with the candidate list), or by conversation id as "
-            "a precision fallback. Optional workspace: a RELATED "
-            "workspace of this one only (the link must exist in BOTH "
-            "directions); the note reaches an existing idle agent chat "
+            "a precision fallback. Optional workspace: ANY other real "
+            "workspace (the Default pseudo-workspace cannot be targeted); "
+            "the note reaches an existing idle agent chat "
             "there, or creates an ordinary chat when nothing fits. Cap: "
             "4,000 characters and 5 notes per minute per sender - a "
             "refusal is returned in the tool result; nothing queues "
@@ -841,8 +841,10 @@ _SEND_NOTE_SCHEMA = {
                 "workspace": {
                     "type": "string",
                     "description": (
-                        "Optional: a RELATED workspace to reach across "
-                        "into. Omit for the sender's own workspace."
+                        "Optional: another real workspace to reach "
+                        "across into (any workspace may note any "
+                        "workspace). Omit for the sender's own "
+                        "workspace."
                     ),
                 },
             },
@@ -1950,9 +1952,10 @@ async def move_file(workspace: str, src: str, dst: str) -> dict:
 # (detached.deliver_notices for an idle receiver) - v1 ships WITHOUT a
 # durable spine by design (the #1261 events table stays dead). Caps:
 # 4,000 characters per note, 5 notes per sender per minute (counted per
-# sender across ALL targets). Cross-workspace reach crosses the
-# related-workspaces gate ONLY, and only when the link exists in BOTH
-# directions (the owner's grill ruling 2026-12-30).
+# sender across ALL targets). #1473 (owner ruling): cross-workspace
+# reach has NO config prerequisite - any real (non-Default) sender
+# workspace may target any real workspace path (the related-workspaces
+# gate of 2026-12-30 is retired).
 PEER_NOTE_MAX_CHARS = 4000
 PEER_NOTE_BURST_MAX = 5
 PEER_NOTE_BURST_WINDOW_S = 60.0
@@ -2338,19 +2341,20 @@ async def send_note(
     Targeting is name-first (the owner's grill ruling): the target is the
     peer's NAME as list_peers shows it, resolved uniquely; a conversation
     id works as the precision fallback. An optional target workspace
-    crosses the related-workspaces gate (BOTH directions required) and
-    prefers an existing idle agent chat there, creating an ordinary chat
-    only when nothing fits.
+    reaches ANY other real workspace (#1473: the related-workspaces
+    gate is retired - any real sender workspace may target any real
+    workspace path) and prefers an existing idle agent chat there,
+    creating an ordinary chat only when nothing fits.
 
     Delivery: a running receiver gets one queue item carrying the note
     (drains at its next step boundary as a labeled peer-note row); an
     idle receiver gets the detached follow-up turn carrying the note.
-    Refusals (oversize, burst cap, unknown/ambiguous target, unlinked
-    workspace, missing sender context) come back as tool-result errors -
+    Refusals (oversize, burst cap, unknown/ambiguous target, Default
+    target, missing sender context) come back as tool-result errors -
     the sender's run survives every refusal and nothing queues silently.
     """
     from backend.db.database import (
-        list_conversations, normalize_workspace, get_related_workspaces,
+        list_conversations, normalize_workspace,
     )
 
     text = str(text or "")
@@ -2399,7 +2403,7 @@ async def send_note(
         return {
             "error": (
                 "cannot target the Default pseudo-workspace: it has no "
-                "related-workspace links and no chats of its own to name. "
+                "chats of its own to name. "
                 "Name a real workspace path, or omit the workspace "
                 "parameter to stay in the sender's own workspace."
             )
@@ -2408,50 +2412,19 @@ async def send_note(
         target_ws = sender_ws
 
     if target_ws != sender_ws:
-        # Cross-workspace reach: the related-workspaces config is the ONLY
-        # gate, and the link must exist in BOTH directions (the owner's
-        # grill ruling: no silent one-way trap where the reply path dies).
-        if sender_ws is None or target_ws is None:
+        # Cross-workspace reach (#1473, owner ruling): ANY real sender
+        # workspace may target ANY real workspace path - the
+        # related-workspaces gate is retired. The Default
+        # pseudo-workspace stays refused as both target (above) and
+        # sender (here: there is nothing to reach FROM).
+        if sender_ws is None:
             _peer_burst_release(int(conversation_id), _burst_stamp)
             return {
                 "error": (
                     f"cannot reach workspace '{workspace_target}': the "
-                    "Default pseudo-workspace has no related-workspace "
-                    "links. Name a real workspace path, or omit the "
-                    "workspace parameter to stay in the sender's own "
-                    "workspace."
-                )
-            }
-        # Review round 3 (CodeRabbit): a raised related-workspace read is
-        # a pre-delivery failure like any other - the reservation is
-        # released on the exception path too (the stamp was taken before
-        # the first await; stranding it on a raised read let five lookup
-        # failures lock out a valid note). The gate refusals below keep
-        # their own releases.
-        try:
-            fwd = await get_related_workspaces(sender_ws)
-            back = await get_related_workspaces(target_ws)
-        except Exception as e:  # noqa: BLE001
-            _peer_burst_release(int(conversation_id), _burst_stamp)
-            return {"error": f"peer lookup failed: {e}"}
-        if target_ws not in fwd:
-            _peer_burst_release(int(conversation_id), _burst_stamp)
-            return {
-                "error": (
-                    f"workspace '{target_ws}' is not related to the "
-                    "sender's workspace. Cross-workspace notes only cross "
-                    "configured related-workspace links."
-                )
-            }
-        if sender_ws not in back:
-            _peer_burst_release(int(conversation_id), _burst_stamp)
-            return {
-                "error": (
-                    f"workspace '{target_ws}' does not list the sender's "
-                    "workspace as related: the link must exist in BOTH "
-                    "directions for cross-workspace notes (a one-way link "
-                    "would strand the reply path). Add the reverse link, "
-                    "or deliver same-workspace instead."
+                    "Default pseudo-workspace cannot send cross-workspace "
+                    "notes (there is nothing to reach FROM). Name a real "
+                    "workspace path, or deliver same-workspace instead."
                 )
             }
         result = await _send_note_cross_workspace(
@@ -2477,7 +2450,9 @@ async def _send_note_cross_workspace(
     target: str, text: str, sender_ws: str | None, target_ws: str,
     sender_id: int, sender_name: str, by_id: dict,
 ) -> dict:
-    """The cross-workspace branch (the gate already passed): prefer an
+    """The cross-workspace branch (#1473: any real sender workspace may
+    target any real workspace path - the related-workspaces gate is
+    retired): prefer an
     existing idle agent chat in the target workspace; create an ordinary
     chat there only when nothing fits (the owner's grill ruling 1). The
     receiving chat appears there as an ordinary chat - the labeled
@@ -2612,9 +2587,8 @@ def _resolve_and_deliver(
                 "error": (
                     f"conversation {target} is not in the sender's "
                     "workspace. Same-workspace notes stay in this "
-                    "workspace; name a related workspace explicitly to "
-                    "reach across (the link must exist in both "
-                    "directions)."
+                    "workspace; name the target workspace explicitly to "
+                    "reach across."
                 )
             }
         return _deliver_peer_note_sync(
