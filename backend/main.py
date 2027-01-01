@@ -3622,10 +3622,19 @@ async def api_agents_run(agent_id: str, one_shot: bool = False):
         import uuid
 
         slot_ts = datetime.now().isoformat(timespec="seconds")
-        await db_enqueue_fire(
+        # #1382 review: the requested one_shot mode rides the row (a
+        # drained manual run keeps its #199 posture), and a None result
+        # means the insert failed - report the error instead of telling
+        # the user a lost run is queued.
+        row = await db_enqueue_fire(
             agent_id, "manual", f"manual:{agent_id}:{uuid.uuid4().hex}",
-            slot_ts,
+            slot_ts, one_shot=one_shot,
         )
+        if row is None:
+            raise HTTPException(
+                status_code=500,
+                detail="the run could not be queued - the queue write failed",
+            )
         return JSONResponse(
             status_code=202,
             content={"ok": True, "queued": True,

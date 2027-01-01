@@ -3250,27 +3250,67 @@ async def delete_agent(agent_id: str, *, db=None) -> bool:
 
 
 async def enqueue_fire(
-    agent_id: str, source: str, source_id: str, slot_ts: str, payload: str = ""
+    agent_id: str, source: str, source_id: str, slot_ts: str,
+    payload: str = "", one_shot: bool = False,
 ) -> dict | None:
     """Append one durable fire-queue row; returns it, or None when a row
     with the same source_id already exists (the UNIQUE dedupe against
-    double-ticks and retries - #1382 AC 3)."""
+    double-ticks and retries - #1382 AC 3).
+
+    #1382 review: only the duplicate-integrity case answers None - any
+    other insert/commit failure PROPAGATES, so a caller can never report
+    a lost row as queued. one_shot rides the row's payload (JSON) so a
+    drained manual run keeps its #199 posture."""
     async with open_db() as db:
         try:
             cur = await db.execute(
                 "INSERT INTO fire_queue (agent_id, source, source_id, slot_ts, payload)"
                 " VALUES (?, ?, ?, ?, ?)",
-                (agent_id, source, source_id, slot_ts, payload),
+                (agent_id, source, source_id, slot_ts,
+                 json.dumps({"one_shot": True}) if one_shot else payload),
             )
             await db.commit()
-        except Exception:
-            # IntegrityError: a duplicate source_id (a double tick already
-            # appended this fire) - the existing row stands.
-            return None
+        except Exception as exc:  # noqa: BLE001 - narrowed below
+            if isinstance(exc, aiosqlite.IntegrityError):
+                # A duplicate source_id (a double tick already appended
+                # this fire) - the existing row stands.
+                return None
+            raise
         cur = await db.execute(
             "SELECT * FROM fire_queue WHERE id = ?", (cur.lastrowid,)
         )
         return dict(await cur.fetchone())
+
+
+def fire_row_one_shot(row: dict | None) -> bool:
+    """#1382 review: the one-shot mode a queue row was enqueued with
+    (the payload's JSON flag; an unreadable or empty payload = False)."""
+    payload = (row or {}).get("payload") or ""
+    if not payload:
+        return False
+    try:
+        return bool(json.loads(payload).get("one_shot"))
+    except (TypeError, ValueError):
+        return False
+
+
+async def recover_running_fires() -> list[dict]:
+    """#1382 review: a queue row left 'running' across a restart is a
+    crash leftover - the run that owned it died with the process. Move
+    it back to 'pending' so the drain re-claims it with its attempt
+    budget intact; the caller charges the budget (bump + cap) after.
+    Returns the recovered rows."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT * FROM fire_queue WHERE state = 'running'"
+        )
+        rows = [dict(r) for r in await cur.fetchall()]
+        if rows:
+            await db.execute(
+                "UPDATE fire_queue SET state = 'pending' WHERE state = 'running'"
+            )
+            await db.commit()
+        return rows
 
 
 async def list_pending_fires(agent_id: str | None = None) -> list[dict]:

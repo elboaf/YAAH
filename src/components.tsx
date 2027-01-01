@@ -5724,8 +5724,9 @@ export function ConversationList({
     runAgentNow(a.id, { oneShot: a.enabled === false })
       .then((r) => {
         // #1376: a mid-turn collision on a one-shot is not a failed run --
-        // surface it as an info notice, not a hard error.
-        if (r?.busy) {
+        // surface it as an info notice, not a hard error. #1382 review:
+        // a queued response (202) reads the same way as a busy one.
+        if (r?.busy || r?.queued) {
           pushToast({ kind: 'info', title: `"${a.name}" is mid-turn`, body: r.detail ?? 'Press again once the turn finishes.' })
           return
         }
@@ -6081,6 +6082,7 @@ export function ConversationList({
       }
       onToggleEnable={isAgent ? () => toggleAgentEnable(c) : undefined}
       agentEnabled={agentByConv.get(c.id)?.enabled}
+      pendingFires={isAgent ? agentByConv.get(c.id)?.pending_fires ?? 0 : 0}
     />
   )
 
@@ -6419,6 +6421,7 @@ export function ConversationRow({
   onAgentSettings,
   onToggleEnable,
   agentEnabled,
+  pendingFires,
   onRunOnce,
   onStopRun,
   stopping,
@@ -6450,6 +6453,9 @@ export function ConversationRow({
   onToggleEnable?: () => void
   /** Current enabled state, for the menu item's label (with onToggleEnable). */
   agentEnabled?: boolean
+  /** #1382: pending fire-queue rows for this agent - the row shows the
+   *  same one-word 'fire queued' marker the AgentsDialog row has. */
+  pendingFires?: number
   /** #199: run the agent once, now — never touching the schedule. When the
    *  agent is enabled this is the dialog-identical "run now"; when paused it
    *  is a one-shot fire and the agent stays paused. */
@@ -6559,6 +6565,17 @@ export function ConversationRow({
           {isAgent && agentEnabled === false && (
             <span className="ml-1.5 rounded bg-zinc-800 px-1 py-px font-mono text-[9px] not-italic text-zinc-400">
               paused
+            </span>
+          )}
+          {/* #1382: the pending-fire marker - one word, same as the
+              AgentsDialog row; a queued fire stays visible with the
+              dialog closed. */}
+          {isAgent && (pendingFires ?? 0) > 0 && (
+            <span
+              className="ml-1.5 text-amber-400"
+              title="A fire is waiting for this agent to go idle"
+            >
+              &#183; fire queued
             </span>
           )}
         </span>
