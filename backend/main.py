@@ -1408,8 +1408,12 @@ async def api_update_conversation(conversation_id: int, body: ConversationUpdate
         val = getattr(body, name)
         if val is not None:
             fields[name] = val
+    # #1466: a title write is cosmetic - it must not bump updated_at and
+    # re-sort the sidebar. A cosmetic-only PATCH (just a title) passes
+    # touch_updated_at=False; anything else keeps the old touch behavior.
+    touch = not (fields and set(fields) == {"title"})
     try:
-        ok = await update_conversation(conversation_id, **fields)
+        ok = await update_conversation(conversation_id, touch_updated_at=touch, **fields)
     except RemoteProtocolError as error:
         raise _remote_protocol_error(error)
     return {"ok": ok}

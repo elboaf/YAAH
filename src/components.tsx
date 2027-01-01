@@ -6060,6 +6060,26 @@ export function ConversationList({
           ? undefined
           : () => setMoveTarget({ id: c.id, title: c.title, workspace: c.workspace ?? null })
       }
+      onRename={
+        isAgent
+          ? undefined
+          : (title) => {
+              // #1466: optimistic rename - the row shows the new name
+              // instantly (conv list + the live-title override, so a
+              // streaming chat's title events cannot clobber it), then the
+              // cosmetic PATCH persists it (the backend skips the
+              // updated_at bump for a title-only write, so the sidebar
+              // does not re-sort). A failed write rolls back via refresh().
+              setConvs((rows) =>
+                rows.map((r) => (r.id === c.id ? { ...r, title } : r)),
+              )
+              useAgent.getState().setTitle(c.id, title)
+              updateConversation(c.id, { title }).catch(() => {
+                setNotice({ title: 'Rename failed', message: 'The chat kept its old name.' })
+                void refresh()
+              })
+            }
+      }
       onRunOnce={isAgent ? () => runAgentOnce(c) : undefined}
       onStopRun={isAgent ? () => stopAgentAndPause(c) : undefined}
       stopping={stoppingConvs.has(c.id)}
@@ -6421,6 +6441,7 @@ export function ConversationRow({
   onSys,
   onDelete,
   onMove,
+  onRename,
 }: {
   conv: { id: number; title: string; updated_at: string }
   active: boolean
@@ -6461,6 +6482,9 @@ export function ConversationRow({
   /** Offered for normal chats only: a scheduled agent's pinned chat is
    *  welded to the agent's workspace row, so it is not movable. */
   onMove?: () => void
+  /** #1466: offered for normal chats only - start the inline title edit (the
+   *  … menu's "Rename" item); the argument is the committed new name. */
+  onRename?: (title: string) => void
 }) {
   const liveTitle = useAgent((s) => s.titleByConv[String(conv.id)])
   // Issue #127: the open menu must close on any pointerdown outside it (the
@@ -6468,6 +6492,11 @@ export function ConversationRow({
   // level listener, added only while open, cleaned up on close/unmount.
   const menuRef = useRef<HTMLDivElement>(null)
   const toggleRef = useRef<HTMLButtonElement>(null)
+  // #1466: inline title edit (the deliberate inline pattern for the sidebar -
+  // every other sidebar edit goes through a dialog). The input is
+  // uncontrolled: editing starts from the displayed title, and only the
+  // committed value leaves (Enter/blur commit, Esc cancels).
+  const [renaming, setRenaming] = useState(false)
   useEffect(() => {
     if (!menuOpen) return
     const onPointerDown = (e: PointerEvent) => {
@@ -6480,6 +6509,19 @@ export function ConversationRow({
     document.addEventListener('pointerdown', onPointerDown)
     return () => document.removeEventListener('pointerdown', onPointerDown)
   }, [menuOpen, setMenuOpen])
+
+  // #1466: commit the inline rename. Empty/unchanged input is a cancel (the
+  // old title stays - no silent empty string). The parent (Sidebar) owns the
+  // optimistic row update + the API write; this only ends the edit and
+  // forwards a real new name.
+  const commitRename = (raw: string) => {
+    const value = raw.trim()
+    const current = stripProviderMarkup(liveTitle ?? conv.title) || 'New chat'
+    setRenaming(false)
+    if (!value || value === current) return
+    onRename?.(value)
+  }
+
   return (
     <div className="lg-row group relative flex items-center">
       <button
@@ -6542,6 +6584,30 @@ export function ConversationRow({
             <PersonIcon />
           </span>
         )}
+        {renaming ? (
+          // #1466: the title slot becomes an inline input. autoFocus + the
+          // row button's onClick stopPropagation keep the edit self-contained:
+          // clicks/keys inside the input never reach the row's open handler.
+          <input
+            autoFocus
+            defaultValue={stripProviderMarkup(liveTitle ?? conv.title) || 'New chat'}
+            maxLength={120}
+            aria-label="Rename conversation"
+            className="min-w-0 flex-1 rounded border border-zinc-600 bg-zinc-900 px-1 text-xs text-zinc-100 outline-none focus:border-zinc-500"
+            onClick={(e) => e.stopPropagation()}
+            onPointerDown={(e) => e.stopPropagation()}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault()
+                commitRename((e.currentTarget as HTMLInputElement).value)
+              } else if (e.key === 'Escape') {
+                e.preventDefault()
+                setRenaming(false)
+              }
+            }}
+            onBlur={(e) => commitRename(e.currentTarget.value)}
+          />
+        ) : (
         <span
           className={`min-w-0 flex-1 truncate ${isAgent && agentEnabled === false ? 'italic text-zinc-500' : ''}`}
         >
@@ -6554,6 +6620,7 @@ export function ConversationRow({
             </span>
           )}
         </span>
+        )}
         <span
           className={`ml-1.5 shrink-0 font-mono text-[9px] ${active ? 'text-blue-200' : 'text-zinc-600'}`}
         >
@@ -6653,6 +6720,17 @@ export function ConversationRow({
                 }}
               >
                 Move to workspace…
+              </button>
+            )}
+            {onRename && (
+              <button
+                className="block w-full px-3 py-1.5 text-left text-xs text-zinc-300 hover:bg-zinc-700"
+                onClick={() => {
+                  setMenuOpen(false)
+                  setRenaming(true)
+                }}
+              >
+                Rename
               </button>
             )}
             {onAgentSettings && (
