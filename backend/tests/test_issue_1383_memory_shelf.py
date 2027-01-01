@@ -1052,9 +1052,10 @@ async def test_frozen_head_heal_with_changing_selections(monkeypatch):
     assert "mem-007.md" in tail3  # the CURRENT selection rides the tail
 
     # Run 4: a legacy shelf-bearing head is seeded directly (the
-    # pre-fix freeze shape) and healed on the replay: stale bytes
-    # replay once, the row clears, and the next turn freezes
-    # shelf-free.
+    # pre-fix freeze shape) and healed on the replay: the heal REBUILDS
+    # the head on the healing turn - the stale bytes never reach the
+    # model, the fresh head is shelf-free, the CURRENT selection rides
+    # the tail, and the freeze-write persists the clean head THIS turn.
     legacy_head = head1 + "\n\n---\n\n" + memory.MEMORY_HEADING
     await database.update_conversation(
         cid,
@@ -1075,24 +1076,32 @@ async def test_frozen_head_heal_with_changing_selections(monkeypatch):
     async for _ev in loop_mod.run_agent(cid, "fourth task", WS):
         pass
     head4 = built[-1][0]["content"]
-    assert head4 == legacy_head  # the stale bytes replay once
+    # Review round (thread 5117663420): the healing turn rebuilds - the
+    # stale legacy bytes never replay; the fresh head is shelf-free and
+    # the CURRENT selection rides the tail, same turn.
+    assert "# Persistent memory" not in head4  # rebuilt shelf-free
+    assert head4 != legacy_head  # the stale bytes did not replay
     tail4 = _tail(built[-1][1:])
     assert "mem-008.md" in tail4  # the CURRENT selection rides the tail
     conv = await database.get_conversation(cid)
-    assert not (conv.get("frozen_system_prompt") or "")  # heal cleared it
+    head4p = conv.get("frozen_system_prompt") or ""
+    # The freeze-write fired on the healing turn: the row carries the
+    # rebuilt shelf-free head - not the legacy bytes.
+    assert head4p and "# Persistent memory" not in head4p
+    assert head4p != legacy_head
 
-    # Run 5: the row is clear - the freeze is rebuilt shelf-free.
+    # Run 5: the rebuilt head replays byte-stable and shelf-free.
     built.clear()
     async for _ev in loop_mod.run_agent(cid, "fifth task", WS):
         pass
     head5 = built[-1][0]["content"]
-    assert "# Persistent memory" not in head5  # refrozen shelf-free
+    assert "# Persistent memory" not in head5  # shelf-free replay
+    assert head5 == head4p  # byte-stable: the rebuild persisted once
     conv = await database.get_conversation(cid)
     head5p = conv.get("frozen_system_prompt") or ""
-    assert head5p and "# Persistent memory" not in head5p
+    assert head5p == head4p  # the freeze is untouched by the replay
     tail5 = _tail(built[-1][1:])
     assert "mem-008.md" in tail5  # the CURRENT selection rides the tail
-
 
 async def test_legacy_frozen_head_with_full_index_is_cleared(monkeypatch):
     """Review round (thread 2): a head frozen BEFORE this PR carries the
@@ -1163,20 +1172,22 @@ async def test_legacy_frozen_head_with_full_index_is_cleared(monkeypatch):
     assert any(e.get("type") == "done" for e in events), events[-3:]
 
     head = built[-1][0]["content"]
-    # The legacy full-index wall never replays: the heading is gone from
-    # the rebuilt head (selector failed -> full-index FALLBACK renders
-    # fresh this turn, but not frozen into the head... wait: the freeze
-    # write happens for this turn with the fresh head, which may carry
-    # the fallback full index. What must hold: the LEGACY bytes were
-    # cleared - the row's freeze is the refrozen one, and it is not the
-    # legacy_head object (byte comparison would pass on the fallback;
-    # the contract is: no shelf-bearing bytes persist, and the turn ran).
+    # Review round (thread 5117663420): the healing turn REBUILDS - the
+    # legacy full-index wall never reaches the model this turn. The fresh
+    # head is shelf-free (no memory heading), and the CURRENT selection
+    # rides the tail. The freeze-write persists the clean head.
+    assert "# Persistent memory" not in head  # rebuilt shelf-free
+    assert head != legacy_head  # the stale bytes did not replay
+    tail = "\n".join(
+        str(m.get("content") or "")
+        for m in built[-1] if m.get("role") == "user"
+    )
+    assert "Persistent memory (current shelf)" in tail  # shelf rides tail
     conv = await database.get_conversation(cid)
     head_row = conv.get("frozen_system_prompt") or ""
     assert head_row  # refroze this turn
-    # The stale legacy selection path: no persisted legacy freeze survives
-    # a frozen replay - the heal cleared it before the turn ran.
-    assert head_row != legacy_head
+    assert "# Persistent memory" not in head_row  # shelf-free freeze
+    assert head_row != legacy_head  # the legacy bytes did not persist
 
 
 def test_should_refresh_rule():

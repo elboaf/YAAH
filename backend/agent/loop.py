@@ -6275,6 +6275,21 @@ async def _run_agent_claimed(
                 )
             except Exception as e:  # noqa: BLE001 - healing must not break
                 log.warning("frozen_shelf_heal_failed: %s", e)
+            # Review round (thread 5117663420): the heal REBUILDS the head
+            # on the healing turn instead of replaying the stale bytes once.
+            # The stale head (a frozen shelf selection, or a pre-PR full
+            # index) must not reach the model this turn: the fresh default
+            # head carries no memory block (the shelf rides the tail on
+            # every turn below), frozen_turn flips so the freeze-write
+            # persists the clean head THIS turn, and the next turn replays
+            # byte-stable shelf-free bytes. Same shape as the invoked-skill
+            # heal below - one stale replay is not the price; the rebuild is.
+            frozen_prompt = None
+            frozen_turn = False
+            system_prompt = (
+                conv.get("system_prompt_override")
+                or _default_system_prompt(workspace, scheduled=scheduled)
+            )
         # Self-heal for rows frozen by the pre-guard bug: an invoked-skill
         # turn could persist its "# Invoked skills" block permanently into
         # the head (reached via the frozen-replay freeze-write). Those bytes
