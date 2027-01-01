@@ -541,6 +541,73 @@ async def test_stored_sections_ignore_header_shaped_lines(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_stored_sections_ambiguous_body_refuses_parse():
+    # tools.py (round 3): a body that is not the writer's exact layout -
+    # a missing canonical header, a duplicated header, or a foreign first
+    # line - is AMBIGUOUS. The parser returns None (the pressure arm then
+    # falls back to its placeholders) instead of reconstructing a
+    # lossy parse that the write would silently store over the real text.
+    from backend.agent.tools import _HANDOFF_HEADER, _HANDOFF_SECTIONS
+
+    good = [_HANDOFF_HEADER, ""]
+    for sec in _HANDOFF_SECTIONS:
+        good += [f"== {sec.capitalize()} ==\ncontent for {sec}\n"]
+    base = "\n".join(good)
+
+    conv_missing = await create_conversation("miss", WS)
+    await upsert_handoff_brief(
+        conv_missing, "g", base.replace("== Traps ==\n", ""), 0)
+    assert await tools.get_stored_brief_sections(conv_missing) is None
+
+    conv_dup = await create_conversation("dup", WS)
+    await upsert_handoff_brief(
+        conv_dup, "g",
+        base.replace("== Goal ==\n", "== Goal ==\n== Goal ==\n"), 0)
+    assert await tools.get_stored_brief_sections(conv_dup) is None
+
+    conv_foreign = await create_conversation("foreign", WS)
+    await upsert_handoff_brief(
+        conv_foreign, "g", "some other tool wrote this\n" + base, 0)
+    assert await tools.get_stored_brief_sections(conv_foreign) is None
+
+
+@pytest.mark.asyncio
+async def test_pressure_arm_ambiguous_body_writes_placeholders(monkeypatch,
+                                                                tmp_path):
+    # loop.py (round 3): the pressure arm's preservation pass treats a
+    # None parse as "nothing stored to preserve" - the write proceeds
+    # with the fallback placeholders, and the stored ambiguous text is
+    # never spliced into a truncated reconstruction.
+    from backend.agent.tools import _HANDOFF_HEADER
+
+    conv = await create_conversation("ambig", WS)
+    await update_conversation(conv, handoff_brief_enabled=1)
+    monkeypatch.setattr(loop, "agent_is_running", lambda cid: False)
+    _install_model(monkeypatch)
+    # an ambiguous stored body (missing the Traps header) - the parse
+    # refuses, so the pressure write uses its placeholders
+    body = (
+        _HANDOFF_HEADER + "\n\n"
+        "== Goal ==\nkeep me out of the parse, not out of the write\n\n"
+        "== Settled ==\nsettled\n\n"
+        "== Done ==\ndone\n\n"
+        "== Open ==\nopen\n\n"
+        "== Resume ==\nresume\n"
+    )
+    await upsert_handoff_brief(conv, "g", body, 0)
+    from backend.agent.loop import run_agent
+
+    frames = []
+    async for line in run_agent(conv, "go", str(tmp_path)):
+        frames.append(json.loads(line))
+    assert frames[-1]["type"] == "done", frames[-3:]
+    brief = await get_handoff_brief(conv)
+    assert brief is not None
+    assert "pressure" in brief["body"].lower()
+
+
+
+@pytest.mark.asyncio
 async def test_pressure_arm_fires_without_provider_usage(monkeypatch, tmp_path):
     # loop.py: the pressure arm reads the CALCULATED measurement - the
     # pre-fix snapshot was captured before the estimate fallback, so a
@@ -604,3 +671,118 @@ async def test_pressure_arm_fires_without_provider_usage(monkeypatch, tmp_path):
         frames.append(json.loads(line))
     assert frames[-1]["type"] == "done", frames[-3:]
     assert written, "the pressure arm never fired without provider usage"
+
+
+@pytest.mark.asyncio
+async def test_pressure_arm_incremental_rows_cross_threshold(monkeypatch,
+                                                             tmp_path):
+    # loop.py (round 3): the pressure arm reads the CALCULATED boundary -
+    # the live measurement PLUS the calibrated estimate of the rows added
+    # since the stamp's row boundary. This test isolates exactly that:
+    # the provider usage stamp sits BELOW the threshold at the boundary,
+    # and the rows added after the stamp push the calculated reading over
+    # it. The pre-fix shape read the raw snapshot alone and skipped the
+    # trigger; the estimate-fallback twin covers the no-usage case.
+    from backend.agent import compaction as comp
+    from backend.agent import compaction_engine as ce
+
+    conv = await create_conversation("incr", WS)
+    await update_conversation(conv, handoff_brief_enabled=1)
+    monkeypatch.setattr(loop, "agent_is_running", lambda cid: False)
+    # the row count the stamp's measurement covers: the rows persisted
+    # before the provider call. Seeded here so the boundary is known
+    # WITHOUT a second provider call (the usage-stamp path would set it
+    # in production; the trigger's slice arithmetic is what this pins).
+    ce.reset_ratio_state()
+    # the stamp the FIRST provider call reports. The usage-stamp path
+    # records it plus its row boundary in production; here the boundary
+    # is seeded by the row order below (the goal row persists before the
+    # first call, the big row after), so the trigger's slice arithmetic
+    # is what this test pins.
+    ce.record_measured_size(conv, 10_000)
+
+    import backend.agent.model_client as mc
+
+    class StampClient:
+        """One tool call stamped with a usage BELOW the trigger line,
+        then the answer. The stamp's prompt_tokens is the snapshot the
+        trigger must NOT read alone."""
+
+        def __init__(self):
+            self.calls = 0
+
+        async def chat(self, messages, tools=None, stream=False, **kw):
+            self.calls += 1
+            if self.calls == 1:
+                return _FakeStream([
+                    {"type": "usage", "usage": {"prompt_tokens": 10_000}},
+                    {"type": "tool_calls", "tool_calls": [
+                        {"id": "c1", "type": "function", "function": {
+                            "name": "bash",
+                            "arguments": json.dumps({"command": "echo ok"})}}]},
+                    {"type": "finish"},
+                ])
+            # the second call answers - the turn ends there
+            return _FakeStream([
+                {"type": "content", "text": "done"},
+                {"type": "finish"},
+            ])
+
+    client = StampClient()
+
+    async def fake_chat(messages, tools=None, stream=False,
+                        model="", effort="", **kw):
+        return await client.chat(messages, tools=tools, stream=stream)
+
+    monkeypatch.setattr(mc, "chat", fake_chat)
+    monkeypatch.setattr(
+        "backend.agent.context_window.get_context_window", _fake_window,
+    )
+    # the goal row lands before the first call (the stamp covers it);
+    # the big row lands AFTER, so it is an incremental row the calculated
+    # reading must add. A 120k-char user row estimates at ~60k tokens
+    # (2 chars/token, ratio 1.0) - below the 10k snapshot alone, over the
+    # 0.75 * 95k trigger once added.
+    await add_message(conv, "user", "goal row before the stamp")
+    await add_message(conv, "user", "x" * 160_000)
+
+    written = []
+    real_write = tools.write_handoff_brief
+
+    async def spy(workspace, goal, sections, conversation_id=None):
+        written.append(dict(sections))
+        return await real_write(
+            workspace, goal, sections, conversation_id=conversation_id)
+
+    monkeypatch.setattr(tools, "write_handoff_brief", spy)
+    from backend.agent.loop import run_agent
+
+    frames = []
+    async for line in run_agent(conv, "go", str(tmp_path)):
+        frames.append(json.loads(line))
+    assert frames[-1]["type"] == "done", frames[-3:]
+    assert written, (
+        "the pressure arm never fired on incremental rows - the "
+        "calculated boundary (snapshot + added rows) was not read"
+    )
+
+
+@pytest.mark.asyncio
+async def test_dispatched_list_call_workspace_scoped_two_workspaces():
+    # tools.py (round 3): the listing through execute_tool (the real
+    # dispatch path a rescue chat rides) is workspace-scoped - briefs
+    # in a SECOND workspace never appear in the listing. The direct-
+    # executor test covers the helper; this covers the dispatch path.
+    a = await create_conversation("a-dispatch", WS)
+    far = await create_conversation("far-dispatch", WS_OTHER)
+    await tools.write_handoff_brief(
+        WS, goal="Here.", sections=_sections(), conversation_id=a)
+    await tools.write_handoff_brief(
+        WS_OTHER, goal="There.", sections=_sections(),
+        conversation_id=far)
+    res = await tools.execute_tool(
+        "list_handoff_briefs", {}, WS, conversation_id=a)
+    assert not res.get("error"), res
+    ids = [b["conversation_id"] for b in res["briefs"]]
+    assert ids == [a]
+    assert far not in ids

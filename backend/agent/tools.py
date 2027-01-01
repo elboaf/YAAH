@@ -5251,27 +5251,44 @@ async def get_stored_brief_sections(
     if brief is None:
         return None
     body = str(brief.get("body") or "")
-    sections: dict[str, str] = {}
-    current = None
-    # #1366 review: ONLY the writer's six canonical header lines split a
-    # section. A free-form line shaped like "== Notes ==" inside a valid
-    # section used to start a phantom section, and the pressure write's
-    # preservation pass could then truncate the real section content.
-    _canonical = frozenset(
-        f"== {sec.capitalize()} ==" for sec in _HANDOFF_SECTIONS
-    )
-    for line in body.splitlines():
-        if line in _canonical:
-            current = line[3:-3].lower()
-            sections[current] = ""
-        elif current is not None:
-            sections[current] = (sections[current] + "\n" + line).strip("\n")
-    parsed = {
-        sec: sections.get(sec, "").strip() for sec in _HANDOFF_SECTIONS
-    }
-    if not any(parsed.values()):
+    lines = body.splitlines()
+    # #1366 review (round 3): parse the writer's exact layout, or return
+    # None - never a lossy reconstruction. The writer emits the header
+    # line, a blank line, then per section: the canonical header, the
+    # content, a blank separator. A body that does not carry that layout
+    # (a hand-edited or externally written row, a missing or duplicated
+    # header, an out-of-order header) is AMBIGUOUS: the safe answer is
+    # None, so the pressure arm falls back to its placeholders and the
+    # stored text is never replaced by a truncated parse.
+    if not lines or lines[0] != _HANDOFF_HEADER:
         return None
-    return parsed
+    idx = {}
+    for sec in _HANDOFF_SECTIONS:
+        header = f"== {sec.capitalize()} =="
+        # a duplicated header (the same canonical line twice) is
+        # ambiguous too - which occurrence owns the content?
+        positions = [i for i, ln in enumerate(lines)
+                     if i > 0 and ln == header]
+        if len(positions) != 1:
+            return None
+        idx[sec] = positions[0]
+    order = [idx[sec] for sec in _HANDOFF_SECTIONS]
+    if order != sorted(order):
+        # headers out of order: not the writer's layout
+        return None
+    parsed: dict[str, str] = {}
+    for i, sec in enumerate(_HANDOFF_SECTIONS):
+        sec_start = idx[sec] + 1
+        sec_end = (idx[_HANDOFF_SECTIONS[i + 1]]
+               if i + 1 < len(_HANDOFF_SECTIONS) else len(lines))
+        # the content runs to the next canonical header (or the end);
+        # interior lines are kept verbatim, only the trailing blank
+        # separator is trimmed
+        chunk = lines[sec_start:sec_end]
+        while chunk and not chunk[-1].strip():
+            chunk.pop()
+        parsed[sec] = "\n".join(chunk).strip("\n")
+    return parsed if any(parsed.values()) else None
 
 
 async def list_handoff_briefs(workspace: str) -> dict:
