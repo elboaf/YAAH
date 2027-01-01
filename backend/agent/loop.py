@@ -79,6 +79,7 @@ from backend.agent.shell import resolve_git_bash, windows_bash_note
 from backend.db.database import (
     RemoteProtocolError,
     add_conversation_cost,
+    add_conversation_tokens,
     add_message,
     assert_no_active_remote_edit_lease,
     get_conversation,
@@ -378,6 +379,72 @@ async def _record_call_usage(
             await add_conversation_cost(conversation_id, cost, tokens)
         except Exception:  # noqa: BLE001
             pass
+
+
+def _spend_estimate(messages: list) -> int:
+    """The calibrated-estimate fallback for a call whose provider reported
+    no usage (#1342): the fold's own local estimate of the sent prompt,
+    plus a completion allowance the caller cannot measure. Never a silent
+    zero - the issue's failure contract."""
+    try:
+        return _compaction_mod.estimate_messages(messages)
+    except Exception:  # noqa: BLE001 - the estimate is best-effort
+        return 0
+
+
+async def _record_call_spend(
+    conversation_id: int,
+    usage: dict | None,
+    messages: list,
+    *,
+    completion_tokens: int | None = None,
+) -> None:
+    """Feed the spend dial's token counter for one model call (#1342).
+
+    Counts provider-reported usage (prompt + completion) when present;
+    a usage-less call adds the calibrated estimate of the sent prompt
+    instead and sets the row's estimated flag (never a silent zero).
+    Best-effort by contract: the dial is a guard, never load-bearing -
+    a failed write must never fail the call."""
+    try:
+        prompt_tokens = (usage or {}).get("prompt_tokens")
+        if prompt_tokens is not None and usage.get("completion_tokens") is not None:
+            await add_conversation_tokens(
+                conversation_id,
+                int(prompt_tokens) + int(usage["completion_tokens"]),
+            )
+            return
+        # Usage-less (or half-reported): the calibrated estimate carries
+        # the prompt half; the caller can pass the measured completion.
+        estimated = int(_spend_estimate(messages))
+        if completion_tokens:
+            estimated += int(completion_tokens)
+        if estimated > 0:
+            await add_conversation_tokens(
+                conversation_id, estimated, estimated=True
+            )
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _spend_park_message(spent: int, ceiling: int) -> str:
+    """The system-message body of a spend-dial park (#1342). Names the
+    spent figure and the ceiling; the run parks like any park and waits
+    for the owner's answer (continue / wrap up / kill)."""
+    return (
+        f"Spend budget reached: {spent} of {ceiling} tokens spent "
+        f"({spent / ceiling * 100:.0f}%). The run parked on its spend "
+        "budget. Answer 'continue' to re-arm with a fresh ceiling, "
+        "'wrap up' for one summarizing call and an end, or 'kill' to "
+        "end without another call."
+    )
+
+
+SPEND_PARK_CALL_ID = "spend-park"
+
+# #1342: the 80% park threshold - fixed in v1 (the issue's open question 1
+# proposal: one config knob only if the owner asks).
+SPEND_PARK_AT_RATIO = 0.8
 
 
 def _is_conversational_reply(title: str) -> bool:
@@ -6097,6 +6164,193 @@ async def _run_agent_claimed(
         cancel_ev = cancel_event
     _cancel_events[conversation_id] = cancel_ev
 
+    # ---- #1342: the spend dial -------------------------------------------------
+    # A per-run TOKEN ceiling beside the step budget (a different axis: the
+    # step cap stays "step budget", the dial is "spend"). Unset (no ceiling
+    # on the chat row) means the dial does not exist for this run: no
+    # counter reads, no parks, no chip, byte-identical behavior. The
+    # counter lives in the DB (tokens_spent, persisted per call); the live
+    # box below is this run's mirror so the boundary checks never race a
+    # fire-and-forget write.
+    _spend_box: dict = {"ceiling": None, "spent": 0, "estimated": False,
+                        "wrap_up": False}
+    try:
+        _spend_meta = await get_conversation_meta(conversation_id) or {}
+        _ceil = _spend_meta.get("token_ceiling")
+        if _ceil is not None and int(_ceil) > 0:
+            _spend_box["ceiling"] = int(_ceil)
+            _spend_box["spent"] = int(_spend_meta.get("tokens_spent") or 0)
+            _spend_box["estimated"] = bool(_spend_meta.get("tokens_estimated"))
+    except Exception:  # noqa: BLE001 - a failed read disarms the dial
+        pass
+    _spend_ceiling = _spend_box["ceiling"]
+
+    async def _spend_record(usage: dict | None, completion: int | None = None) -> None:
+        """One settled model call's spend into the counter + live box.
+        Counts provider-reported prompt+completion when present; a
+        usage-less call adds the calibrated estimate and sets the row's
+        estimated flag (never a silent zero). Best-effort by contract:
+        the dial is a guard, never load-bearing."""
+        if not _spend_ceiling:
+            return
+        prompt_tokens = (usage or {}).get("prompt_tokens")
+        completion_tokens = (usage or {}).get("completion_tokens")
+        if prompt_tokens is not None and completion_tokens is not None:
+            delta = int(prompt_tokens) + int(completion_tokens)
+            estimated = False
+        else:
+            delta = _spend_estimate(messages)
+            if completion:
+                delta += int(completion)
+            estimated = True
+        if delta <= 0:
+            return
+        _spend_box["spent"] += delta
+        if estimated:
+            _spend_box["estimated"] = True
+        try:
+            await add_conversation_tokens(
+                conversation_id, delta, estimated=estimated
+            )
+        except Exception:  # noqa: BLE001 - the dial never fails the call
+            pass
+
+    async def _spend_park_persist(answer: str | None) -> None:
+        """The spend park's #1056-shaped transcript rows (the same shape
+        the ask_user parks persist): the question card's result row and a
+        system marker naming the state. Best-effort by contract - a
+        persistence failure must never mask the park itself."""
+        try:
+            await add_message(
+                conversation_id,
+                "tool",
+                json.dumps({"answer": answer, "note": None}),
+                tool_calls=[{"id": SPEND_PARK_CALL_ID, "name": "spend_budget"}],
+                tool_call_id=SPEND_PARK_CALL_ID,
+            )
+        except Exception as e:  # noqa: BLE001
+            log.warning("spend_park_result_row_failed conv=%s: %s",
+                        conversation_id, e)
+        try:
+            await add_message(
+                conversation_id,
+                "system",
+                _spend_park_message(_spend_box["spent"], _spend_box["ceiling"]),
+            )
+        except Exception as e:  # noqa: BLE001
+            log.warning("spend_park_marker_row_failed conv=%s: %s",
+                        conversation_id, e)
+
+    async def _spend_park(hard: bool):
+        """Park the run on its spend dial (#1342) at a step boundary and
+        wait for the owner's answer like any park: 'continue' re-arms with
+        a fresh ceiling, 'wrap up' allows exactly one summarizing call
+        past the ceiling, 'kill' ends with no call. The card rides the
+        question lane (ask_user kind) so it renders and answers through
+        the existing park-answer path; the hydration record carries the
+        spent state so a mid-run subscriber sees it too.
+
+        An async generator: yields the run's terminal frames (kill's
+        stopped frame, an unrecognized answer's error frame). Every path
+        except 'continue'/'wrap up' means the run ENDS - the caller
+        returns after draining it.
+
+        hard: the 100% flavor - 'continue' is refused (the ceiling
+        refuses the next call by contract), 'wrap up' still gets its call.
+        """
+        ceiling = _spend_box["ceiling"]
+        spent = _spend_box["spent"]
+        spent_line = (f"Spend budget: {spent} of {ceiling} tokens spent"
+                      + (" (estimated)" if _spend_box["estimated"] else ""))
+        note_pending_question(
+            conversation_id, SPEND_PARK_CALL_ID,
+            {"question": spent_line
+                         + (". Budget exhausted - no further model calls "
+                            "will run." if hard
+                            else ". The run parked at 80% of its ceiling.")},
+            kind="ask_user",
+        )
+        options = ([{"label": "wrap up",
+                     "description": "one summarizing call, then end"},
+                    {"label": "kill",
+                     "description": "end without another call"}] if hard else
+                   [{"label": "continue",
+                     "description": "re-arm with a fresh ceiling"},
+                    {"label": "wrap up",
+                     "description": "one summarizing call, then end"},
+                    {"label": "kill",
+                     "description": "end without another call"}])
+        try:
+            fut = await _wait_answer(
+                conversation_id, SPEND_PARK_CALL_ID, cancel_ev,
+                args={"question": (
+                    spent_line
+                    + (". Budget exhausted - no further model calls "
+                       "will run." if hard
+                       else ". The run parked at 80% of its ceiling.")
+                ), "options": options, "hard": hard},
+                kind="ask_user",
+            )
+            answer = (fut.result() or "").strip().lower()
+        except asyncio.CancelledError:
+            # Stream teardown (cancel_ev unset) propagates; a user Stop
+            # (cancel_ev set) settles the park as un-answered.
+            if cancel_ev.is_set():
+                await _spend_park_persist(None)
+                yield _ndjson({
+                    "type": "error",
+                    "message": "spend budget park ended unanswered (run stopped)",
+                })
+                return
+            raise
+        await _spend_park_persist(answer or None)
+        if answer == "kill":
+            yield _ndjson({"type": "stopped",
+                           "reason": "spend budget: killed by user"})
+            return
+        if answer == "wrap up":
+            # Exactly one summarizing call past the ceiling, then end.
+            _spend_box["wrap_up"] = True
+            return
+        if answer == "continue":
+            if hard:
+                # The ceiling refuses the next call by contract; a re-arm
+                # it would immediately exhaust is noise.
+                try:
+                    await add_message(
+                        conversation_id,
+                        "system",
+                        "spend budget exhausted: 'continue' needs a ceiling "
+                        "this run cannot re-arm - answer 'wrap up' or 'kill'.",
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+                return
+            # A fresh ceiling = a fresh budget: the spent counter RESTARTS
+            # at zero (the issue: "'Continue' re-arms with a fresh ceiling
+            # (the same number, or a typed one)"). Without the restart the
+            # re-armed ceiling is still over 80% and the next boundary
+            # parks again - an unanswerable park loop. The DB row keeps
+            # the cumulative record (the chip's spent line stays honest);
+            # the live box restarts for the dial's own comparisons.
+            try:
+                await update_conversation(
+                    conversation_id, touch_updated_at=False,
+                    token_ceiling=ceiling,
+                )
+            except Exception as e:  # noqa: BLE001 - re-arm stays local
+                log.warning("spend_rearm_failed conv=%s: %s",
+                            conversation_id, e)
+            _spend_box["spent"] = 0
+            return
+        # Unknown answer: not one of the three paths - the run ends with
+        # the park's rows as its record (no silent retry loop).
+        yield _ndjson({
+            "type": "error",
+            "message": (f"spend budget park ended on an unrecognized answer "
+                        f"({answer!r}); the run stopped."),
+        })
+
     # #1230 review: the tool schemas initialize BEFORE the compaction pass -
     # the pass sends them on its summary request (live_tools), and the old
     # position (after prompt assembly) left the turn-start pass reading an
@@ -6639,6 +6893,56 @@ async def _run_agent_claimed(
                 yield _ndjson({"type": "stopped", "reason": "cancelled by user"})
                 return
 
+            # #1342: the spend dial's boundary checks run at the TOP of
+            # every step - a step boundary is the settled moment (never
+            # mid-call). At 100% the next model call is refused and the
+            # run parks hard "budget exhausted" (no retry); at 80% the run
+            # parks with the budget note BEFORE spending past the mark.
+            # The wrap-up answer's single summarizing call is exempt from
+            # both gates and ends the run after it settles.
+            # The wrap-up exemption skips the boundary gates for ONE
+            # step: the summarizing call runs, and the run ends right
+            # after it settles (_spend_wrap_pending below).
+            if _spend_ceiling and not _spend_box.get("wrap_up"):
+                _spent_now = _spend_box["spent"]
+                _hard = _spent_now >= _spend_ceiling
+                _soft = (not _hard
+                         and _spent_now >= _spend_ceiling * SPEND_PARK_AT_RATIO)
+                if _hard or _soft:
+                    if _hard:
+                        try:
+                            await update_conversation(
+                                conversation_id, touch_updated_at=False,
+                                token_ceiling=0,
+                            )
+                        except Exception:  # noqa: BLE001 - the park proceeds
+                            pass
+                    # Every park outcome except a 'continue' re-arm or a
+                    # 'wrap up' exemption ENDS the run: kill settles as
+                    # stopped, an unrecognized answer as an error frame,
+                    # and a park stopped unanswered leaves no frame.
+                    _ended = False
+                    async for _ev in _spend_park(hard=_hard):
+                        _ended = True
+                        yield _ev
+                    if _spend_box.get("wrap_up"):
+                        # 'wrap up' was just answered: exactly ONE
+                        # summarizing call past the ceiling, then end.
+                        # Consume the exemption so a later boundary never
+                        # grants a second; this iteration falls through
+                        # to the step body for that one call, and the
+                        # post-call check below ends the run.
+                        _spend_box["wrap_up"] = False
+                        _spend_box["wrap_pending"] = True
+                    elif _ended or _hard:
+                        # kill / unrecognized / stopped-unanswered, or a
+                        # hard park (whose 'continue' is refused): end.
+                        return
+                    else:
+                        # 'continue' re-armed a fresh ceiling: fall
+                        # through to the next step under it.
+                        continue
+
             # #1190: the context check runs at the TOP of EVERY model-step
             # iteration - the first iteration is the turn-start check (the
             # pre-call pass above already ran it for the replayed history),
@@ -7148,6 +7452,19 @@ async def _run_agent_claimed(
                 """One chat call, consumed to completion, yielding UI event
                 lines. Results land in `state`; raises ModelError on API
                 failure (including mid-stream drops)."""
+                # #1342: the dial's 100% rule - at or past the ceiling the
+                # next model call is REFUSED, loop-local (never an
+                # access-mode denial, never a provider failure shape). The
+                # boundary park normally parks first; this guard is the
+                # backstop for a counter that crossed inside this step
+                # (the wrap-up exemption is the one legal call past it).
+                if (_spend_ceiling
+                        and _spend_box["spent"] >= _spend_ceiling
+                        and not _spend_box.get("wrap_up")):
+                    raise model_client.SpendCeilingExceeded(
+                        f"spend budget exhausted: {_spend_box['spent']} of "
+                        f"{_spend_ceiling} tokens spent"
+                    )
                 state["content"] = ""
                 state["tool_calls"] = None
                 state["finish"] = None
@@ -7277,6 +7594,10 @@ async def _run_agent_claimed(
                         await _record_call_usage(
                             conversation_id, ev.get("usage") or {}
                         )
+                        # #1342: the spend dial's counter takes the same
+                        # call's prompt+completion tokens (estimated path
+                        # when the provider reported none).
+                        await _spend_record(ev.get("usage") or {})
                 # Flush ordinary text at EOF, but never expose a possible
                 # partial opener or an unterminated briefing.
                 if tail and not say_open:
@@ -7286,6 +7607,18 @@ async def _run_agent_claimed(
                     if tail:
                         yield _ndjson({"type": "text", "text": tail})
                 state["content"] = "".join(acc)
+                # #1342: a call whose provider reported NO usage chunk
+                # still spends - the dial takes the calibrated estimate
+                # of the sent prompt (plus the measured completion when
+                # the stream carried one) and flags the run estimated.
+                # The usage-event path above already counted the
+                # measured case; this is its usage-less twin.
+                _su = state.get("usage") or {}
+                if _su.get("prompt_tokens") is None:
+                    await _spend_record(
+                        _su,
+                        completion=int(_su.get("completion_tokens", 0) or 0),
+                    )
 
             attempt = 0
             # Issue #428: one text-only retry after a provider image-input
@@ -7307,6 +7640,12 @@ async def _run_agent_claimed(
                     async for line in _model_step():
                         yield line
                     break
+                except model_client.SpendCeilingExceeded:
+                    # #1342: the dial refused this call - loop-local,
+                    # NEVER retried (the retry would re-send into the same
+                    # exhausted ceiling), never an access-mode denial. The
+                    # turn's outer handler parks the run hard.
+                    raise
                 except model_client.ModelCancelled:
                     # Stop mid-call (#389): not an API failure — never
                     # retried. The boundary check right after settles the
@@ -8246,6 +8585,19 @@ async def _run_agent_claimed(
                 yield _ndjson({"type": "stopped", "reason": "cancelled by user"})
                 return
 
+            # #1342: the wrap-up exemption's ONE summarizing call has
+            # settled - the run ends here, exactly one call past the
+            # ceiling, with no further boundary or model call.
+            if _spend_box.get("wrap_pending"):
+                _spend_box["wrap_pending"] = False
+                async for _fev in _finalize_file_changes():
+                    yield _fev
+                try:
+                    await touch_updated_at(conversation_id)
+                except Exception:  # noqa: BLE001
+                    pass
+                return
+
             # Exact context size: usage.prompt_tokens is what THIS call fed
             # the model (system + history + tool plumbing). Persist per call —
             # the last call of a turn is the fullest — without touching
@@ -8668,6 +9020,13 @@ async def _run_agent_claimed(
                         await _record_call_usage(
                             conversation_id, _verdict.get("usage")
                         )
+                        # #1342: the dial counts the audit call too.
+                        await _spend_record(
+                            _verdict.get("usage"),
+                            completion=int(
+                                (_verdict.get("usage") or {}).get(
+                                    "completion_tokens", 0) or 0),
+                        )
                     if not _verdict.get("error") and not _verdict.get("passed"):
                         # #1276: re-verify before trusting a blocking verdict.
                         # A failed audit whose ONLY owed items are checklist
@@ -8702,6 +9061,13 @@ async def _run_agent_claimed(
                             if not _recheck.get("error"):
                                 await _record_call_usage(
                                     conversation_id, _recheck.get("usage")
+                                )
+                                # #1342: the dial counts the re-check too.
+                                await _spend_record(
+                                    _recheck.get("usage"),
+                                    completion=int(
+                                        (_recheck.get("usage") or {}).get(
+                                            "completion_tokens", 0) or 0),
                                 )
                             _re_owed = _recheck.get("owedItems") or []
                             # Block only on a CONFIRMED owed item: the re-check
@@ -9826,6 +10192,11 @@ async def _run_agent_claimed(
                         # TodoWrite on a scheduled fire cannot write the
                         # fire-prompt blob as session_goal.
                         scheduled=scheduled,
+                        # #1342: v1 - children get their own dials, unset
+                        # unless the dispatcher sets them per spawn; the
+                        # parent's ceiling does NOT silently include
+                        # children (the child's spend still counts into
+                        # the shared per-conversation token counter).
                     )
                 )
 
@@ -10038,7 +10409,13 @@ async def _run_agent_claimed(
         # otherwise strand the conversation's card forever; the sweep
         # persists #1056-shaped rows for it and cleans the registries. An
         # UNPARKED exhaustion finds nothing and stays byte-identical.
-        _park_note = await _record_budget_park(conversation_id)
+        # #1342: a LIVE spend-dial park is not an abandoned park - the
+        # sweep's placeholder row would double-record the card's answer.
+        # The spend park owns its own rows; skip its keys here.
+        if f"{conversation_id}:{SPEND_PARK_CALL_ID}" in _pending_answers:
+            _park_note = None
+        else:
+            _park_note = await _record_budget_park(conversation_id)
         await add_message(conversation_id, "system", f"turn failed: {budget_msg}")
         async for _fev in _finalize_file_changes():
             yield _fev
@@ -10114,6 +10491,20 @@ async def _run_agent_claimed(
         # settles the stream).
         _mark_hard_stop()
         raise
+    except model_client.SpendCeilingExceeded as e:
+        # #1342: the dial's 100% refusal surfaced (the boundary park's
+        # backstop path - a counter that crossed inside a step). The run
+        # parks hard "budget exhausted": no model call runs again, the
+        # refusal is loop-local (never an access-mode denial), and the
+        # card answers like any park.
+        try:
+            await update_conversation(
+                conversation_id, touch_updated_at=False, token_ceiling=0,
+            )
+        except Exception:  # noqa: BLE001 - the park proceeds
+            pass
+        async for _ev in _spend_park(hard=True):
+            yield _ev
     except model_client.ModelError as e:
         # The user message is already stored; without a record of the
         # failure the transcript would read as if the turn never happened.

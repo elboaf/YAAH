@@ -35,6 +35,7 @@ const base = {
   subagent_model: '',
   notify_on_success: false,
   enabled: true,
+  token_ceiling: 0,
   conversation_id: 1,
   next_fire_at: '',
   last_fired_at: '',

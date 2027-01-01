@@ -161,6 +161,14 @@ export interface ContextInfo {
   cost_spent: number | null
   /** Cumulative completion tokens for this conversation (#627). */
   completion_tokens_total: number | null
+  /** #1342: the spend dial - tokens spent against the ceiling (null =
+   *  no ceiling has ever run: the dial does not exist for this chat). */
+  tokens_spent: number | null
+  /** #1342: this chat's token ceiling (null = unset). */
+  token_ceiling: number | null
+  /** #1342: true when any counted call reported no provider usage and
+   *  the counter took the calibrated estimate. */
+  tokens_estimated: boolean
 }
 
 export const getContext = (id: number) =>
@@ -1046,6 +1054,9 @@ export interface ScheduledAgent {
   subagent_model: string
   notify_on_success: boolean
   enabled: boolean
+  /** #1342: the spend dial's token ceiling for every fire of this
+   *  schedule; 0 = unset (fires run byte-identically). */
+  token_ceiling: number
   conversation_id: number
   next_fire_at: string
   last_fired_at: string

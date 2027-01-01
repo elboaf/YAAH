@@ -702,6 +702,23 @@ async def _run_sub_agent_turn(
                 # keeps the spend of the calls it already made.
                 # add_conversation_cost is an atomic increment, so the
                 # per-call writes sum correctly alongside the parent's.
+                # #1342: the shared token counter takes the same call's
+                # prompt+completion tokens - a child's spend is visible
+                # on the dial's meter like any billed call.
+                if conversation_id is not None:
+                    _u1342 = ev.get("usage") or {}
+                    _pt = _u1342.get("prompt_tokens")
+                    _ct = _u1342.get("completion_tokens")
+                    if _pt is not None and _ct is not None:
+                        try:
+                            from backend.db.database import (
+                                add_conversation_tokens as _add_tok,
+                            )
+                            await _add_tok(
+                                conversation_id, int(_pt) + int(_ct)
+                            )
+                        except Exception:  # noqa: BLE001 - best-effort
+                            pass
                 _u = ev.get("usage") or {}
                 call_cost = _u.get("cost")
                 if call_cost is not None:
@@ -894,6 +911,12 @@ async def run_sub_agent(
     # fire-prompt blob as session_goal (schema side: _resolve_tools;
     # executor side: the dispatch funnel below).
     scheduled: bool = False,
+    # #1342: v1 - children get their own dials (unset unless the
+    # dispatcher sets them); the parent's ceiling does NOT silently
+    # include children. The child's spend still counts into the shared
+    # per-conversation token counter (the dial's meter), so a child's
+    # calls are visible on the spent line like any billed call.
+    token_ceiling: int | None = None,
 ) -> dict:
     """Run one sub-agent to completion. Returns the tool-result dict for
     the parent: final message, status, and a transcript snapshot.
@@ -1376,6 +1399,10 @@ async def spawn_batch(
     # #1369: the parent run's scheduled posture, handed to every sub-agent
     # of the batch (an unattended fire delegates unattended).
     scheduled: bool = False,
+    # #1342: v1 - children get their own dials, unset unless the
+    # dispatcher sets them per spawn; the parent's ceiling does not
+    # silently include children. Threaded to every sub of the batch.
+    token_ceiling: int | None = None,
 ) -> dict[str, dict]:
     """Run every spawn_agent call in one parent turn in parallel (capped
     by MAX_CONCURRENT via a semaphore). Returns {call_id: result}.
@@ -1471,6 +1498,9 @@ async def spawn_batch(
                 chat_scope=chat_scope,
                 # #1369: unattended-fire posture reaches the sub-agent.
                 scheduled=scheduled,
+                # #1342: the child's own dial (unset unless the
+                # dispatcher sets it per spawn).
+                token_ceiling=token_ceiling,
             )
             if on_event:
                 on_event(

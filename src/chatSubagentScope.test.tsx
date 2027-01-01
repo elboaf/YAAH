@@ -133,6 +133,7 @@ describe('chat sub-agent scope picker (#383)', () => {
           subagent_model: '',
           notify_on_success: false,
           enabled: true,
+          token_ceiling: 0,
           running: false,
           conversation_id: 91,
           next_fire_at: '',

@@ -71,6 +71,7 @@ const agentFixture = {
   subagent_model: 'openai::gpt-5.2',
   notify_on_success: false,
   enabled: true,
+  token_ceiling: 0,
   running: false,
   conversation_id: 91,
   next_fire_at: '',

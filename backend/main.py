@@ -1010,6 +1010,12 @@ async def api_conversation_context(conversation_id: int):
         "context_tokens": conv.get("context_tokens"),
         "context_model": conv.get("context_model"),
         "model": bare or model,
+        # #1342: the spend dial's readout - the run's spent-vs-ceiling
+        # line (both null when no ceiling has ever run: unset means the
+        # dial does not exist for this chat).
+        "tokens_spent": conv.get("tokens_spent"),
+        "token_ceiling": conv.get("token_ceiling"),
+        "tokens_estimated": bool(conv.get("tokens_estimated")),
         "context_window": (
             await get_context_window(bare, cfg, api_base=api_base, api_key=api_key)
             if bare
@@ -2826,6 +2832,10 @@ class AgentBody(BaseModel):
     subagent_model: str = ""
     notify_on_success: bool = False
     enabled: bool = True
+    # #1342: the spend dial's token ceiling for every fire of this
+    # schedule. 0 (the default) = unset - the fires run byte-identically
+    # to today. A negative value is refused: a fire cannot be born dead.
+    token_ceiling: int = 0
 
 
 # ---- #1182: the run event hub's WebSocket surface -------------------------
@@ -3173,6 +3183,13 @@ async def api_agents_add(request: Request):
         raise HTTPException(status_code=400, detail="name is required")
     if not body.prompt.strip():
         raise HTTPException(status_code=400, detail="prompt is required")
+    # #1342: the ceiling is rejected at set time - a fire cannot be born
+    # dead (a ceiling of 0 or below refuses every call before it starts).
+    if body.token_ceiling < 0:
+        raise HTTPException(
+            status_code=400,
+            detail="token_ceiling must be positive (0 = unset)",
+        )
     # #1139: the retired knobs are rejected by extra="forbid" at the parse
     # above (mapped to a 400); the stored columns keep their schema
     # defaults (dead data).
@@ -3199,6 +3216,9 @@ async def api_agents_add(request: Request):
         "subagent_model": qualify_model_scope(body.subagent_model.strip()),
         "notify_on_success": int(body.notify_on_success),
         "enabled": int(body.enabled),
+        # #1342: the ceiling rides the fire definition (durable per
+        # ADR-0019's service shape) - every fire of the schedule carries it.
+        "token_ceiling": int(body.token_ceiling),
         "conversation_id": conv_id,
         "next_fire_at": scheduler_mod.compute_next_fire(stype, spec).isoformat(timespec="seconds"),
     })
@@ -3290,6 +3310,12 @@ async def api_agents_update(agent_id: str, request: Request):
     # above (mapped to a 400); a full-record replace leaves their stored
     # (dead) columns untouched.
     stype, spec = scheduler_mod.normalize_schedule(body.schedule_type, body.schedule_spec or {})
+    # #1342: same set-time rejection as the create path.
+    if body.token_ceiling < 0:
+        raise HTTPException(
+            status_code=400,
+            detail="token_ceiling must be positive (0 = unset)",
+        )
     # #1378: while the agent's chat is mid-run, the busy fire's parked slot
     # owns next_fire_at (fire_agent postpones it ~60s out; the settle path's
     # _ensure_future_slot rolls it forward). An edit/pause must not rewrite
@@ -3310,6 +3336,9 @@ async def api_agents_update(agent_id: str, request: Request):
         "subagent_model": qualify_model_scope(body.subagent_model.strip()),
         "notify_on_success": int(body.notify_on_success),
         "enabled": int(body.enabled),
+        # #1342: the ceiling rides the fire definition on the replace path
+        # too (the dialogue edits the whole record).
+        "token_ceiling": int(body.token_ceiling),
     }
     # #1378 review (race round 2): the busy decision is re-checked at the
     # write site. The claim can release between the entry read and the write

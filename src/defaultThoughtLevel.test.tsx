@@ -164,6 +164,7 @@ describe('composer rail lockstep (#685): picks move the default', () => {
         subagent_model: '',
         notify_on_success: false,
         enabled: true,
+        token_ceiling: 0,
         running: false,
         conversation_id: 42,
         next_fire_at: '',
