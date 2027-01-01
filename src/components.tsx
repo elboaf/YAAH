@@ -6164,7 +6164,11 @@ export function ConversationList({
                     maxLength={64}
                     onChange={(e) => setEditingWsLabel(e.target.value)}
                     onClick={(e) => e.stopPropagation()}
+                    onPointerDown={(e) => e.stopPropagation()}
                     onKeyDown={(e) => {
+                      // IME safety: Enter confirming a CJK composition must
+                      // never submit the label (same guard as the composer).
+                      if (e.nativeEvent.isComposing || e.keyCode === 229) return
                       if (e.key === 'Enter') {
                         e.preventDefault()
                         const trimmed = editingWsLabel.trim()
