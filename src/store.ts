@@ -780,6 +780,84 @@ export type TapeGateAction =
   | { op: 'set-plan'; callId: string; plan: string; convKey: string; tapeSeq?: number; epoch?: string }
   | { op: 'clear'; convKey: string }
 
+// ---------------------------------------------------------------------------
+// #1375: the blocked row - one derived state word per sidebar chat row.
+// Pure helpers only: the derivation reads state the client already holds
+// (the pending-card maps, the status/finished lanes, the error lane) and
+// never writes, never fetches, never calls a model.
+// ---------------------------------------------------------------------------
+
+/** Trim a reason line to the issue's ~80-char cap: cut at the last word
+ *  boundary that fits, ellipsis when cut. Whitespace collapses first. */
+export function trimReason(text: string, cap = 80): string {
+  const t = text.replace(/\s+/g, ' ').trim()
+  if (t.length <= cap) return t
+  const cut = t.slice(0, cap + 1)
+  const lastSpace = cut.lastIndexOf(' ')
+  const body = (lastSpace > cap * 0.5 ? cut.slice(0, lastSpace) : cut.slice(0, cap)).trimEnd()
+  return body + '\u2026'
+}
+
+/** The first line of a multi-line error, trimmed. The reason line quotes
+ *  trimmed EXISTING text - never generated, never paraphrased. */
+export function firstLine(text: string): string {
+  const line = text.split(/\r?\n/).find((l) => l.trim().length > 0) ?? ''
+  return trimReason(line)
+}
+
+/** The one derived state word for a sidebar chat row (#1375). Precedence
+ *  mirrors the #25 status slot: waiting (any user-blocking gate) > errored
+ *  (the newest run ended in error, nothing newer started) > running.
+ *  'done' is intentionally quiet: finished rows carry no word. 'never'
+ *  covers a chat that never had a run: no word, no noise. */
+export type RowStateWord =
+  | { kind: 'waiting'; reason: string; callId: string | null; answerable: boolean }
+  | { kind: 'errored'; reason: string }
+  | { kind: 'running'; reason: string }
+  | { kind: 'done' }
+  | { kind: 'never' }
+
+export function rowStateWord(input: {
+  question?: { question: string; callId: string } | null
+  approvalTool?: string | null
+  planPending?: boolean
+  activityLabel?: string | null
+  running: boolean
+  finishedError: boolean
+  errorText: string | null
+  hasRun: boolean
+}): RowStateWord {
+  // Waiting: the newest pending card is an ask_user or an approval gate.
+  // The reason is trimmed existing text - the question text, or the
+  // approval's action name. An ask_round (empty question) is still
+  // waiting, but its reason lives in the card rows, not the line.
+  if (input.question) {
+    return {
+      kind: 'waiting',
+      reason: trimReason(input.question.question),
+      callId: input.question.callId,
+      // Inline answer only for a plain ask_user with question text; an
+      // ask_round and any approval gate open the chat instead.
+      answerable: input.question.question.trim().length > 0,
+    }
+  }
+  if (input.approvalTool) {
+    return { kind: 'waiting', reason: trimReason(input.approvalTool), callId: null, answerable: false }
+  }
+  if (input.planPending) {
+    return { kind: 'waiting', reason: 'plan approval', callId: null, answerable: false }
+  }
+  // Errored: the newest run ended in error and no newer run started.
+  if (input.finishedError) {
+    return { kind: 'errored', reason: input.errorText ? firstLine(input.errorText) : '' }
+  }
+  if (input.running) {
+    return { kind: 'running', reason: input.activityLabel ? trimReason(input.activityLabel) : '' }
+  }
+  if (!input.hasRun) return { kind: 'never' }
+  return { kind: 'done' }
+}
+
 export function tapeQuestionAction(
   ev: {
     type?: string
