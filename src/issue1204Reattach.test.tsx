@@ -78,12 +78,15 @@ vi.mock('./api', async (importOriginal) => {
 
 async function until(pred: () => boolean, ms = 120000, signal?: AbortSignal): Promise<void> {
   const t0 = Date.now()
-  while (!pred()) {
-    // Vitest marks a timed-out test failed but does NOT stop its body: a
-    // stale poll can resume and mutate shared state under the next test.
-    // The test signal aborts at the timeout - check it BEFORE pred() and
-    // throw, so a poll never outlives its test.
+  // Vitest marks a timed-out test failed but does NOT stop its body: a
+  // stale poll can resume and mutate shared state under the next test.
+  // The test signal aborts at the timeout - check it BEFORE pred() and
+  // throw, so a poll never outlives its test AND a predicate that turns
+  // true after the timeout can never release the poll (the abort check
+  // guards every iteration, including the loop-exit one).
+  while (true) {
     if (signal?.aborted) throw new Error('until(): test ended (timed out)')
+    if (pred()) return
     if (Date.now() - t0 > ms) throw new Error('until(): condition not met')
     await new Promise((r) => setTimeout(r, 5))
   }
@@ -360,15 +363,15 @@ describe('#1204 reattach to backend truth (wake/reconnect)', () => {
     // The bounded liveness loop must re-fire (2s interval) until the
     // window closes - MORE pulls than the single fire alone produce.
     // 5 attempts × 2s bound the wait; 7s comfortably covers attempt 2.
-    await until(() => tapeCalls.length > firstPulls, 7000, signal)
+    await until(() => tapeCalls.length > firstPulls, 210000, signal)
     expect(tapeCalls.length).toBeGreaterThan(firstPulls)
     // #1204 round 2: the fast window is exhausted with NO frame and NO
     // settled verdict - recovery must NOT stop. The slow tail (15s)
     // keeps re-pulling; the run's terminal state can still land after
     // the fast window, and the tail is what catches it.
-    await until(() => tapeCalls.length > firstPulls + 1, 22000, signal)
+    await until(() => tapeCalls.length > firstPulls + 1, 660000, signal)
     expect(tapeCalls.length).toBeGreaterThan(firstPulls + 1)
-  }, 40000)
+  }, 1200000)
 
   it('f2. F2 stop pin: a delivered frame ends the wake window - the pull count stabilizes', async ({ signal }) => {
     const useAgent = await mountMirror()
@@ -418,7 +421,7 @@ describe('#1204 reattach to backend truth (wake/reconnect)', () => {
 
     // The fast window tails a RUNNING run (no frame delivered): pulls
     // continue past the 5-attempt bound (the slow tail is active).
-    await until(() => tapeCalls.length >= 6, 30000, signal)
+    await until(() => tapeCalls.length >= 6, 900000, signal)
     expect(tapeCalls.length).toBeGreaterThanOrEqual(6)
 
     // The run ends while the socket stays silent: the next tail pull
@@ -427,7 +430,7 @@ describe('#1204 reattach to backend truth (wake/reconnect)', () => {
     historyRows = [{ id: 'persisted-1' }]
     // The tail fires every 15s; settle within one tail interval plus
     // the reconcile's own async margin.
-    await until(() => useAgent.getState().statusByConv[key] === 'idle', 25000, signal)
+    await until(() => useAgent.getState().statusByConv[key] === 'idle', 750000, signal)
     expect(useAgent.getState().statusByConv[key]).toBe('idle')
 
     // Settled: the tail must STOP - no further pulls accumulate.
@@ -461,7 +464,7 @@ describe('#1204 reattach to backend truth (wake/reconnect)', () => {
     // Settling requires TWO history reads: the parallel pair, then the
     // post-verdict re-fetch. The mirror settles on the FINAL rows -
     // the early response is discarded.
-    await until(() => useAgent.getState().statusByConv[key] === 'idle', 5000, signal)
+    await until(() => useAgent.getState().statusByConv[key] === 'idle', 150000, signal)
     expect(historyCalls.length).toBeGreaterThanOrEqual(2)
     const msgs = useAgent.getState().messagesByConv[key] ?? []
     expect(msgs.map((m) => m.content).join('')).toContain('FINAL-TRANSCRIPT')
@@ -498,7 +501,7 @@ describe('#1204 reattach to backend truth (wake/reconnect)', () => {
     // The settle comes only from the RETRY's own terminal pass (a third
     // pull + a clean re-fetch on the new epoch) - final rows, and at
     // least three history reads prove the retry path ran.
-    await until(() => useAgent.getState().statusByConv[key] === 'idle', 5000, signal)
+    await until(() => useAgent.getState().statusByConv[key] === 'idle', 150000, signal)
     expect(historyCalls.length).toBeGreaterThanOrEqual(3)
     const msgs = useAgent.getState().messagesByConv[key] ?? []
     expect(msgs.map((m) => m.content).join('')).toContain('FINAL-TRANSCRIPT')

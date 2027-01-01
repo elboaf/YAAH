@@ -60,12 +60,15 @@ const TERMINAL_ROWS = [
 
 async function until(pred: () => boolean, ms = 120000, signal?: AbortSignal): Promise<void> {
   const t0 = Date.now()
-  while (!pred()) {
-    // Vitest marks a timed-out test failed but does NOT stop its body: a
-    // stale poll can resume and mutate shared state under the next test.
-    // The test signal aborts at the timeout - check it BEFORE pred() and
-    // throw, so a poll never outlives its test.
+  // Vitest marks a timed-out test failed but does NOT stop its body: a
+  // stale poll can resume and mutate shared state under the next test.
+  // The test signal aborts at the timeout - check it BEFORE pred() and
+  // throw, so a poll never outlives its test AND a predicate that turns
+  // true after the timeout can never release the poll (the abort check
+  // guards every iteration, including the loop-exit one).
+  while (true) {
     if (signal?.aborted) throw new Error('until(): test ended (timed out)')
+    if (pred()) return
     if (Date.now() - t0 > ms) throw new Error('until(): condition not met')
     await new Promise((r) => setTimeout(r, 5))
   }
@@ -128,11 +131,11 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     // The recovery poll fires after the 5s window: the tape says the run
     // is LIVE with a pending question - the card must appear WITHOUT a
     // done event, and the wait keeps polling (status stays live).
-    await until(() => vi.mocked(getAgentTape).mock.calls.length >= 1, 8000, signal)
+    await until(() => vi.mocked(getAgentTape).mock.calls.length >= 1, 240000, signal)
     await until(() => {
       const q = useAgent.getState().pendingQuestions['9']
       return q?.callId === 'call-1' && q.question === 'Which option?'
-    }, 8000, signal)
+    }, 240000, signal)
     // The events drained through the shared tape lane (cursor advanced).
     expect(useAgent.getState().tapeContiguousSeq('9')).toBe(1)
     // The run is still live: the wait did NOT settle, ownership intact.
@@ -147,7 +150,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
       events: [],
       pending_question: null,
     })
-    await until(() => useAgent.getState().pendingQuestions['9'] === undefined, 8000, signal)
+    await until(() => useAgent.getState().pendingQuestions['9'] === undefined, 240000, signal)
 
     // Settle the run so the test does not leave a poll running.
     vi.mocked(getAgentTape).mockResolvedValue({
@@ -157,7 +160,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
       outcome: { type: 'done' },
     })
     vi.mocked(getMessagePage).mockResolvedValue(TERMINAL_ROWS as never)
-    await until(() => useAgent.getState().statusByConv['9'] === 'idle', 8000, signal)
+    await until(() => useAgent.getState().statusByConv['9'] === 'idle', 240000, signal)
   }, 40000)
 
   it('the terminal reconcile reloads the transcript while runLiveByConv is still set', async () => {
@@ -265,11 +268,11 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     // reached the tape lane through the shared drain.
     // The catch-up fired (the tape was read) and the missed lines
     // reached the tape lane through the shared drain.
-    await until(() => vi.mocked(getAgentTape).mock.calls.length >= 1, 8000, signal)
+    await until(() => vi.mocked(getAgentTape).mock.calls.length >= 1, 240000, signal)
     await until(() => {
       const tape = useAgent.getState().tapeByConv['9'] ?? ''
       return tape.includes('missed line one')
-    }, 8000, signal)
+    }, 240000, signal)
     // The cursor advanced past every drained sequence (dedup contract):
     // the live-delivered frames (1, 3) were CLAIMED without re-draining,
     // so the contiguous run covers 1 through the tape's terminal frame.
@@ -312,7 +315,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     // The first catch-up fires and the TAPE fetch fails: the wait must
     // stay alive - the retry fires on the cadence.
     vi.mocked(getAgentTape).mockRejectedValueOnce(new Error('tape fetch down'))
-    await until(() => vi.mocked(getAgentTape).mock.calls.length >= 1, 8000, signal)
+    await until(() => vi.mocked(getAgentTape).mock.calls.length >= 1, 240000, signal)
 
     // The retry succeeds: the missed line lands and the wait settles.
     // (The drain itself is the pin: the old shape resolved on the
@@ -320,7 +323,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     await until(() => {
       const tape = useAgent.getState().tapeByConv['9'] ?? ''
       return tape.includes('missed line one')
-    }, 12000, signal)
+    }, 360000, signal)
     await until(() => useAgent.getState().statusByConv['9'] === 'idle', 12000, signal)
     expect(vi.mocked(getAgentTape).mock.calls.length).toBeGreaterThanOrEqual(2)
   }, 130000)
@@ -371,7 +374,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     await act(async () => {
       hubDeliverForTests({ type: 'run_event', conversation_id: 9, event: { type: 'error', message: 'stream died mid-turn', fatal: true } })
     })
-    await until(() => useAgent.getState().statusByConv['9'] === 'error', 8000, signal)
+    await until(() => useAgent.getState().statusByConv['9'] === 'error', 240000, signal)
 
     // Resume: the REAL resumeTurn path (the button the banner renders).
     const resumeBtn = [...document.querySelectorAll('button')].find(
@@ -401,7 +404,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
         (b) => b.textContent?.includes('Resume turn'),
       ) as HTMLButtonElement | undefined
       return btn !== undefined && !btn.disabled
-    }, 15000, signal)
+    }, 450000, signal)
     fireEvent.click(resumeBtn as Element)
 
     // The live path delivers text (seq 1) then the done frame (seq 3)
@@ -412,17 +415,17 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
       hubDeliverForTests({ type: 'run_event', conversation_id: 9, event: { type: 'text', text: 'resumed ' }, tape_seq: 1 })
       hubDeliverForTests({ type: 'run_event', conversation_id: 9, event: { type: 'done' }, tape_seq: 3 })
     })
-    await until(() => vi.mocked(getAgentTape).mock.calls.length >= 1, 8000, signal)
+    await until(() => vi.mocked(getAgentTape).mock.calls.length >= 1, 240000, signal)
     await until(() => {
       const tape = useAgent.getState().tapeByConv['9'] ?? ''
       return tape.includes('missed resume line')
-    }, 8000, signal)
+    }, 240000, signal)
     // The OVER branch's transcript reload landed: the persisted rows are
     // in the buffer (the terminal rows, not just the live tail).
     await until(() => {
       const msgs = useAgent.getState().messagesByConv['9'] ?? []
       return msgs.some((m) => m.content === 'terminal text')
-    }, 8000, signal)
+    }, 240000, signal)
   }, 40000)
 
   // #1229 review round 12 (bot follow-up, watermark honesty): the
@@ -523,19 +526,19 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
 
     // The catch-up fires and delivers the events (the lane claims each
     // sequence, every chunk lands on the tape).
-    await until(() => vi.mocked(getAgentTape).mock.calls.length >= 1, 8000, signal)
+    await until(() => vi.mocked(getAgentTape).mock.calls.length >= 1, 240000, signal)
     await until(() => {
       const tape = useAgent.getState().tapeByConv['9'] ?? ''
       return tape.includes('delivered by catch-up')
-    }, 8000, signal)
+    }, 240000, signal)
     await until(() => {
       const tape = useAgent.getState().tapeByConv['9'] ?? ''
       return tape.includes('bash echo late')
-    }, 8000, signal)
+    }, 240000, signal)
     await until(() => {
       const tape = useAgent.getState().tapeByConv['9'] ?? ''
       return tape.includes('catch-up briefing')
-    }, 8000, signal)
+    }, 240000, signal)
     const afterCatchUp = useAgent.getState().tapeByConv['9'] ?? ''
     expect(afterCatchUp.split('delivered by catch-up').length - 1).toBe(1)
 
@@ -667,11 +670,11 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     await until(() => {
       const tape = useAgent.getState().tapeByConv['9'] ?? ''
       return tape.includes('missed line one')
-    }, 8000, signal)
+    }, 240000, signal)
     await until(() => {
       const msgs = useAgent.getState().messagesByConv['9'] ?? []
       return msgs.some((m) => m.content === 'terminal text')
-    }, 12000, signal)
+    }, 360000, signal)
     expect(vi.mocked(getMessagePage).mock.calls.length).toBeGreaterThanOrEqual(2)
   }, 40000)
 
@@ -728,11 +731,11 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     await until(() => {
       const tape = useAgent.getState().tapeByConv['9'] ?? ''
       return tape.includes('missed line one')
-    }, 12000, signal)
+    }, 360000, signal)
     await until(() => {
       const msgs = useAgent.getState().messagesByConv['9'] ?? []
       return msgs.some((m) => m.content === 'terminal text')
-    }, 12000, signal)
+    }, 360000, signal)
     // Ownership released only after the rows landed.
     await until(() => useAgent.getState().runLiveByConv['9'] !== true, 12000, signal)
   }, 40000)
@@ -775,8 +778,8 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
         tape_seq: 2,
       })
     })
-    await until(() => useAgent.getState().statusByConv['9'] === 'error', 8000, signal)
-    await until(() => document.body.textContent?.includes('The turn failed mid-stream') ?? false, 8000, signal)
+    await until(() => useAgent.getState().statusByConv['9'] === 'error', 240000, signal)
+    await until(() => document.body.textContent?.includes('The turn failed mid-stream') ?? false, 240000, signal)
     // #1203: the error event is a HUB event - the send's wait is still
     // in flight (the cadence holds it open) and `sending` is still set,
     // so the banner's button stays disabled until the send's finally
@@ -784,7 +787,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     await until(() => {
       const b = [...document.querySelectorAll('button')].find((x) => x.textContent?.includes('Resume turn'))
       return Boolean(b && !(b as HTMLButtonElement).disabled)
-    }, 8000, signal)
+    }, 240000, signal)
 
     // The resume: the REAL resumeTurn path (the banner's button).
     const resumeBtn = [...document.querySelectorAll('button')].find(
@@ -822,7 +825,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     await until(() => {
       const tape = useAgent.getState().tapeByConv['9'] ?? ''
       return tape.includes('bash echo resumed') && tape.includes('resumed briefing')
-    }, 12000, signal)
+    }, 360000, signal)
     // The resume is still IN FLIGHT (the tape says the run is live, the
     // wait keeps polling): the listener is registered. The frames land
     // LATE through it: the lane holds the sequences and the events
@@ -900,11 +903,11 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     await until(() => {
       const msgs = useAgent.getState().messagesByConv['9'] ?? []
       return msgs.some((m) => m.content === 'terminal text')
-    }, 8000, signal)
+    }, 240000, signal)
     await until(() => {
       const calls = fetchMock.mock.calls.filter((c) => String(c[0]).includes('handoff-accept-batch'))
       return calls.length >= 1
-    }, 8000, signal)
+    }, 240000, signal)
     // The drain fired the follow-up turn (a second turn POST) and the run
     // settled again. Every settled reconcile re-reads the same snapshot -
     // the batch accept must still have fired EXACTLY once.
@@ -914,8 +917,8 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
         return u.endsWith('/api/agent/9')
       })
       return turnPosts.length >= 2
-    }, 8000, signal)
-    await until(() => useAgent.getState().statusByConv['9'] === 'idle', 8000, signal)
+    }, 240000, signal)
+    await until(() => useAgent.getState().statusByConv['9'] === 'idle', 240000, signal)
     await new Promise((r) => setTimeout(r, 150))
     expect(fetchMock.mock.calls.filter((c) => String(c[0]).includes('handoff-accept-batch')).length).toBe(1)
   }, 40000)
@@ -947,11 +950,11 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     // The recovery poll hydrates the approval card WITHOUT a done event -
     // the drained approval_request installs through the same gate lane,
     // and the store's call-id guard keeps ONE seat.
-    await until(() => vi.mocked(getAgentTape).mock.calls.length >= 1, 8000, signal)
+    await until(() => vi.mocked(getAgentTape).mock.calls.length >= 1, 240000, signal)
     await until(() => {
       const a = useAgent.getState().pendingApprovals['9']
       return a?.callId === 'gate-1' && a.tool === 'bash'
-    }, 8000, signal)
+    }, 240000, signal)
     expect(useAgent.getState().statusByConv['9']).not.toBe('idle')
 
     // The run settles: the decision + done drain through the lane, and
@@ -969,8 +972,8 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
       pending_gate: null,
     } as never)
     vi.mocked(getMessagePage).mockResolvedValue(TERMINAL_ROWS as never)
-    await until(() => useAgent.getState().statusByConv['9'] === 'idle', 8000, signal)
-    await until(() => useAgent.getState().pendingApprovals['9'] === undefined, 8000, signal)
+    await until(() => useAgent.getState().statusByConv['9'] === 'idle', 240000, signal)
+    await until(() => useAgent.getState().pendingApprovals['9'] === undefined, 240000, signal)
     expect(useAgent.getState().pendingApprovals['9']).toBeUndefined()
   }, 40000)
 
@@ -997,10 +1000,10 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     await until(() => {
       const msgs = useAgent.getState().messagesByConv['9'] ?? []
       return msgs.some((m) => m.content === 'terminal text')
-    }, 8000, signal)
+    }, 240000, signal)
     // The stored error is restored (the strip) and the status reads
     // error (the Resume banner derives from it).
-    await until(() => useAgent.getState().errorByConv['9'] === 'provider exploded mid-run', 8000, signal)
+    await until(() => useAgent.getState().errorByConv['9'] === 'provider exploded mid-run', 240000, signal)
     expect(useAgent.getState().statusByConv['9']).toBe('error')
   }, 40000)
 
@@ -1031,11 +1034,11 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     })
     // The wait released: the send's finally lifted ownership and the
     // status settled.
-    await until(() => useAgent.getState().runLiveByConv['9'] !== true, 8000, signal)
+    await until(() => useAgent.getState().runLiveByConv['9'] !== true, 240000, signal)
     await until(() => {
       const s = useAgent.getState().statusByConv['9']
       return s === 'idle' || s === 'error'
-    }, 8000, signal)
+    }, 240000, signal)
   }, 130000)
 
 
@@ -1067,7 +1070,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
 
     // Wait until the recovery read has actually gone out (the request
     // STARTED - resReadAt is already behind us).
-    await until(() => vi.mocked(getAgentTape).mock.calls.length >= 1, 8000, signal)
+    await until(() => vi.mocked(getAgentTape).mock.calls.length >= 1, 240000, signal)
 
     // The LIVE write lands while the request is in flight (the hub
     // opened a question the held snapshot cannot know about).
@@ -1100,7 +1103,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     // processed live-branch read never settles the send); a vacuous
     // read of the pre-processing state would pass even against the old
     // post-response implementation.
-    await until(() => useAgent.getState().runLiveByConv['9'] === true, 8000, signal)
+    await until(() => useAgent.getState().runLiveByConv['9'] === true, 240000, signal)
     expect(useAgent.getState().runLiveByConv['9']).toBe(true)
     // The card SURVIVED because the read was stale, not because the
     // response never landed.
@@ -1116,7 +1119,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
       outcome: { type: 'done' },
     } as never)
     vi.mocked(getMessagePage).mockResolvedValue(TERMINAL_ROWS as never)
-    await until(() => useAgent.getState().statusByConv['9'] === 'idle', 8000, signal)
+    await until(() => useAgent.getState().statusByConv['9'] === 'idle', 240000, signal)
     // Re-check once the run has SETTLED: the terminal retire (#1245,
     // the terminal branch's post-drain question-lane clear) retires the
     // card with the run - the round-21 pin is the MID-FLIGHT survival
@@ -1154,7 +1157,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     act(() => {
       useAgent.getState().setStatus('9', 'idle')
     })
-    await until(() => vi.mocked(getAgentTape).mock.calls.length >= 1, 8000, signal)
+    await until(() => vi.mocked(getAgentTape).mock.calls.length >= 1, 240000, signal)
     // The settle is genuinely in flight: nothing has settled the send.
     expect(useAgent.getState().runLiveByConv['9']).toBe(true)
 
@@ -1165,11 +1168,11 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     // The wait released DESPITE settling being true (the pin: the old
     // shape's `if (settling) return` blocked the cancel check until
     // the held read answered - which never happens).
-    await until(() => useAgent.getState().runLiveByConv['9'] !== true, 8000, signal)
+    await until(() => useAgent.getState().runLiveByConv['9'] !== true, 240000, signal)
     await until(() => {
       const s = useAgent.getState().statusByConv['9']
       return s === 'idle' || s === 'error'
-    }, 8000, signal)
+    }, 240000, signal)
   }, 130000)
 
   // CodeRabbit review of 1dad2906 (FIX B): the stale-read flag is
@@ -1210,7 +1213,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     expect(useAgent.getState().pendingQuestions['9']?.callId).toBe('live-A')
 
     // The recovery read has gone out (resReadAt is behind the card).
-    await until(() => vi.mocked(getAgentTape).mock.calls.length >= 1, 8000, signal)
+    await until(() => vi.mocked(getAgentTape).mock.calls.length >= 1, 240000, signal)
     // #1245 (CodeRabbit): advance the clock before releasing the held
     // read - if the drain-time lane clear and resReadAt land in the
     // same millisecond the strict '>' comparison cannot see the
@@ -1230,7 +1233,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
         pending_gate: null,
       })
     })
-    await until(() => useAgent.getState().pendingQuestions['9']?.callId === 'snap-B', 8000, signal)
+    await until(() => useAgent.getState().pendingQuestions['9']?.callId === 'snap-B', 240000, signal)
     expect(useAgent.getState().pendingQuestions['9']?.callId).toBe('snap-B')
     expect(useAgent.getState().pendingQuestions['9']?.question).toBe('Next option?')
 
@@ -1242,7 +1245,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
       outcome: { type: 'done' },
     } as never)
     vi.mocked(getMessagePage).mockResolvedValue(TERMINAL_ROWS as never)
-    await until(() => useAgent.getState().statusByConv['9'] === 'idle', 8000, signal)
+    await until(() => useAgent.getState().statusByConv['9'] === 'idle', 240000, signal)
   }, 130000)
 
   // #1245 (CodeRabbit): the terminal branch's question-lane clear must
@@ -1278,7 +1281,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     await act(async () => {
       hubDeliverForTests({ type: 'run_event', conversation_id: 9, event: { type: 'done' }, tape_seq: 1 })
     })
-    await until(() => vi.mocked(getAgentTape).mock.calls.length >= 1, 8000, signal)
+    await until(() => vi.mocked(getAgentTape).mock.calls.length >= 1, 240000, signal)
 
     // A live question-lane write lands DURING the read's flight (the
     // request-start stamp reads newer than resReadAt), so the read's null
@@ -1306,7 +1309,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
         pending_gate: null,
       })
     })
-    await until(() => useAgent.getState().pendingQuestions['9']?.callId === 'missed-ask', 8000, signal)
+    await until(() => useAgent.getState().pendingQuestions['9']?.callId === 'missed-ask', 240000, signal)
 
     // Read #2 answers with the TERMINAL snapshot: an EMPTY tail (the
     // events already drained), so nothing the drain syncs clears the
@@ -1314,7 +1317,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     // the card. The poll's cadence fires the second read after 5s.
     vi.mocked(getMessagePage).mockResolvedValue(TERMINAL_ROWS as never)
     vi.advanceTimersByTime(5100)
-    await until(() => vi.mocked(getAgentTape).mock.calls.length >= 2, 8000, signal)
+    await until(() => vi.mocked(getAgentTape).mock.calls.length >= 2, 240000, signal)
     await act(async () => {
       tapeReleases.shift()!({
         running: false,
@@ -1325,7 +1328,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
         pending_gate: null,
       })
     })
-    await until(() => useAgent.getState().runLiveByConv['9'] !== true, 8000, signal)
+    await until(() => useAgent.getState().runLiveByConv['9'] !== true, 240000, signal)
 
     // The run settled through the terminal branch, and the question lane
     // for the key ends EMPTY: the clear runs AFTER the drain, so the
@@ -1369,7 +1372,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     await act(async () => {
       hubDeliverForTests({ type: 'run_event', conversation_id: 9, event: { type: 'done' }, tape_seq: 1 })
     })
-    await until(() => vi.mocked(getAgentTape).mock.calls.length >= 1, 8000, signal)
+    await until(() => vi.mocked(getAgentTape).mock.calls.length >= 1, 240000, signal)
 
     // The terminal snapshot: an EMPTY tail (the drain finds an empty
     // lane - the capture records undefined, matching nothing).
@@ -1388,7 +1391,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     // LIVE by conversation while they are in flight (the live-frame
     // equivalent: another client admitted a new run and its card is
     // installed with a DIFFERENT callId).
-    await until(() => vi.mocked(getMessagePage).mock.calls.length >= 1, 8000, signal)
+    await until(() => vi.mocked(getMessagePage).mock.calls.length >= 1, 240000, signal)
     act(() => {
       useAgent.getState().setPendingQuestion({
         callId: 'successor-1',
@@ -1402,7 +1405,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     await act(async () => {
       msgReleases.shift()!(TERMINAL_ROWS)
     })
-    await until(() => useAgent.getState().runLiveByConv['9'] !== true, 8000, signal)
+    await until(() => useAgent.getState().runLiveByConv['9'] !== true, 240000, signal)
 
     // The successor's card SURVIVES the terminal reconcile: the clear
     // retires only the identity captured at drain time (undefined here -

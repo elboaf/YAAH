@@ -59,12 +59,15 @@ beforeEach(() => {
 
 async function until(pred: () => boolean, ms = 60000, signal?: AbortSignal): Promise<void> {
   const t0 = Date.now()
-  while (!pred()) {
-    // Vitest marks a timed-out test failed but does NOT stop its body: a
-    // stale poll can resume and mutate shared state under the next test.
-    // The test signal aborts at the timeout - check it BEFORE pred() and
-    // throw, so a poll never outlives its test.
+  // Vitest marks a timed-out test failed but does NOT stop its body: a
+  // stale poll can resume and mutate shared state under the next test.
+  // The test signal aborts at the timeout - check it BEFORE pred() and
+  // throw, so a poll never outlives its test AND a predicate that turns
+  // true after the timeout can never release the poll (the abort check
+  // guards every iteration, including the loop-exit one).
+  while (true) {
     if (signal?.aborted) throw new Error('until(): test ended (timed out)')
+    if (pred()) return
     if (Date.now() - t0 > ms) throw new Error('until(): condition not met')
     await new Promise((r) => setTimeout(r, 2))
   }
@@ -225,6 +228,20 @@ describe('#83 speech process queue', () => {
     p.stop(0)
     await until(() => !p.current.speaking, undefined, signal)
   }, 130000)
+
+  // #1491 review round (#1492 re-check): a predicate that turns true
+  // AFTER the test ended must never release the poll. Vitest does not
+  // stop a timed-out test body - if until() evaluated pred() before the
+  // abort check (or only inside the loop body), a stale poll could see
+  // the condition true and return, letting the old test's body run on
+  // and mutate the shared audio lane under the next test.
+  it('an aborted signal throws even when the predicate is already true', async () => {
+    const ctrl = new AbortController()
+    ctrl.abort()
+    await expect(until(() => true, undefined, ctrl.signal)).rejects.toThrow(
+      'until(): test ended (timed out)'
+    )
+  })
 })
 
 // The player is a singleton, but tests hand-build a fresh instance per

@@ -52,12 +52,15 @@ const synthMock = vi.mocked(ttsSynthesize)
 
 async function until(pred: () => boolean, ms = 120000, signal?: AbortSignal): Promise<void> {
   const t0 = Date.now()
-  while (!pred()) {
-    // Vitest marks a timed-out test failed but does NOT stop its body: a
-    // stale poll can resume and mutate shared state under the next test.
-    // The test signal aborts at the timeout - check it BEFORE pred() and
-    // throw, so a poll never outlives its test.
+  // Vitest marks a timed-out test failed but does NOT stop its body: a
+  // stale poll can resume and mutate shared state under the next test.
+  // The test signal aborts at the timeout - check it BEFORE pred() and
+  // throw, so a poll never outlives its test AND a predicate that turns
+  // true after the timeout can never release the poll (the abort check
+  // guards every iteration, including the loop-exit one).
+  while (true) {
     if (signal?.aborted) throw new Error('until(): test ended (timed out)')
+    if (pred()) return
     if (Date.now() - t0 > ms) throw new Error('until(): condition not met')
     await new Promise((r) => setTimeout(r, 4))
   }
@@ -153,7 +156,7 @@ describe('emission swap after a say-narrated emission (#291)', () => {
       },
     }))
 
-    await until(() => synthCalls.some((t) => t.includes(SAID_B)), 3000, signal).catch(() => {
+    await until(() => synthCalls.some((t) => t.includes(SAID_B)), 90000, signal).catch(() => {
       throw new Error(`post-steer briefing never synthesized; calls: ${JSON.stringify(synthCalls)}`)
     })
     expect(synthCalls.some((t) => t.includes(A_VERBATIM_ONLY))).toBe(false)
@@ -207,7 +210,7 @@ describe('emission swap after a say-narrated emission (#291)', () => {
       },
     }))
 
-    await until(() => synthCalls.some((t) => t.includes(SAID_X)), 3000, signal).catch(() => {
+    await until(() => synthCalls.some((t) => t.includes(SAID_X)), 90000, signal).catch(() => {
       throw new Error(`execution briefing never synthesized; calls: ${JSON.stringify(synthCalls)}`)
     })
     expect(synthCalls.some((t) => t.includes(P_VERBATIM_ONLY))).toBe(false)

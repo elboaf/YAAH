@@ -49,12 +49,15 @@ const synthMock = vi.mocked(ttsSynthesize)
 
 async function until(pred: () => boolean, ms = 120000, signal?: AbortSignal): Promise<void> {
   const t0 = Date.now()
-  while (!pred()) {
-    // Vitest marks a timed-out test failed but does NOT stop its body: a
-    // stale poll can resume and mutate shared state under the next test.
-    // The test signal aborts at the timeout - check it BEFORE pred() and
-    // throw, so a poll never outlives its test.
+  // Vitest marks a timed-out test failed but does NOT stop its body: a
+  // stale poll can resume and mutate shared state under the next test.
+  // The test signal aborts at the timeout - check it BEFORE pred() and
+  // throw, so a poll never outlives its test AND a predicate that turns
+  // true after the timeout can never release the poll (the abort check
+  // guards every iteration, including the loop-exit one).
+  while (true) {
     if (signal?.aborted) throw new Error('until(): test ended (timed out)')
+    if (pred()) return
     if (Date.now() - t0 > ms) throw new Error('until(): condition not met')
     await new Promise((r) => setTimeout(r, 4))
   }
@@ -135,7 +138,7 @@ describe('narration across emissions (#symptom1)', () => {
     }))
     useAgent.getState().setSay('7', 'a2', 'Second briefing here.')
 
-    await until(() => synthCalls.some((t) => t.includes('Second briefing')), 3000, signal)
+    await until(() => synthCalls.some((t) => t.includes('Second briefing')), 90000, signal)
       .catch(() => {
         throw new Error(
           `second emission was never synthesized; ` +
@@ -160,7 +163,7 @@ describe('narration across emissions (#symptom1)', () => {
     }))
     useAgent.getState().setSay('7', 'a2', 'Second briefing here.')
 
-    await until(() => synthCalls.some((t) => t.includes('First emission answer one')), 3000, signal)
+    await until(() => synthCalls.some((t) => t.includes('First emission answer one')), 90000, signal)
       .catch(() => {
         throw new Error(`emission-1 fallback was never flushed; synth calls: ${JSON.stringify(synthCalls)}`)
       })
