@@ -41,9 +41,14 @@ import { ttsStop } from './api'
 
 const ttsStopMock = vi.mocked(ttsStop)
 
-async function until(pred: () => boolean, ms = 120000): Promise<void> {
+async function until(pred: () => boolean, ms = 120000, signal?: AbortSignal): Promise<void> {
   const t0 = Date.now()
   while (!pred()) {
+    // Vitest marks a timed-out test failed but does NOT stop its body: a
+    // stale poll can resume and mutate shared state under the next test.
+    // The test signal aborts at the timeout - check it BEFORE pred() and
+    // throw, so a poll never outlives its test.
+    if (signal?.aborted) throw new Error('until(): test ended (timed out)')
     if (Date.now() - t0 > ms) throw new Error('until(): condition not met')
     await new Promise((r) => setTimeout(r, 4))
   }
@@ -103,19 +108,19 @@ describe('#717 ptt press stops narration', () => {
     useTts.getState().stop()
   })
 
-  it('dispatching ptt-press stops narration synchronously', async () => {
+  it('dispatching ptt-press stops narration synchronously', async ({ signal }) => {
     render(<ChatPanel />)
 
     // Start narration: speak a message so a live utterance is playing.
     useTts.getState().speakMessage('a1', 'Now narrating a long answer.')
-    await until(() => useTts.getState().speaking)
+    await until(() => useTts.getState().speaking, undefined, signal)
 
     // The mic is taken: this is the moment narration must be dropped.
     window.dispatchEvent(new CustomEvent('ptt-press'))
 
     // stop() floors the backend (ttsStop) — the whole lane is dropped, not
     // left running for the rest of the hold.
-    await until(() => ttsStopMock.mock.calls.length > 0)
+    await until(() => ttsStopMock.mock.calls.length > 0, undefined, signal)
     expect(useTts.getState().speaking).toBe(false)
-  })
+  }, 130000)
 })

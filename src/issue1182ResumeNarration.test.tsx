@@ -42,9 +42,14 @@ import { useAgent } from './store'
 import { hubResetForTests, hubDeliverForTests } from './runHub'
 import { useTts } from './speech'
 
-async function until(pred: () => boolean, ms = 120000): Promise<void> {
+async function until(pred: () => boolean, ms = 120000, signal?: AbortSignal): Promise<void> {
   const t0 = Date.now()
   while (!pred()) {
+    // Vitest marks a timed-out test failed but does NOT stop its body: a
+    // stale poll can resume and mutate shared state under the next test.
+    // The test signal aborts at the timeout - check it BEFORE pred() and
+    // throw, so a poll never outlives its test.
+    if (signal?.aborted) throw new Error('until(): test ended (timed out)')
     if (Date.now() - t0 > ms) throw new Error('until(): condition not met')
     await new Promise((r) => setTimeout(r, 4))
   }
@@ -154,7 +159,7 @@ describe('#1182 resumeTurn owns the stream: narration + feed cleanup', () => {
     useTts.getState().stop()
   })
 
-  it('resumeTurn sets ownership, narrates the resumed briefing, and clears ownership at run end', async () => {
+  it('resumeTurn sets ownership, narrates the resumed briefing, and clears ownership at run end', async ({ signal }) => {
     render(<ChatPanel />)
     const { typeIntoComposer } = await import('./composer/testUtils')
 
@@ -162,7 +167,7 @@ describe('#1182 resumeTurn owns the stream: narration + feed cleanup', () => {
     const box = document.querySelector('[role="textbox"]') as HTMLElement
     await typeIntoComposer(box, 'do the thing')
     fireEvent.keyDown(box, { key: 'Enter' })
-    await until(() => turnRequests.length === 1)
+    await until(() => turnRequests.length === 1, undefined, signal)
     // The FIRST turn dies mid-run: text, then a fatal error. The error
     // event latches the turn-error banner (#39) and the run-end
     // narration effect settles the failed row silently.
@@ -171,9 +176,9 @@ describe('#1182 resumeTurn owns the stream: narration + feed cleanup', () => {
       { type: 'say', text: FAILED_BRIEFING },
       { type: 'error', message: 'stream died mid-turn', fatal: true },
     ])
-    await until(() => useAgent.getState().statusByConv['9'] === 'error')
+    await until(() => useAgent.getState().statusByConv['9'] === 'error', undefined, signal)
     // The banner is up; ownership was lifted at the failed run's end.
-    await until(() => document.body.textContent?.includes('The turn failed mid-stream') ?? false)
+    await until(() => document.body.textContent?.includes('The turn failed mid-stream') ?? false, undefined, signal)
     await waitFor(() => {
       if (useAgent.getState().runLiveByConv['9']) {
         throw new Error('ownership not lifted after the failed run')
@@ -190,7 +195,7 @@ describe('#1182 resumeTurn owns the stream: narration + feed cleanup', () => {
     // Ownership is set BEFORE the resumed status: the narration guard
     // (streaming without local ownership IS the mirrored-run case) must
     // NOT suppress the resumed turn's briefing.
-    await until(() => turnRequests.length === 2)
+    await until(() => turnRequests.length === 2, undefined, signal)
     expect(turnRequests[1].resume).toBe(true)
     // The RESUMED turn completes with its own briefing.
     void scriptRun([
@@ -203,12 +208,12 @@ describe('#1182 resumeTurn owns the stream: narration + feed cleanup', () => {
     // the resumed turn must not re-speak it (the run-end latch holds).
     const failedCount = synthCalls.filter((t) => t.includes(FAILED_BRIEFING)).length
     expect(failedCount).toBeGreaterThanOrEqual(1)
-    await until(() => synthCalls.some((t) => t.includes(RESUMED_BRIEFING)))
+    await until(() => synthCalls.some((t) => t.includes(RESUMED_BRIEFING)), undefined, signal)
     expect(synthCalls.filter((t) => t.includes(FAILED_BRIEFING))).toHaveLength(failedCount)
 
     // Feed cleanup: the run-end transition closed the narration feed and
     // lifted the ownership flag, exactly like send()'s finally.
-    await until(() => useAgent.getState().statusByConv['9'] === 'idle')
+    await until(() => useAgent.getState().statusByConv['9'] === 'idle', undefined, signal)
     await waitFor(() => {
       if (useAgent.getState().runLiveByConv['9']) {
         throw new Error('resumeTurn did not lift ownership in its finally')
@@ -217,5 +222,5 @@ describe('#1182 resumeTurn owns the stream: narration + feed cleanup', () => {
     // No narration is left speaking after the feed closed.
     await new Promise((r) => setTimeout(r, 100))
     expect(useTts.getState().speaking).toBe(false)
-  })
+  }, 130000)
 })

@@ -47,9 +47,14 @@ import { ttsSynthesize } from './api'
 
 const synthMock = vi.mocked(ttsSynthesize)
 
-async function until(pred: () => boolean, ms = 120000): Promise<void> {
+async function until(pred: () => boolean, ms = 120000, signal?: AbortSignal): Promise<void> {
   const t0 = Date.now()
   while (!pred()) {
+    // Vitest marks a timed-out test failed but does NOT stop its body: a
+    // stale poll can resume and mutate shared state under the next test.
+    // The test signal aborts at the timeout - check it BEFORE pred() and
+    // throw, so a poll never outlives its test.
+    if (signal?.aborted) throw new Error('until(): test ended (timed out)')
     if (Date.now() - t0 > ms) throw new Error('until(): condition not met')
     await new Promise((r) => setTimeout(r, 4))
   }
@@ -115,7 +120,7 @@ describe('narration across emissions (#symptom1)', () => {
     useTts.getState().stop()
   })
 
-  it('speaks every briefing: later emissions are not stuck behind the first', async () => {
+  it('speaks every briefing: later emissions are not stuck behind the first', async ({ signal }) => {
     render(<ChatPanel />)
 
     // Emission 1 ends unbriefed; emission 2 streams in and gets a briefing.
@@ -130,16 +135,16 @@ describe('narration across emissions (#symptom1)', () => {
     }))
     useAgent.getState().setSay('7', 'a2', 'Second briefing here.')
 
-    await until(() => synthCalls.some((t) => t.includes('Second briefing')), 3000)
+    await until(() => synthCalls.some((t) => t.includes('Second briefing')), 3000, signal)
       .catch(() => {
         throw new Error(
           `second emission was never synthesized; ` +
             `synth calls were: ${JSON.stringify(synthCalls)}`,
         )
       })
-  })
+  }, 130000)
 
-  it('flushes held sentences when an emission ends without a <say> tag', async () => {
+  it('flushes held sentences when an emission ends without a <say> tag', async ({ signal }) => {
     render(<ChatPanel />)
 
     // Emission 1 never receives a briefing; emission 2 arrives (swap) and is
@@ -155,9 +160,9 @@ describe('narration across emissions (#symptom1)', () => {
     }))
     useAgent.getState().setSay('7', 'a2', 'Second briefing here.')
 
-    await until(() => synthCalls.some((t) => t.includes('First emission answer one')), 3000)
+    await until(() => synthCalls.some((t) => t.includes('First emission answer one')), 3000, signal)
       .catch(() => {
         throw new Error(`emission-1 fallback was never flushed; synth calls: ${JSON.stringify(synthCalls)}`)
       })
-  })
+  }, 130000)
 })
