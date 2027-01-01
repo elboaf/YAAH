@@ -1937,18 +1937,20 @@ async def edit_file(workspace: str, path: str, old_text: str, new_text: str,
     if special is not None:
         return special
     try:
-        # #1362: the read lives INSIDE the try, and the write follows the
-        # witness check with no await between them - an await before the
-        # read would let a concurrent edit land a different snapshot, and
-        # this call would then write its stale text back over it.
+        # #1362: the witness check runs BEFORE the snapshot read. The
+        # check itself is the only await ahead of the mutation: everything
+        # after it - the read, the match checks, the write - is synchronous,
+        # so no concurrent asyncio task can slip a different snapshot in
+        # between validation and mutation (a check-after-read window let a
+        # concurrent edit land, then this call wrote its stale text back).
+        pending = None if _no_journal else await _journal_begin(
+            workspace, conversation_id, path)
         text = p.read_text(encoding="utf-8")
         count = text.count(old_text)
         if count == 0:
             return {"error": "old_text not found in file", "path": path}
         if count > 1:
             return {"error": f"old_text matches {count} locations; must be unique", "path": path}
-        pending = None if _no_journal else await _journal_begin(
-            workspace, conversation_id, path)
         p.write_text(text.replace(old_text, new_text, 1), encoding="utf-8")
         out = {"path": path, "replaced": 1}
         witness = await _journal_settle(pending, workspace)
@@ -1978,15 +1980,17 @@ async def create_file(workspace: str, path: str, content: str,
 
     `_no_journal`: the remote-exec marker (see write_file)."""
     p = resolve_path(workspace, path)
-    if p.exists():
-        return {"error": f"File already exists: {path}. Use write_file to overwrite."}
     try:
-        p.parent.mkdir(parents=True, exist_ok=True)
-        # #1362: the write follows the witness check with no await
-        # between them (see edit_file) - a concurrent create between the
-        # exists() check and this write can only clobber, never corrupt.
+        # #1362: the witness check runs BEFORE the existence check - the
+        # check is the only await ahead of the mutation, and the exists()
+        # check, the mkdir, and the write are synchronous after it, so a
+        # concurrent create landing during the check cannot pass this
+        # call's check and clobber its write (or vice versa).
         pending = None if _no_journal else await _journal_begin(
             workspace, conversation_id, path)
+        if p.exists():
+            return {"error": f"File already exists: {path}. Use write_file to overwrite."}
+        p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(content, encoding="utf-8")
         out = {"path": path, "bytes_written": p.stat().st_size}
         witness = await _journal_settle(pending, workspace)
@@ -2008,17 +2012,17 @@ async def delete_file(workspace: str, path: str,
     p = resolve_path(workspace, path)
     if p == workspace_root(workspace):
         return {"error": "Refusing to delete the workspace root"}
-    if not p.exists():
-        return {"error": f"Not found: {path}"}
     try:
         # #1362: the witness check runs on the path being REMOVED - the
         # journal row the prior conversation left is the story this
         # deletion erases, so its witness line rides the result. The
-        # check sits AFTER the existence checks and with no await
-        # between it and the unlink/rmdir (the mutation stays adjacent
-        # to its validation).
+        # check is the only await ahead of the mutation: the existence
+        # check and the unlink/rmdir are synchronous after it, so nothing
+        # a concurrent call writes can slip between validation and removal.
         pending = None if _no_journal else await _journal_begin(
             workspace, conversation_id, path)
+        if not p.exists():
+            return {"error": f"Not found: {path}"}
         if p.is_dir():
             p.rmdir()  # only empty dirs; non-empty needs explicit bash rm -rf
             out = {"path": path, "deleted": "directory (empty)"}
@@ -2043,21 +2047,23 @@ async def move_file(workspace: str, src: str, dst: str,
     `_no_journal`: the remote-exec marker (see write_file)."""
     s = resolve_path(workspace, src)
     d = resolve_path(workspace, dst)
-    if not s.exists():
-        return {"error": f"Source not found: {src}"}
-    if d.exists():
-        return {"error": f"Destination already exists: {dst}"}
     try:
-        d.parent.mkdir(parents=True, exist_ok=True)
         # #1362: a move journals BOTH endpoints - the source path's last
         # entry records the move away, and the destination's prior writer
-        # is who the witness names. Both witness checks run BEFORE the
-        # rename lands (the journal rows they consult are the pre-move
-        # state), with no await between the last check and the rename.
+        # is who the witness names. Both witness checks run FIRST, and
+        # every existence check, the mkdir, and the rename are
+        # synchronous after the last one - no await can separate the
+        # checks from the rename, so a concurrent call cannot land a
+        # destination between the check and the move.
         pending_dst = None if _no_journal else await _journal_begin(
             workspace, conversation_id, dst)
         pending_src = None if _no_journal else await _journal_begin(
             workspace, conversation_id, src)
+        if not s.exists():
+            return {"error": f"Source not found: {src}"}
+        if d.exists():
+            return {"error": f"Destination already exists: {dst}"}
+        d.parent.mkdir(parents=True, exist_ok=True)
         s.rename(d)
         out = {"src": src, "dst": dst, "moved": True}
         witness = await _journal_settle(pending_dst, workspace)

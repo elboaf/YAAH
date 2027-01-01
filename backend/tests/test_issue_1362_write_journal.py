@@ -420,6 +420,157 @@ async def test_delete_witnesses_the_removed_path(tmp_path):
     assert "alpha sweep" in r["witness"]
 
 
+# ---- review round: no await may sit between validation and the
+# ---- mutation. Each test gates ONE journal interaction (a witness
+# ---- check or a settle) so a concurrent call lands its row + write
+# ---- inside the held window; the gate then releases and the ordering
+# ---- the executor must keep is proven by what survives.
+
+def _hold_begin(monkeypatch, hold_cids):
+    """Gate journal_mod.begin_witness on an Event the test controls.
+
+    Only the conversations in hold_cids are gated; every other call
+    passes straight through. A concurrency probe needs BOTH tasks in
+    flight at once: the gated task holds its witness check while the
+    ungated task's full write + journal record lands, then the gate
+    releases. Gating BOTH would deadlock the probe on itself - the
+    second task's own witness check is part of its executor."""
+    gate = asyncio.Event()
+    real = journal_mod.begin_witness
+
+    async def slow(ws, cid, path):
+        if cid not in hold_cids:
+            return await real(ws, cid, path)
+        await gate.wait()
+        return await real(ws, cid, path)
+
+    monkeypatch.setattr(journal_mod, "begin_witness", slow)
+    return gate
+
+def _hold_settle(monkeypatch, hold_cids):
+    """Gate journal_mod.settle_witness - the FIRST await a task hits
+    AFTER its mutation lands. A task parked here has already written
+    its file and appended its journal row: a probe's concurrent writer
+    sees real state while the parked task holds."""
+    gate = asyncio.Event()
+    real = journal_mod.settle_witness
+
+    async def slow(pending, workspace):
+        if pending is None:
+            return None
+        await gate.wait()
+        return await real(pending, workspace)
+
+    monkeypatch.setattr(journal_mod, "settle_witness", slow)
+    return gate
+
+
+@pytest.mark.asyncio
+async def test_edit_survives_concurrent_write_during_witness_check(
+        monkeypatch, tmp_path):
+    # The bot's probe: edit A reads the a-line/b-line content, B lands
+    # a change, A writes back. The witness check now leads: A holds
+    # inside it, B's full write + record lands, then A's read runs
+    # AFTER the release - A's snapshot is B's content, so both edits
+    # survive (the old shape wrote A's stale read back over B).
+    ws = _repo(tmp_path)
+    cid_a, cid_b = await _two_conversations()
+    (Path(ws) / "a.txt").write_text("a=0\nb=0\n", encoding="utf-8")
+    run_git(ws, "add", "-A")
+    run_git(ws, "commit", "-q", "-m", "a seed")
+
+    gate = _hold_begin(monkeypatch, {cid_a})
+    task_a = asyncio.create_task(tools_mod.edit_file(
+        ws, "a.txt", "a=0", "a=1", conversation_id=cid_a))
+    await asyncio.sleep(0.05)  # A reaches the held check
+    r_b = await tools_mod.write_file(ws, "a.txt", "a=0\nb=1\n",
+                                     conversation_id=cid_b)
+    assert "error" not in r_b
+    gate.set()
+    r_a = await task_a
+    assert "error" not in r_a
+    assert (Path(ws) / "a.txt").read_text(encoding="utf-8") == "a=1\nb=1\n"
+
+
+@pytest.mark.asyncio
+async def test_create_refuses_when_concurrent_create_lands_in_window(
+        monkeypatch, tmp_path):
+    # The bot's paired-create probe: A's exists() check must run AFTER
+    # the witness await. A parks INSIDE its witness check (gated); B's
+    # create is fully ungated and lands its write while A holds; on
+    # release A's check sees B's file and refuses - B's content
+    # survives (the old shape checked exists() before the await, so
+    # the second create overwrote the first).
+    ws = _repo(tmp_path)
+    cid_a, cid_b = await _two_conversations()
+    gate = _hold_begin(monkeypatch, {cid_a})
+    task_a = asyncio.create_task(tools_mod.create_file(
+        ws, "new.txt", "A\n", conversation_id=cid_a))
+    await asyncio.sleep(0.05)  # A parks at its witness check
+    r_b = await tools_mod.create_file(
+        ws, "new.txt", "B\n", conversation_id=cid_b)
+    assert "error" not in r_b
+    assert (Path(ws) / "new.txt").read_text(encoding="utf-8") == "B\n"
+    gate.set()
+    r_a = await task_a
+    assert "already exists" in r_a.get("error", "")
+    assert (Path(ws) / "new.txt").read_text(encoding="utf-8") == "B\n"
+
+
+async def test_move_witness_check_leads_the_destination_check(
+        monkeypatch, tmp_path):
+    # The bot's ordering demand for move_file: the destination check
+    # sits AFTER the witness awaits. A holds at the dst witness check;
+    # B's write to dst lands inside the window; on release A's check
+    # sees B's destination and refuses - the rename never overwrites
+    # it (the old shape checked dst before the awaits).
+    ws = _repo(tmp_path)
+    cid_a, cid_b = await _two_conversations()
+    (Path(ws) / "src.txt").write_text("S\n", encoding="utf-8")
+    run_git(ws, "add", "-A")
+    run_git(ws, "commit", "-q", "-m", "src seed")
+
+    gate = _hold_begin(monkeypatch, {cid_a})
+    task_a = asyncio.create_task(tools_mod.move_file(
+        ws, "src.txt", "dst.txt", conversation_id=cid_a))
+    await asyncio.sleep(0.05)  # A reaches the held dst check
+    r_b = await tools_mod.write_file(ws, "dst.txt", "B\n",
+                                     conversation_id=cid_b)
+    assert "error" not in r_b
+    gate.set()
+    r_a = await task_a
+    assert "Destination already exists" in r_a.get("error", "")
+    assert (Path(ws) / "dst.txt").read_text(encoding="utf-8") == "B\n"
+    assert (Path(ws) / "src.txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_delete_survives_concurrent_write_during_witness_check(
+        monkeypatch, tmp_path):
+    # delete_file's witness check leads its existence check: A holds
+    # inside the check, B's write to the file lands, then A's unlink
+    # runs after the release - the file is gone, B's journal row
+    # recorded, and no stale-window error escapes.
+    ws = _repo(tmp_path)
+    cid_a, cid_b = await _two_conversations()
+    (Path(ws) / "gone.txt").write_text("G\n", encoding="utf-8")
+    run_git(ws, "add", "-A")
+    run_git(ws, "commit", "-q", "-m", "gone seed")
+
+    gate = _hold_begin(monkeypatch, {cid_a})
+    task_a = asyncio.create_task(tools_mod.delete_file(
+        ws, "gone.txt", conversation_id=cid_a))
+    await asyncio.sleep(0.05)
+    r_b = await tools_mod.write_file(ws, "gone.txt", "B\n",
+                                     conversation_id=cid_b)
+    assert "error" not in r_b
+    gate.set()
+    r_a = await task_a
+    assert "error" not in r_a
+    assert r_a.get("deleted") is True
+    assert not (Path(ws) / "gone.txt").exists()
+
+
 @pytest.mark.asyncio
 async def test_move_witnesses_both_endpoints(tmp_path):
     # Review round: a move checks BOTH endpoints - the source path's
