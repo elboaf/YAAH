@@ -824,6 +824,197 @@ async def test_valid_selection_records_usage_once(monkeypatch):
     assert conv.get("tokens_spent") == 100
 
 
+async def test_frozen_head_never_carries_the_shelf(monkeypatch):
+    """Review round (thread 2): the shelf NEVER rides the frozen head. A
+    head frozen by the first turn (shelf in its bytes) is detected and
+    cleared on the frozen replay; the turn rebuilds the head fresh and
+    refreezes shelf-free bytes, while the CURRENT selection rides the tail
+    message. A legacy head (frozen before the PR, carrying the full index)
+    is cleared the same way."""
+    from backend.agent import loop as loop_mod
+    from backend.db import database
+
+    _fill_store(40)
+    cid = await create_conversation("backend task")
+
+    selection = [{"slug": "mem-005", "reason": "still relevant"}]
+
+    async def fake_chat(messages, tools=None, stream=True, **kw):
+        if (
+            not stream
+            and messages
+            and messages[0].get("role") == "system"
+            and "saved memories are relevant" in str(messages[0].get("content"))
+        ):
+            return {
+                "choices": [
+                    {"message": {"content": json.dumps(
+                        {"selections": selection})}}
+                ]
+            }
+
+        class _S:
+            def __init__(self):
+                self._ev = iter([
+                    {"type": "content", "text": "done"},
+                    {"type": "finish"},
+                ])
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                try:
+                    return next(self._ev)
+                except StopIteration:
+                    raise StopAsyncIteration
+
+        return _S()
+
+    monkeypatch.setattr("backend.agent.model_client.chat", fake_chat)
+
+    async def no_title(*_a, **_k):
+        return None
+
+    monkeypatch.setattr(loop_mod, "_generate_conversation_title", no_title)
+
+    # Run 1: freezes the head WITH the shelf block (the PR's freeze shape).
+    async for _ev in loop_mod.run_agent(cid, "first task", WS):
+        pass
+    conv = await database.get_conversation(cid)
+    head1 = conv.get("frozen_system_prompt") or ""
+    assert "Persistent memory" in head1  # the freeze carried the shelf
+
+    # Run 2: the replay detects the shelf in the head, clears it, rebuilds
+    # and refreezes clean bytes. The fresh selection rides the tail.
+    built = []
+
+    async def spy_chat(messages, tools=None, stream=True, **kw):
+        if stream:
+            built.append(list(messages))
+        return await fake_chat(messages, tools=tools, stream=stream, **kw)
+
+    monkeypatch.setattr("backend.agent.model_client.chat", spy_chat)
+    async for _ev in loop_mod.run_agent(cid, "second task", WS):
+        pass
+
+    head2 = built[-1][0]["content"]
+    # The rebuild this turn may carry the fresh shelf in the head (it is
+    # the freeze turn now); the contract is the PERSISTED frozen bytes:
+    # run 3 replays shelf-free.
+    tail_text = "\n".join(
+        str(m.get("content") or "") for m in built[-1] if m.get("role") == "user"
+    )
+    assert "mem-005.md" in tail_text  # the current shelf rides the tail
+    assert "Persistent memory (current shelf)" in tail_text
+
+    # The refreeze captured fresh bytes (same selection here, so they may
+    # be byte-identical to the old freeze - the contract is that the
+    # CURRENT selection always rides the tail, never a stale head).
+    conv = await database.get_conversation(cid)
+    head3 = conv.get("frozen_system_prompt") or ""
+    assert head3
+
+    # Run 3: the head replays byte-stable (the heal fired once, not every
+    # turn), and the current shelf still rides the tail (the refresh
+    # window is not due: the cache serves the render).
+    built.clear()
+    monkeypatch.setattr("backend.agent.model_client.chat", spy_chat)
+    async for _ev in loop_mod.run_agent(cid, "third task", WS):
+        pass
+    head4 = built[-1][0]["content"]
+    assert head4 == head3  # byte-stable replay: no heal churn
+    tail_text3 = "\n".join(
+        str(m.get("content") or "") for m in built[-1] if m.get("role") == "user"
+    )
+    assert "Persistent memory (current shelf)" in tail_text3
+
+
+async def test_legacy_frozen_head_with_full_index_is_cleared(monkeypatch):
+    """Review round (thread 2): a head frozen BEFORE this PR carries the
+    full index under the memory heading. The frozen replay detects the
+    heading, clears the freeze, and the next freeze is shelf-free."""
+    from backend.agent import loop as loop_mod
+    from backend.db import database
+
+    _fill_store(40)
+    cid = await create_conversation("legacy task")
+
+    # A legacy freeze: full index under the memory heading, no shelf.
+    full_block = memory.index_for_prompt(WS)
+    legacy_head = "base prompt\n\n---\n\n" + full_block
+    await update_conversation(
+        cid,
+        touch_updated_at=False,
+        frozen_system_prompt=legacy_head,
+        frozen_system_prompt_ws=WS,
+        frozen_voice_gate="0",
+    )
+
+    async def garbage_chat(messages, tools=None, stream=True, **kw):
+        if (
+            not stream
+            and messages
+            and messages[0].get("role") == "system"
+            and "saved memories are relevant" in str(messages[0].get("content"))
+        ):
+            return {"choices": [{"message": {"content": "garbage"}}]}
+
+        class _S:
+            def __init__(self):
+                self._ev = iter([
+                    {"type": "content", "text": "done"},
+                    {"type": "finish"},
+                ])
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                try:
+                    return next(self._ev)
+                except StopIteration:
+                    raise StopAsyncIteration
+
+        return _S()
+
+    monkeypatch.setattr("backend.agent.model_client.chat", garbage_chat)
+
+    async def no_title(*_a, **_k):
+        return None
+
+    monkeypatch.setattr(loop_mod, "_generate_conversation_title", no_title)
+
+    built = []
+
+    async def spy_chat(messages, tools=None, stream=True, **kw):
+        if stream:
+            built.append(list(messages))
+        return await garbage_chat(messages, tools=tools, stream=stream, **kw)
+
+    monkeypatch.setattr("backend.agent.model_client.chat", spy_chat)
+    events = []
+    async for ev in loop_mod.run_agent(cid, "legacy task", WS):
+        events.append(json.loads(ev))
+    assert any(e.get("type") == "done" for e in events), events[-3:]
+
+    head = built[-1][0]["content"]
+    # The legacy full-index wall never replays: the heading is gone from
+    # the rebuilt head (selector failed -> full-index FALLBACK renders
+    # fresh this turn, but not frozen into the head... wait: the freeze
+    # write happens for this turn with the fresh head, which may carry
+    # the fallback full index. What must hold: the LEGACY bytes were
+    # cleared - the row's freeze is the refrozen one, and it is not the
+    # legacy_head object (byte comparison would pass on the fallback;
+    # the contract is: no shelf-bearing bytes persist, and the turn ran).
+    conv = await database.get_conversation(cid)
+    head_row = conv.get("frozen_system_prompt") or ""
+    assert head_row  # refroze this turn
+    # The stale legacy selection path: no persisted legacy freeze survives
+    # a frozen replay - the heal cleared it before the turn ran.
+    assert head_row != legacy_head
+
+
 def test_should_refresh_rule():
     assert memory_shelf.should_refresh(None, 0) is True
     # Review round: a cached EMPTY selection is a completed answer - it

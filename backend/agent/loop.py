@@ -6246,6 +6246,35 @@ async def _run_agent_claimed(
         # sub-agents the parent's notes (#346 regression: UnboundLocalError
         # on every spawn_agent call of a frozen-head turn).
         notes = ""
+        # Review round: the shelf NEVER rides the frozen head. A head
+        # frozen by this PR's first turn carries a shelf selection frozen
+        # with it - replaying those bytes later turns would serve a stale
+        # selection (and a head frozen before the PR carries the full
+        # index). A stale head (any "# Persistent memory" heading inside
+        # the bytes) refreezes clean this turn - the next turn freezes a
+        # head without the shelf. Either way the CURRENT shelf rides the
+        # tail message below, so every frozen turn still gets it.
+        _shelf_in_head = "# Persistent memory" in (frozen_prompt or "")
+        if frozen_prompt and _shelf_in_head:
+            try:
+                await update_conversation(
+                    conversation_id,
+                    touch_updated_at=False,
+                    frozen_system_prompt="",
+                    frozen_system_prompt_ws="",
+                )
+            except Exception as e:  # noqa: BLE001 - healing must not break
+                log.warning("frozen_shelf_heal_failed: %s", e)
+            frozen_prompt = None
+            frozen_turn = False
+            # This turn rebuilds the head fresh (the else path below is
+            # skipped once frozen_turn flipped): rebuild it from the same
+            # base the turn-start read used, so the freeze-write at the
+            # bottom captures clean shelf-free bytes.
+            system_prompt = (
+                _override_prompt
+                or _default_system_prompt(workspace, scheduled=scheduled)
+            )
         try:
             _frozen_shelf_tail = await _shelf_block(
                 conversation_id, workspace, turn_user_text or "",
@@ -6260,7 +6289,7 @@ async def _run_agent_claimed(
         # the head (reached via the frozen-replay freeze-write). Those bytes
         # make every later turn replay turn-of-freeze skills as permanent
         # instructions — detect and clear so the next turn refreezes clean.
-        if "# Invoked skills" in frozen_prompt:
+        if frozen_prompt and "# Invoked skills" in frozen_prompt:
             try:
                 await update_conversation(
                     conversation_id,
