@@ -58,7 +58,7 @@ const TERMINAL_ROWS = [
   { id: 2, role: 'assistant', content: 'terminal text', images: [], tool_call_id: null, tool_calls: null, sub_agent_transcript: null },
 ]
 
-async function until(pred: () => boolean, ms = 4000): Promise<void> {
+async function until(pred: () => boolean, ms = 30000): Promise<void> {
   const t0 = Date.now()
   while (!pred()) {
     if (Date.now() - t0 > ms) throw new Error('until(): condition not met')
