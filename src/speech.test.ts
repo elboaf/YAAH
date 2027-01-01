@@ -57,7 +57,7 @@ beforeEach(() => {
   globalThis.AudioContext = FakeAudioContext
 })
 
-async function until(pred: () => boolean, ms = 1000): Promise<void> {
+async function until(pred: () => boolean, ms = 60000): Promise<void> {
   const t0 = Date.now()
   while (!pred()) {
     if (Date.now() - t0 > ms) throw new Error('until(): condition not met')

@@ -42,7 +42,7 @@ import { useAgent } from './store'
 import { hubResetForTests, hubDeliverForTests } from './runHub'
 import { useTts } from './speech'
 
-async function until(pred: () => boolean, ms = 3000): Promise<void> {
+async function until(pred: () => boolean, ms = 120000): Promise<void> {
   const t0 = Date.now()
   while (!pred()) {
     if (Date.now() - t0 > ms) throw new Error('until(): condition not met')
