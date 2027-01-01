@@ -1421,23 +1421,39 @@ async def _conversation_columns() -> set[str]:
 # with no code on this side.
 
 async def upsert_handoff_brief(
-    conversation_id: int, goal: str, body: str, last_step: int
+    conversation_id: int, goal: str, body: str, last_step: int,
+    *, db=None,
 ) -> None:
     """Write (or overwrite) this chat's brief. One statement: a crash
     mid-write leaves either the old row or the new one, never a partial
-    brief (the issue's failure-mode contract)."""
-    async with open_db() as db:
-        await db.execute(
-            "INSERT INTO handoff_briefs"
-            " (conversation_id, goal, body, last_step, updated_at)"
-            " VALUES (?, ?, ?, ?, datetime('now'))"
-            " ON CONFLICT(conversation_id) DO UPDATE SET"
-            " goal = excluded.goal, body = excluded.body,"
-            " last_step = excluded.last_step,"
-            " updated_at = excluded.updated_at",
-            (conversation_id, goal, body, int(last_step)),
-        )
-        await db.commit()
+    brief (the issue's failure-mode contract). ``db`` (#1397 pattern)
+    joins a caller's OPEN transaction - the handoff writer commits the
+    brief row and its receipt atomically; this function must then NOT
+    commit, the caller owns the commit."""
+    if db is None:
+        async with open_db() as own_db:
+            await own_db.execute(
+                "INSERT INTO handoff_briefs"
+                " (conversation_id, goal, body, last_step, updated_at)"
+                " VALUES (?, ?, ?, ?, datetime('now'))"
+                " ON CONFLICT(conversation_id) DO UPDATE SET"
+                " goal = excluded.goal, body = excluded.body,"
+                " last_step = excluded.last_step,"
+                " updated_at = excluded.updated_at",
+                (conversation_id, goal, body, int(last_step)),
+            )
+            await own_db.commit()
+        return
+    await db.execute(
+        "INSERT INTO handoff_briefs"
+        " (conversation_id, goal, body, last_step, updated_at)"
+        " VALUES (?, ?, ?, ?, datetime('now'))"
+        " ON CONFLICT(conversation_id) DO UPDATE SET"
+        " goal = excluded.goal, body = excluded.body,"
+        " last_step = excluded.last_step,"
+        " updated_at = excluded.updated_at",
+        (conversation_id, goal, body, int(last_step)),
+    )
 
 
 async def get_handoff_brief(conversation_id: int) -> dict | None:
@@ -1854,7 +1870,37 @@ async def add_message(
     say_is_fallback: bool | None = None,
     meta: dict | None = None,
     duration_ms: int | None = None,
+    *, db=None,
 ):
+    # #1366 review: ``db`` (#1397 pattern) joins a caller's OPEN
+    # transaction: the handoff writer passes its own connection with a
+    # BEGIN IMMEDIATE already held, so the brief row and its receipt
+    # commit atomically. This function must then NOT commit - the
+    # caller owns the commit. Without ``db`` the insert is standalone.
+    if db is not None:
+        await assert_no_active_remote_edit_lease(db, conversation_id)
+        cur = await db.execute(
+            "INSERT INTO messages (conversation_id, role, content, tool_calls,"
+            " tool_call_id, images, attachments, sub_agent_transcript, say," 
+            " say_is_fallback, meta, duration_ms)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                conversation_id,
+                role,
+                content,
+                json.dumps(tool_calls) if tool_calls else None,
+                tool_call_id,
+                json.dumps(images) if images else None,
+                json.dumps(attachments) if attachments else None,
+                json.dumps(sub_agent_transcript) if sub_agent_transcript else None,
+                say,
+                1 if say_is_fallback else (0 if say_is_fallback is not None else None),
+                json.dumps(meta) if meta else None,
+                duration_ms,
+            ),
+        )
+        return cur.lastrowid
+
     # #1058: never persist an assistant tool call with malformed
     # arguments — replay would poison every later resume.
     sanitized_tool_calls = (

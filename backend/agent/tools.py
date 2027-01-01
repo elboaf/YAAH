@@ -1019,7 +1019,24 @@ _READ_HANDOFF_BRIEF_SCHEMA = {
         },
     },
 }
-HANDOFF_TOOLS = ("write_handoff_brief", "read_handoff_brief")
+_LIST_HANDOFF_BRIEFS_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "list_handoff_briefs",
+        "description": (
+            "List the handoff briefs of this workspace (read-only), "
+            "newest first: conversation id, title, goal preview, "
+            "updated_at and last step per entry. The rescue chat's "
+            "first move: pick a target, then read its brief with "
+            "read_handoff_brief."
+        ),
+        "parameters": {"type": "object", "properties": {}},
+    },
+}
+HANDOFF_TOOLS = (
+    "write_handoff_brief", "read_handoff_brief",
+    "list_handoff_briefs",
+)
 _HANDOFF_TOOL_NAMES = set(HANDOFF_TOOLS)
 _HANDOFF_SECTIONS = ("goal", "settled", "done", "open", "traps", "resume")
 
@@ -5184,22 +5201,87 @@ async def write_handoff_brief(
         lines.append(cleaned[sec])
         lines.append("")
     body = "\n".join(lines).rstrip() + "\n"
+    # #1366 review: the brief row and its receipt commit in ONE
+    # transaction - a failed receipt leaves the PREVIOUS brief intact
+    # (no half-state where the brief is overwritten but the write
+    # reports an error). open_db rolls the whole transaction back on
+    # any exception; the caller owns the commit.
+    from backend.db.database import open_db
+
     try:
-        await upsert_handoff_brief(
-            int(conversation_id), goal, body,
-            _handoff_current_step(int(conversation_id)),
-        )
-        await add_message(
-            int(conversation_id), "system", "wrote handoff brief",
-            meta={"handoff_brief": {
-                "conversation_id": int(conversation_id),
-                "goal": goal[:200],
-            }},
-        )
+        async with open_db() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            await upsert_handoff_brief(
+                int(conversation_id), goal, body,
+                _handoff_current_step(int(conversation_id)),
+                db=db,
+            )
+            await add_message(
+                int(conversation_id), "system", "wrote handoff brief",
+                meta={"handoff_brief": {
+                    "conversation_id": int(conversation_id),
+                    "goal": goal[:200],
+                }},
+                db=db,
+            )
+            await db.commit()
     except Exception as e:  # noqa: BLE001
         return {"error": f"handoff brief write failed: {e}"}
     return {"ok": True, "conversation_id": int(conversation_id)}
 
+
+async def get_stored_brief_sections(
+    conversation_id: int,
+) -> dict | None:
+    """#1366 review: the stored brief's six sections, parsed back out of
+    its body - the pressure arm's preservation input. None when the chat
+    has no brief yet or the body does not parse (the caller then falls
+    back to its placeholders, never to a crash)."""
+    from backend.db.database import get_handoff_brief
+
+    brief = await get_handoff_brief(int(conversation_id))
+    if brief is None:
+        return None
+    body = str(brief.get("body") or "")
+    sections: dict[str, str] = {}
+    current = None
+    for line in body.splitlines():
+        if line.startswith("== ") and line.endswith(" =="):
+            current = line[3:-3].lower()
+            sections[current] = ""
+        elif current is not None:
+            sections[current] = (sections[current] + "\n" + line).strip("\n")
+    parsed = {
+        sec: sections.get(sec, "").strip() for sec in _HANDOFF_SECTIONS
+    }
+    if not any(parsed.values()):
+        return None
+    return parsed
+
+
+async def list_handoff_briefs(workspace: str) -> dict:
+    """#1366 review (pre-merge check + tools.py:1015): the rescue
+    chat's listing - every brief in THIS workspace, newest first,
+    wrapping the existing workspace-scoped list_handoff_briefs
+    helper. Read-only: conversation id, title, goal preview,
+    timestamps and last step per entry, so a rescue chat picks a
+    target before it reads.
+    """
+    from backend.db.database import list_handoff_briefs as _list_db
+
+    rows = await _list_db(workspace)
+    return {
+        "briefs": [
+            {
+                "conversation_id": r.get("conversation_id"),
+                "title": str(r.get("title") or ""),
+                "goal_preview": r.get("goal_preview"),
+                "last_step": r.get("last_step"),
+                "updated_at": r.get("updated_at"),
+            }
+            for r in rows
+        ],
+    }
 
 async def read_handoff_brief(
     workspace: str, conversation_id: int | None = None,
@@ -5249,9 +5331,13 @@ async def read_handoff_brief(
 # like the peer pair and the watch; the schemas are offered to local
 # interactive chats only (get_schemas' strip pass), and the posture guard
 # in execute_tool refuses a scheduled / remote call that still arrives.
-TOOLS_SCHEMA += [_WRITE_HANDOFF_BRIEF_SCHEMA, _READ_HANDOFF_BRIEF_SCHEMA]
+TOOLS_SCHEMA += [
+    _WRITE_HANDOFF_BRIEF_SCHEMA, _READ_HANDOFF_BRIEF_SCHEMA,
+    _LIST_HANDOFF_BRIEFS_SCHEMA,
+]
 EXECUTORS["write_handoff_brief"] = write_handoff_brief
 EXECUTORS["read_handoff_brief"] = read_handoff_brief
+EXECUTORS["list_handoff_briefs"] = list_handoff_briefs
 
 # ---- access-mode classification -------------------------------------------
 # Three risk classes drive the access-mode gate (see PLAN-access-modes.md):
@@ -5283,6 +5369,8 @@ _READ_TOOLS = {
     "list_peers",
     # #1366: the brief read is a pure read of the store
     "read_handoff_brief",
+    # #1366 review: the brief listing is a pure read of the store too
+    "list_handoff_briefs",
     # #1462: the board read is a pure read of the append-only log
     "read_board",
     # #855: reads the conversation's durable todo list — observation only
@@ -5526,8 +5614,24 @@ async def execute_tool(
         # here so it cannot collide with the injected own-conversation id.
         arguments = dict(arguments)
         if "target_conversation_id" in arguments:
-            arguments["target_conversation_id"] = int(
-                arguments.pop("target_conversation_id"))
+            # #1366 review: the conversion lives INSIDE the guarded
+            # block - int(None) / int("abc") raised TypeError /
+            # ValueError before the dispatch try, ending the turn on
+            # the serial path instead of returning an argument error.
+            _raw_target = arguments.pop("target_conversation_id")
+            try:
+                arguments["target_conversation_id"] = int(_raw_target)
+            except (TypeError, ValueError):
+                return _with_help_nudge(
+                    name, {
+                        "error": (
+                            "Bad arguments for " + name + ": "
+                            "target_conversation_id must be an "
+                            "integer conversation id, got "
+                            + repr(_raw_target)
+                        )
+                    }
+                )
         arguments = {**arguments, "conversation_id": conversation_id}
     if name in SCHEDULED_TOOLS:
         # #1441: the run's scheduled posture rides the same funnel as the

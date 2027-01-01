@@ -188,6 +188,8 @@ _ALWAYS_EXCLUDED = {
     # parent's brief, not in a brief of its own.
     "write_handoff_brief",
     "read_handoff_brief",
+    # #1366 review: the rescue listing rides the same v1 cut.
+    "list_handoff_briefs",
 }
 
 _EXPLORE_TOOLS = {

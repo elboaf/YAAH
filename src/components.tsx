@@ -2530,7 +2530,14 @@ export function GoalOverlay({
 const MessageView = memo(function MessageView({ msg, live, workspaceOverride }: { msg: ChatMessage; live?: boolean; workspaceOverride?: string | null }) {
   // Persisted failure markers (backend writes role='system' when a turn
   // dies): a slim machine line, not a fake agent message.
-    if (msg.role === 'system') {
+  // #1366: a handoff-brief receipt row (meta.handoff_brief) renders as a
+  // labeled chip - the write is the event, the brief lives in the store.
+  // The check rides ABOVE the system-row branch: the receipt is a system
+  // row, and the branch below returns before any later check would run.
+  if (msg.meta?.handoff_brief) {
+    return <HandoffBriefChip brief={msg.meta.handoff_brief} />
+  }
+  if (msg.role === 'system') {
     if (!msg.content) return null
     let fileChanges: FileChangeSummary | undefined
     try {
@@ -2688,11 +2695,6 @@ const MessageView = memo(function MessageView({ msg, live, workspaceOverride }: 
         body={msg.content}
       />
     )
-  }
-  // #1366: a handoff-brief receipt row (meta.handoff_brief) renders as a
-  // labeled chip - the write is the event, the brief lives in the store.
-  if (msg.meta?.handoff_brief) {
-    return <HandoffBriefChip brief={msg.meta.handoff_brief} />
   }
   if (isUser) {
     return (

@@ -50,6 +50,7 @@ from backend.agent.tools import (
     USER_TEXT_TOOLS,
     MEMORY_TOOLS,
     _BOARD_TOOL_NAMES,
+    _HANDOFF_TOOL_NAMES,
     _PEER_TOOL_NAMES,
     _WATCH_TOOL_NAMES,
     execute_tool,
@@ -4360,14 +4361,18 @@ async def _execute_with_progress(
         # conversation_id=None and post_board would refuse everything).
         tool_kwargs["conversation_id"] = conversation_id
         tool_kwargs["scheduled"] = scheduled
-    if name in _PEER_TOOL_NAMES or name in _WATCH_TOOL_NAMES:
+    if (name in _PEER_TOOL_NAMES or name in _WATCH_TOOL_NAMES
+            or name in _HANDOFF_TOOL_NAMES):
         # #1333: the peer-note channel and #1334's watch tools are
         # conversation-scoped too - the sender/subscriber IS the calling
         # conversation, and the executor's scheduled guard needs the
         # run's posture. Without both, every real dispatch injected
         # conversation_id=None (send_note / watch_run refused everything
         # with "needs a calling conversation") and the scheduled posture
-        # never reached the guard.
+        # never reached the guard. #1366 review: the handoff pair rides
+        # the same injection - without it every manual write returned
+        # "no conversation context" and an own-chat read returned "no
+        # conversation to read a brief for".
         tool_kwargs["conversation_id"] = conversation_id
         tool_kwargs["scheduled"] = scheduled
     if name in MEMORY_TOOLS:
@@ -6218,6 +6223,22 @@ async def _run_agent_claimed(
         _hb_enabled = bool(int(_hb_meta.get("handoff_brief_enabled") or 0))
     except Exception:  # noqa: BLE001 - a failed read disarms the trigger
         pass
+    # #1366 review: the automatic write rides the SAME posture decision the
+    # tool surface uses (get_schemas' local-interactive rule, execute_tool's
+    # posture guard): a scheduled fire never sees the pressure arm even when
+    # its chat row carries the setting - removing the schemas does not stop
+    # an automatic write that ignores them. The remote derivation mirrors
+    # get_schemas exactly (namespaced workspace -> its own device; else the
+    # legacy singleton).
+    _hb_host = (
+        remote_mod.remote_for_workspace(workspace)
+        if remote_mod.parse_ns(workspace) is not None
+        else remote_mod.get_remote()
+    )
+    _hb_remote_target = (_hb_host is not None
+                         or remote_mod.parse_ns(workspace) is not None
+                         or remote_mod.get_remote() is not None)
+    _hb_local_interactive = not scheduled and not _hb_remote_target
     _hb_fired = False
     _hb_last_step_at_fire = -HANDOFF_PRESSURE_STEP_CAP
     _run_step_counter[conversation_id] = 0
@@ -6995,7 +7016,18 @@ async def _run_agent_claimed(
             # (the system head and the live tail messages are kept; only the
             # conversation part is replaced) - a crash between the two writes
             # leaves a valid state (the next turn replays from the database).
+            # #1366 review: the pressure arm reads this boundary's
+            # measurement, and the block below runs ONLY with history -
+            # initialize it for EVERY boundary so a fresh-context run with
+            # the setting ON skips the trigger instead of raising
+            # UnboundLocalError inside the step loop.
+            _hb_measured: int | None = None
             if include_history:
+                # #1366 review: the pressure arm's reading of this
+                # boundary, captured BEFORE the fold / measurement logic
+                # below reassigns it (fresh-context runs leave it None -
+                # the trigger skips safely).
+                _hb_measured = _last_measured
                 try:
                     # #1208 review: a committed fold still waiting for its
                     # prompt rebuild - retry the rebuild FIRST, before any
@@ -7224,9 +7256,9 @@ async def _run_agent_claimed(
             # cadence cap bounds rewrites of a long run; one fire per run
             # bounds the whole turn. A failed write is logged and dropped:
             # the trigger never breaks the turn.
-            if (_hb_enabled and not _hb_fired
+            if (_hb_enabled and _hb_local_interactive and not _hb_fired
                     and _step - _hb_last_step_at_fire >= HANDOFF_PRESSURE_STEP_CAP
-                    and _measured is not None):
+                    and _hb_measured is not None):
                 try:
                     from backend.agent import context_window as _cwm_hb
                     from backend.agent import tools as _tools_hb
@@ -7243,30 +7275,43 @@ async def _run_agent_claimed(
                         _compaction_mod.DEFAULT_OUTPUT_RESERVE_TOKENS,
                         _compaction_mod.DEFAULT_OUTPUT_SAFETY_MARGIN_TOKENS,
                     )
-                    if _hb_eff > 0 and _measured >= _hb_eff * HANDOFF_PRESSURE_THRESHOLD:
+                    if _hb_eff > 0 and _hb_measured >= _hb_eff * HANDOFF_PRESSURE_THRESHOLD:
                         _hb_fired = True
                         _hb_last_step_at_fire = int(_step)
+                        # #1366 review: never clobber a stored brief with
+                        # placeholders - a manual brief's Settled/Done/Traps
+                        # survive the pressure write. Existing sections win;
+                        # pressure text only fills what is missing.
+                        _hb_prev = await _tools_hb.get_stored_brief_sections(
+                            conversation_id
+                        ) or {}
+                        _hb_fallback = {
+                            "goal": "see the transcript",
+                            "settled": "none recorded",
+                            "done": "none recorded",
+                            "open": (
+                                "This chat hit the context-pressure "
+                                "threshold; the run continued. Read the "
+                                "transcript for the live state."
+                            ),
+                            "traps": "none recorded",
+                            "resume": (
+                                "Continue from the transcript; this "
+                                "brief was written by the pressure "
+                                "trigger, not by a deliberate handoff."
+                            ),
+                        }
+                        _hb_sections = {
+                            sec: str(_hb_prev.get(sec) or "").strip()
+                            or _hb_fallback[sec]
+                            for sec in ("goal", "settled", "done", "open",
+                                        "traps", "resume")
+                        }
                         _hb_res = await _tools_hb.write_handoff_brief(
                             workspace,
                             goal=str((conv or {}).get("session_goal") or "")
                             or "auto pressure brief (context threshold crossed)",
-                            sections={
-                                "goal": str((conv or {}).get("session_goal")
-                                            or "") or "see the transcript",
-                                "settled": "none recorded",
-                                "done": "none recorded",
-                                "open": (
-                                    "This chat hit the context-pressure "
-                                    "threshold; the run continued. Read the "
-                                    "transcript for the live state."
-                                ),
-                                "traps": "none recorded",
-                                "resume": (
-                                    "Continue from the transcript; this "
-                                    "brief was written by the pressure "
-                                    "trigger, not by a deliberate handoff."
-                                ),
-                            },
+                            sections=_hb_sections,
                             conversation_id=conversation_id,
                         )
                         if _hb_res.get("error"):

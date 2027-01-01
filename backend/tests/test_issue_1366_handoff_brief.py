@@ -320,3 +320,173 @@ def test_subagents_excluded():
     from backend.agent import subagents
     assert "write_handoff_brief" in subagents._ALWAYS_EXCLUDED
     assert "read_handoff_brief" in subagents._ALWAYS_EXCLUDED
+
+
+# ------------------------------------------------------- review round
+# The 2027-01-01 CodeRabbit round: posture gate on the automatic write,
+# the fresh-context UnboundLocalError, section preservation, the atomic
+# write, the guarded target conversion, the dispatcher forwarding, the
+# owner-facing enable path, and the list tool.
+
+@pytest.mark.asyncio
+async def test_list_tool_executor_workspace_scoped():
+    # the pre-merge check's demand: a rescue chat lists through a tool
+    a = await create_conversation("a", WS)
+    far = await create_conversation("far", WS_OTHER)
+    await tools.write_handoff_brief(
+        WS, goal="Ship it.", sections=_sections(), conversation_id=a)
+    await tools.write_handoff_brief(
+        WS_OTHER, goal="Elsewhere.", sections=_sections(),
+        conversation_id=far)
+    res = await tools.list_handoff_briefs(WS)
+    ids = [b["conversation_id"] for b in res["briefs"]]
+    assert ids == [a]
+    entry = res["briefs"][0]
+    assert entry["title"] and entry["goal_preview"] == "Ship it."
+    assert entry["updated_at"] and isinstance(entry["last_step"], int)
+
+
+def test_list_tool_schemas_and_registration():
+    names = {s["function"]["name"] for s in tools.get_schemas(WS)}
+    assert "list_handoff_briefs" in names
+    sched = {s["function"]["name"]
+             for s in tools.get_schemas(WS, scheduled=True)}
+    assert "list_handoff_briefs" not in sched
+    assert tools.tool_risk("list_handoff_briefs") == "read"
+    assert "list_handoff_briefs" in tools.HANDOFF_TOOLS
+    assert "list_handoff_briefs" in tools.EXECUTORS
+    from backend.agent import subagents
+    assert "list_handoff_briefs" in subagents._ALWAYS_EXCLUDED
+
+
+@pytest.mark.asyncio
+async def test_atomic_write_receipt_failure_keeps_previous_brief(
+        monkeypatch):
+    # tools.py:5192: a receipt-insert failure must NOT leave the new
+    # brief committed - the previous brief survives intact.
+    conv = await create_conversation("source", WS)
+    cid = conv
+    await tools.write_handoff_brief(
+        WS, goal="first", sections=_sections(), conversation_id=cid)
+    before = await get_handoff_brief(cid)
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("receipt insert exploded")
+
+    monkeypatch.setattr(database, "add_message", boom)
+    res = await tools.write_handoff_brief(
+        WS, goal="second", sections=_sections(done="landed"),
+        conversation_id=cid)
+    assert res.get("error") and "exploded" in res["error"]
+    after = await get_handoff_brief(cid)
+    assert after is not None
+    assert after["goal"] == before["goal"] == "first"
+    assert after["body"] == before["body"]
+
+
+@pytest.mark.asyncio
+async def test_invalid_target_id_returns_argument_error():
+    # tools.py:5530: int(None) / int("abc") used to raise BEFORE the
+    # dispatch try, ending the turn on the serial path.
+    conv = await create_conversation("source", WS)
+    for bad in (None, "abc", "12x"):
+        res = await tools.execute_tool(
+            "read_handoff_brief",
+            {"target_conversation_id": bad},
+            WS, conversation_id=conv,
+        )
+        assert res.get("error"), (bad, res)
+        assert "target_conversation_id" in res["error"]
+
+
+def test_dispatcher_forwards_handoff_context():
+    # tools.py:5531: _execute_with_progress must inject conversation_id
+    # and scheduled for the handoff pair - without it every real manual
+    # write returned "no conversation context".
+    import inspect
+    from backend.agent import loop as loop_mod
+    src = inspect.getsource(loop_mod._execute_with_progress)
+    assert "_HANDOFF_TOOL_NAMES" in src
+    assert "tool_kwargs[\"conversation_id\"] = conversation_id" in src
+
+
+def test_owner_path_enables_pressure_setting():
+    # database.py:1636: the setting must ride the PATCH contract.
+    from backend.main import ConversationUpdate
+    fields = set(ConversationUpdate.model_fields)
+    assert "handoff_brief_enabled" in fields
+    import inspect
+    import backend.main as main_mod
+    src = inspect.getsource(main_mod)
+    assert "\"subagent_model\", \"handoff_brief_enabled\")" in src
+
+
+@pytest.mark.asyncio
+async def test_pressure_arm_preserves_existing_sections(monkeypatch, tmp_path):
+    # loop.py:7257: a pressure write must NOT clobber a stored manual
+    # brief with "none recorded" placeholders - existing sections win.
+    conv = await create_conversation("on", WS)
+    await update_conversation(conv, handoff_brief_enabled=1)
+    await tools.write_handoff_brief(
+        WS, goal="manual goal", sections=_sections(
+            settled="DECIDED-XYZ", done="LANDED-ABC"),
+        conversation_id=conv)
+
+    written = []
+    real_write = tools.write_handoff_brief
+
+    async def spy(workspace, goal, sections, conversation_id=None):
+        written.append(dict(sections))
+        return await real_write(
+            workspace, goal, sections, conversation_id=conversation_id)
+
+    monkeypatch.setattr(tools, "write_handoff_brief", spy)
+    monkeypatch.setattr(loop, "agent_is_running", lambda cid: False)
+    _install_model(monkeypatch)
+    from backend.agent.loop import run_agent
+
+    async for _line in run_agent(conv, "go", str(tmp_path)):
+        pass
+    assert written, "the pressure arm never fired"
+    secs = written[0]
+    assert secs["settled"] == "DECIDED-XYZ"
+    assert secs["done"] == "LANDED-ABC"
+    # a stored section wins even over the pressure placeholder text
+    assert secs["resume"] == "Run the targeted tests."
+
+
+@pytest.mark.asyncio
+async def test_pressure_arm_skipped_on_scheduled_run(monkeypatch, tmp_path):
+    # loop.py:7227: the automatic write rides the tool surface's
+    # posture - a scheduled fire never writes even with the setting ON.
+    conv = await create_conversation("on", WS)
+    await update_conversation(conv, handoff_brief_enabled=1)
+    monkeypatch.setattr(loop, "agent_is_running", lambda cid: False)
+    _install_model(monkeypatch)
+    from backend.agent.loop import run_agent
+
+    frames = []
+    async for line in run_agent(conv, "go", str(tmp_path),
+                                scheduled=True):
+        frames.append(json.loads(line))
+    assert frames[-1]["type"] == "done", frames[-3:]
+    assert await get_handoff_brief(conv) is None
+
+
+@pytest.mark.asyncio
+async def test_pressure_arm_fresh_context_no_unbound(monkeypatch, tmp_path):
+    # loop.py:7229: include_history=False skipped the measurement block,
+    # so the trigger's condition raised UnboundLocalError before the
+    # try - the outer handler ended the turn before its first call.
+    conv = await create_conversation("on", WS)
+    await update_conversation(conv, handoff_brief_enabled=1)
+    monkeypatch.setattr(loop, "agent_is_running", lambda cid: False)
+    _install_model(monkeypatch)
+    from backend.agent.loop import run_agent
+
+    frames = []
+    async for line in run_agent(conv, "go", str(tmp_path),
+                                include_history=False):
+        frames.append(json.loads(line))
+    assert frames[-1]["type"] == "done", frames[-3:]
+
