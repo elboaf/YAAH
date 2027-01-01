@@ -490,3 +490,117 @@ async def test_pressure_arm_fresh_context_no_unbound(monkeypatch, tmp_path):
         frames.append(json.loads(line))
     assert frames[-1]["type"] == "done", frames[-3:]
 
+
+@pytest.mark.asyncio
+async def test_dispatched_list_call_no_conversation_injection():
+    # tools.py: the conversation_id injection covers only the handoff
+    # read/write pair - a dispatched list_handoff_briefs call used to
+    # fail argument binding ("Bad arguments") because the listing
+    # executor takes no conversation_id.
+    res = await tools.execute_tool(
+        "list_handoff_briefs", {}, WS, conversation_id=123,
+    )
+    assert not res.get("error"), res
+    assert "briefs" in res
+
+    # the guard is the injection set itself
+    assert "list_handoff_briefs" not in tools._HANDOFF_CONTEXT_TOOLS
+    assert {"write_handoff_brief", "read_handoff_brief"} == (
+        set(tools._HANDOFF_CONTEXT_TOOLS)
+    )
+
+
+@pytest.mark.asyncio
+async def test_stored_sections_ignore_header_shaped_lines(monkeypatch):
+    # tools.py: only the writer's six canonical header lines split a
+    # section - a free-form "== Notes ==" line inside a valid section
+    # used to open a phantom section, and the pressure write's
+    # preservation pass could then truncate the real section content.
+    conv = await create_conversation("shaped", WS)
+    body = (
+        "Handoff brief. Settled is constraints; Resume is instructions; "
+        "verify against current state before acting.\n\n"
+        "== Goal ==\nShip the thing.\n\n"
+        "== Settled ==\n"
+        "== Notes ==\n"
+        "the real settled content continues below the shaped line\n\n"
+        "== Done ==\nlanded\n\n"
+        "== Open ==\nnone\n\n"
+        "== Traps ==\nnone\n\n"
+        "== Resume ==\ncontinue\n"
+    )
+    await upsert_handoff_brief(conv, "goal x", body, 0)
+    parsed = await tools.get_stored_brief_sections(conv)
+    assert parsed is not None
+    assert parsed["settled"] == (
+        "== Notes ==\nthe real settled content continues below the "
+        "shaped line"
+    )
+    assert "notes" not in parsed
+    assert parsed["goal"] == "Ship the thing."
+
+
+@pytest.mark.asyncio
+async def test_pressure_arm_fires_without_provider_usage(monkeypatch, tmp_path):
+    # loop.py: the pressure arm reads the CALCULATED measurement - the
+    # pre-fix snapshot was captured before the estimate fallback, so a
+    # usage-less turn (no provider usage stamp) skipped the trigger
+    # entirely even though the assembled prompt crossed the threshold.
+    conv = await create_conversation("usageless", WS)
+    await update_conversation(conv, handoff_brief_enabled=1)
+    monkeypatch.setattr(loop, "agent_is_running", lambda cid: False)
+
+    import backend.agent.model_client as mc
+
+    class UsagelessClient:
+        """Same shape as FakeClient but NO usage events - the fallback
+        estimate is the only measurement source."""
+
+        def __init__(self):
+            self.calls = 0
+
+        async def chat(self, messages, tools=None, stream=False, **kw):
+            self.calls += 1
+            if self.calls == 1:
+                # the big user row is already in the prompt by the first
+                # call - answer right away (no tool step needed: the
+                # trigger sits at the step boundary before the call)
+                return _FakeStream([
+                    {"type": "content", "text": "done"},
+                    {"type": "finish"},
+                ])
+            return _FakeStream([
+                {"type": "content", "text": "done"},
+                {"type": "finish"},
+            ])
+
+    async def fake_chat(messages, tools=None, stream=False,
+                        model="", effort="", **kw):
+        client = UsagelessClient()
+        return await client.chat(messages, tools=tools, stream=stream)
+
+    monkeypatch.setattr(mc, "chat", fake_chat)
+    monkeypatch.setattr(
+        "backend.agent.context_window.get_context_window", _fake_window,
+    )
+    # a huge stored message so the calibrated estimate crosses the
+    # trigger line (>= 0.75 of the 100k window minus reserve+margin)
+    # without any provider usage stamp
+    await add_message(conv, "user", "x" * 200_000)
+
+    written = []
+    real_write = tools.write_handoff_brief
+
+    async def spy(workspace, goal, sections, conversation_id=None):
+        written.append(dict(sections))
+        return await real_write(
+            workspace, goal, sections, conversation_id=conversation_id)
+
+    monkeypatch.setattr(tools, "write_handoff_brief", spy)
+    from backend.agent.loop import run_agent
+
+    frames = []
+    async for line in run_agent(conv, "go", str(tmp_path)):
+        frames.append(json.loads(line))
+    assert frames[-1]["type"] == "done", frames[-3:]
+    assert written, "the pressure arm never fired without provider usage"

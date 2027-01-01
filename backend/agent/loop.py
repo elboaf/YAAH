@@ -7023,11 +7023,6 @@ async def _run_agent_claimed(
             # UnboundLocalError inside the step loop.
             _hb_measured: int | None = None
             if include_history:
-                # #1366 review: the pressure arm's reading of this
-                # boundary, captured BEFORE the fold / measurement logic
-                # below reassigns it (fresh-context runs leave it None -
-                # the trigger skips safely).
-                _hb_measured = _last_measured
                 try:
                     # #1208 review: a committed fold still waiting for its
                     # prompt rebuild - retry the rebuild FIRST, before any
@@ -7122,6 +7117,14 @@ async def _run_agent_claimed(
                                 conversation_id, _compaction_model
                             )
                         )
+                    # #1366 review: the pressure arm's reading of this
+                    # boundary is the CALCULATED measurement - after the
+                    # estimate fallback and the incremental-row slice,
+                    # never the pre-fold snapshot. A usage-less turn used
+                    # to skip the trigger entirely (the snapshot was
+                    # None), and rows added since the last call were
+                    # excluded from the reading.
+                    _hb_measured = _measured
                     if _measured is not None:
                         # #1212: lifecycle events stream live (the drain
                         # helper yields them as the engine emits them).

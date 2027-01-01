@@ -1038,6 +1038,14 @@ HANDOFF_TOOLS = (
     "list_handoff_briefs",
 )
 _HANDOFF_TOOL_NAMES = set(HANDOFF_TOOLS)
+# #1366 review: the listing is workspace-scoped - it carries NO
+# conversation identity (its schema has no conversation parameter).
+# The dispatch injection set below covers only the read/write pair;
+# injecting conversation_id into the listing executor failed argument
+# binding on EVERY dispatched call.
+_HANDOFF_CONTEXT_TOOLS = frozenset({
+    "write_handoff_brief", "read_handoff_brief",
+})
 _HANDOFF_SECTIONS = ("goal", "settled", "done", "open", "traps", "resume")
 
 # #1462: the shared agent board. Two schemas - read_board (free read of the
@@ -5245,8 +5253,15 @@ async def get_stored_brief_sections(
     body = str(brief.get("body") or "")
     sections: dict[str, str] = {}
     current = None
+    # #1366 review: ONLY the writer's six canonical header lines split a
+    # section. A free-form line shaped like "== Notes ==" inside a valid
+    # section used to start a phantom section, and the pressure write's
+    # preservation pass could then truncate the real section content.
+    _canonical = frozenset(
+        f"== {sec.capitalize()} ==" for sec in _HANDOFF_SECTIONS
+    )
     for line in body.splitlines():
-        if line.startswith("== ") and line.endswith(" =="):
+        if line in _canonical:
             current = line[3:-3].lower()
             sections[current] = ""
         elif current is not None:
@@ -5607,7 +5622,7 @@ async def execute_tool(
         # subscriber's own workspace; watches are same-workspace only, so
         # there is no target-workspace remap like the peer channel's).
         arguments = {**arguments, "conversation_id": conversation_id}
-    if name in _HANDOFF_TOOL_NAMES:
+    if name in _HANDOFF_CONTEXT_TOOLS:
         # #1366: the WRITER/READER is the calling conversation - the model
         # never names itself for its OWN brief. The optional target on the
         # read is a separate schema key (target_conversation_id), remapped
