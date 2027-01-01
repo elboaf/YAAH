@@ -676,29 +676,38 @@ async def test_pressure_arm_fires_without_provider_usage(monkeypatch, tmp_path):
 @pytest.mark.asyncio
 async def test_pressure_arm_incremental_rows_cross_threshold(monkeypatch,
                                                              tmp_path):
-    # loop.py (round 3): the pressure arm reads the CALCULATED boundary -
-    # the live measurement PLUS the calibrated estimate of the rows added
-    # since the stamp's row boundary. This test isolates exactly that:
-    # the provider usage stamp sits BELOW the threshold at the boundary,
-    # and the rows added after the stamp push the calculated reading over
-    # it. The pre-fix shape read the raw snapshot alone and skipped the
-    # trigger; the estimate-fallback twin covers the no-usage case.
+    # loop.py (round 4): the pressure arm reads the CALCULATED boundary -
+    # the live usage stamp PLUS the calibrated estimate of the rows added
+    # since that stamp's row boundary. This test isolates exactly that,
+    # IN ORDER: the stamp lands BELOW the trigger line at the first
+    # boundary, the large row lands AFTER it, and the trigger must fire
+    # only once the incremental row pushes the calculated reading over.
+    # The old shape added the row before run_agent, so the first stamp's
+    # row boundary already covered it and the isolation was lost; here
+    # the row lands mid-run, between the stamp and the next boundary.
+    # The pre-fix shapes fail: reading the raw snapshot alone never
+    # crosses (10k < the 71,544 line), and the estimate fallback only
+    # covers the rows that existed before the run.
     from backend.agent import compaction as comp
     from backend.agent import compaction_engine as ce
 
     conv = await create_conversation("incr", WS)
     await update_conversation(conv, handoff_brief_enabled=1)
     monkeypatch.setattr(loop, "agent_is_running", lambda cid: False)
-    # the row count the stamp's measurement covers: the rows persisted
-    # before the provider call. Seeded here so the boundary is known
-    # WITHOUT a second provider call (the usage-stamp path would set it
-    # in production; the trigger's slice arithmetic is what this pins).
+    # The usage stamp is 10k tokens; the trigger line is 75% of the
+    # effective window (100k - 4096 - 512 = 95,392 -> 71,544). The big
+    # row estimates at ~120k tokens (240k chars / 2 chars-per-token,
+    # ratio 1.0 uncalibrated): snapshot alone 10k < 71,544; stamp +
+    # incremental row 10k + 120k >= 71,544. The row is wide enough to
+    # cross even after the loop's per-message overhead estimate.
     ce.reset_ratio_state()
-    # the stamp the FIRST provider call reports. The usage-stamp path
-    # records it plus its row boundary in production; here the boundary
-    # is seeded by the row order below (the goal row persists before the
-    # first call, the big row after), so the trigger's slice arithmetic
-    # is what this test pins.
+    # The row boundary the stamp covers is UNKNOWN to the run's local
+    # state: the engine entry only feeds the fold check. Seeding it here
+    # must NOT initialize _last_measured (loop.py initializes its own
+    # checkpoint per run) - the boundary below is created by the row
+    # order, exactly like production: the goal row persists before the
+    # first provider call, the stamp's boundary covers it, and the big
+    # row lands after.
     ce.record_measured_size(conv, 10_000)
 
     import backend.agent.model_client as mc
@@ -738,13 +747,6 @@ async def test_pressure_arm_incremental_rows_cross_threshold(monkeypatch,
     monkeypatch.setattr(
         "backend.agent.context_window.get_context_window", _fake_window,
     )
-    # the goal row lands before the first call (the stamp covers it);
-    # the big row lands AFTER, so it is an incremental row the calculated
-    # reading must add. A 120k-char user row estimates at ~60k tokens
-    # (2 chars/token, ratio 1.0) - below the 10k snapshot alone, over the
-    # 0.75 * 95k trigger once added.
-    await add_message(conv, "user", "goal row before the stamp")
-    await add_message(conv, "user", "x" * 160_000)
 
     written = []
     real_write = tools.write_handoff_brief
@@ -755,11 +757,24 @@ async def test_pressure_arm_incremental_rows_cross_threshold(monkeypatch,
             workspace, goal, sections, conversation_id=conversation_id)
 
     monkeypatch.setattr(tools, "write_handoff_brief", spy)
+    import backend.agent.remote as _rm
+    monkeypatch.setattr(_rm, "get_remote", lambda *a, **k: None)
+    monkeypatch.setattr(_rm, "remote_for_workspace", lambda *a, **k: None)
     from backend.agent.loop import run_agent
 
+    # The goal row persists before the first provider call - the stamp's
+    # boundary covers it. The big row is added mid-run, from inside the
+    # frame pump once the first tool call has returned: an incremental
+    # row the next boundary's calculated reading must add.
+    await add_message(conv, "user", "goal row before the stamp")
     frames = []
+    added = False
     async for line in run_agent(conv, "go", str(tmp_path)):
-        frames.append(json.loads(line))
+        f = json.loads(line)
+        frames.append(f)
+        if not added and f.get("type") == "tool_result":
+            added = True
+            await add_message(conv, "user", "x" * 240_000)
     assert frames[-1]["type"] == "done", frames[-3:]
     assert written, (
         "the pressure arm never fired on incremental rows - the "
