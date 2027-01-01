@@ -322,6 +322,19 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_run_watches_pair
     ON run_watches(subscriber_conversation_id, target_conversation_id);
 CREATE INDEX IF NOT EXISTS idx_run_watches_target
     ON run_watches(target_conversation_id, state);
+
+-- #1366: the handoff brief. One row per chat, overwritten on every write
+-- (newest wins; the timestamp and last_step carry staleness). The brief is
+-- about the CHAT, so it lives in the store, not the checkout: deleting the
+-- chat deletes the brief through the FK cascade.
+CREATE TABLE IF NOT EXISTS handoff_briefs (
+    conversation_id INTEGER PRIMARY KEY
+        REFERENCES conversations(id) ON DELETE CASCADE,
+    goal TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL,
+    last_step INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
 """
 
 
@@ -527,6 +540,14 @@ async def get_db() -> aiosqlite.Connection:
         # the chip flags the run as estimated (never a silent zero).
         await db.execute(
             "ALTER TABLE conversations ADD COLUMN tokens_estimated INTEGER"
+        )
+    if "handoff_brief_enabled" not in conv_cols:
+        # #1366: the pressure-brief setting. 0 (default OFF) = no brief is
+        # ever written without an owner command; 1 = a brief writes at a
+        # step boundary when measured context crosses the threshold.
+        await db.execute(
+            "ALTER TABLE conversations ADD COLUMN handoff_brief_enabled"
+            " INTEGER NOT NULL DEFAULT 0"
         )
     if "chat_type" not in conv_cols:
         # 'chat' = a normal conversation; 'agent' = a scheduled agent's pinned
@@ -1351,7 +1372,8 @@ _CONVERSATION_META_COLUMNS = (
     " subagent_model, session_goal, session_todos, context_tokens,"
     " context_model, cost_spent, completion_tokens_total,"
     " last_settled_state, last_settled_status, last_settled_gen,"
-    " last_settled_boundary, tokens_spent, token_ceiling, tokens_estimated"
+    " last_settled_boundary, tokens_spent, token_ceiling, tokens_estimated,"
+    " handoff_brief_enabled"
 )
 
 
@@ -1391,6 +1413,64 @@ async def _conversation_columns() -> set[str]:
     async with open_db() as db:
         cur = await db.execute("PRAGMA table_info(conversations)")
         return {r[1] for r in await cur.fetchall()}
+
+
+# ---- #1366: the handoff brief ------------------------------------------------
+# One row per chat (conversation_id is the PK), overwritten on every write.
+# Deleting the chat cascades the row away - the list tool stops showing it
+# with no code on this side.
+
+async def upsert_handoff_brief(
+    conversation_id: int, goal: str, body: str, last_step: int
+) -> None:
+    """Write (or overwrite) this chat's brief. One statement: a crash
+    mid-write leaves either the old row or the new one, never a partial
+    brief (the issue's failure-mode contract)."""
+    async with open_db() as db:
+        await db.execute(
+            "INSERT INTO handoff_briefs"
+            " (conversation_id, goal, body, last_step, updated_at)"
+            " VALUES (?, ?, ?, ?, datetime('now'))"
+            " ON CONFLICT(conversation_id) DO UPDATE SET"
+            " goal = excluded.goal, body = excluded.body,"
+            " last_step = excluded.last_step,"
+            " updated_at = excluded.updated_at",
+            (conversation_id, goal, body, int(last_step)),
+        )
+        await db.commit()
+
+
+async def get_handoff_brief(conversation_id: int) -> dict | None:
+    """The brief row (None when this chat has none)."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT conversation_id, goal, body, last_step, updated_at"
+            " FROM handoff_briefs WHERE conversation_id = ?",
+            (conversation_id,),
+        )
+        row = await cur.fetchone()
+        return dict(row) if row is not None else None
+
+
+async def list_handoff_briefs(workspace: str | None) -> list[dict]:
+    """Every brief in a workspace, newest first: the rescue chat's list.
+    Deleted chats never appear (their rows are gone with them)."""
+    ws = normalize_workspace(workspace)
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT h.conversation_id, h.goal, h.last_step, h.updated_at,"
+            " c.title"
+            " FROM handoff_briefs h"
+            " JOIN conversations c ON c.id = h.conversation_id"
+            " WHERE c.workspace IS ?"
+            " ORDER BY h.updated_at DESC",
+            (ws,),
+        )
+        rows = [dict(r) for r in await cur.fetchall()]
+    for r in rows:
+        goal = str(r.get("goal") or "").strip()
+        r["goal_preview"] = (goal[:120] + "…") if len(goal) > 120 else goal
+    return rows
 
 
 async def delete_conversation(
@@ -1552,6 +1632,8 @@ async def update_conversation(conversation_id: int, *, touch_updated_at: bool = 
         "subagent_model",
         # #1342: the spend dial's per-run ceiling (None/absent = unset).
         "token_ceiling",
+        # #1366: the per-chat pressure-brief setting (0 = off, 1 = on).
+        "handoff_brief_enabled",
     }
     updates = {
         k: normalize_workspace(v) if k == "workspace" else v

@@ -287,7 +287,11 @@ export interface StoredMessage {
            /** #1334: {"watch_notice": {...}} marks a run-end watch
             *  notice row (rendered as a labeled watch chip). */
            watch_notice?: { target_conv_id?: number | null;
-                           target_name?: string; end_state?: string } } | null
+                           target_name?: string; end_state?: string };
+           /** #1366: a handoff-brief receipt row carries
+            *  {"handoff_brief": {...}} and renders as a labeled chip. */
+           handoff_brief?: { conversation_id?: number | null;
+                            goal?: string } } | null
   images?: string[] | null
   /** Structured text attachments (#142), parsed from the messages column. */
   attachments?: Array<{ name: string; size: number; content?: string; path?: string }> | null

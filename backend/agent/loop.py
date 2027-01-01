@@ -442,6 +442,25 @@ def _spend_park_message(spent: int, ceiling: int) -> str:
 
 SPEND_PARK_CALL_ID = "spend-park"
 
+# #1366: the handoff brief's pressure trigger. The per-chat setting lives
+# on the conversation row (handoff_brief_enabled, default OFF - no brief
+# is ever written without an owner command unless the owner turned this
+# on). The threshold is a fraction of the EFFECTIVE context window (the
+# window minus the output reserve and safety margin - the same budget the
+# fold gates on). The cadence cap bounds rewrites of a long run.
+HANDOFF_PRESSURE_THRESHOLD = 0.75
+HANDOFF_PRESSURE_STEP_CAP = 50
+
+# The live step counter of each running turn (conversation id -> step),
+# stamped at the top of every step iteration. The brief's last_step reads
+# it (a write outside any run stamps 0 - the timestamp carries staleness).
+_run_step_counter: dict[int, int] = {}
+
+
+def handoff_current_step(conversation_id: int) -> int:
+    """This conversation's live step count (0 outside a run)."""
+    return int(_run_step_counter.get(int(conversation_id), 0))
+
 # #1342: the 80% park threshold - fixed in v1 (the issue's open question 1
 # proposal: one config knob only if the owner asks).
 SPEND_PARK_AT_RATIO = 0.8
@@ -1321,6 +1340,10 @@ def _default_system_prompt(workspace: str = "",
             "send_note (deliver a short text note to one peer chat)",
             "watch_run (subscribe to one chat's run end: one labeled "
             "notice when its run finishes, errors or cancels)",
+            "write_handoff_brief (write this chat's handoff brief: a "
+            "durable six-section baton pass, overwritten on every write)",
+            "read_handoff_brief (read this chat's brief, or a peer's "
+            "brief in this workspace - read-only)",
         ]
 
     # 1-3. Fixed core: identity + env + tools + guidelines + ask-user.
@@ -6185,6 +6208,20 @@ async def _run_agent_claimed(
         pass
     _spend_ceiling = _spend_box["ceiling"]
 
+    # ---- #1366: the handoff brief's pressure arm ----------------------------
+    # Default OFF: with no setting on this chat row, NOTHING below runs -
+    # no reads, no writes, byte-identical behavior (the issue's criterion
+    # 5). The step counter is reset per run so the cadence cap is per run.
+    _hb_enabled = False
+    try:
+        _hb_meta = await get_conversation_meta(conversation_id) or {}
+        _hb_enabled = bool(int(_hb_meta.get("handoff_brief_enabled") or 0))
+    except Exception:  # noqa: BLE001 - a failed read disarms the trigger
+        pass
+    _hb_fired = False
+    _hb_last_step_at_fire = -HANDOFF_PRESSURE_STEP_CAP
+    _run_step_counter[conversation_id] = 0
+
     async def _spend_record(usage: dict | None, completion: int | None = None) -> None:
         """One settled model call's spend into the counter + live box.
         Counts provider-reported prompt+completion when present; a
@@ -6893,6 +6930,9 @@ async def _run_agent_claimed(
                 yield _ndjson({"type": "stopped", "reason": "cancelled by user"})
                 return
 
+            # #1366: the live step counter for this run's brief stamps.
+            _run_step_counter[conversation_id] = int(_step)
+
             # #1342: the spend dial's boundary checks run at the TOP of
             # every step - a step boundary is the settled moment (never
             # mid-call). At 100% the next model call is refused and the
@@ -7175,6 +7215,69 @@ async def _run_agent_claimed(
                 except Exception as e:  # noqa: BLE001 - the check must not break the turn
                     log.warning("mid_turn_fold_check_failed: %s", e)
 
+            # #1366: the pressure brief. At the TOP of the step (a step
+            # boundary - never mid-call, the steering discipline), when
+            # the chat's setting is ON and the measured context crosses
+            # HANDOFF_PRESSURE_THRESHOLD of the effective window, write
+            # ONE brief and CONTINUE (write-and-continue is the settled
+            # default, owner ruling Q2 - the run never parks here). The
+            # cadence cap bounds rewrites of a long run; one fire per run
+            # bounds the whole turn. A failed write is logged and dropped:
+            # the trigger never breaks the turn.
+            if (_hb_enabled and not _hb_fired
+                    and _step - _hb_last_step_at_fire >= HANDOFF_PRESSURE_STEP_CAP
+                    and _measured is not None):
+                try:
+                    from backend.agent import context_window as _cwm_hb
+                    from backend.agent import tools as _tools_hb
+
+                    _hb_bare, _hb_base, _hb_key = _cwm_hb.split_model_route(
+                        _compaction_model, dict(load_config())
+                    )
+                    _hb_win = await _cwm_hb.get_context_window(
+                        _hb_bare, dict(load_config()),
+                        api_base=_hb_base, api_key=_hb_key,
+                    )
+                    _hb_eff = _compaction_mod.effective_context_window(
+                        _hb_win or 0,
+                        _compaction_mod.DEFAULT_OUTPUT_RESERVE_TOKENS,
+                        _compaction_mod.DEFAULT_OUTPUT_SAFETY_MARGIN_TOKENS,
+                    )
+                    if _hb_eff > 0 and _measured >= _hb_eff * HANDOFF_PRESSURE_THRESHOLD:
+                        _hb_fired = True
+                        _hb_last_step_at_fire = int(_step)
+                        _hb_res = await _tools_hb.write_handoff_brief(
+                            workspace,
+                            goal=str((conv or {}).get("session_goal") or "")
+                            or "auto pressure brief (context threshold crossed)",
+                            sections={
+                                "goal": str((conv or {}).get("session_goal")
+                                            or "") or "see the transcript",
+                                "settled": "none recorded",
+                                "done": "none recorded",
+                                "open": (
+                                    "This chat hit the context-pressure "
+                                    "threshold; the run continued. Read the "
+                                    "transcript for the live state."
+                                ),
+                                "traps": "none recorded",
+                                "resume": (
+                                    "Continue from the transcript; this "
+                                    "brief was written by the pressure "
+                                    "trigger, not by a deliberate handoff."
+                                ),
+                            },
+                            conversation_id=conversation_id,
+                        )
+                        if _hb_res.get("error"):
+                            log.warning(
+                                "handoff_pressure_brief_failed conv=%s: %s",
+                                conversation_id, _hb_res["error"],
+                            )
+                            _hb_fired = False
+                except Exception as e:  # noqa: BLE001 - never break the turn
+                    log.warning("handoff_pressure_check_failed conv=%s: %s",
+                                conversation_id, e)
 
             # #1208 review: overflow settlements below are automatic
             # give-ups, not user Stops (a real Stop raises ModelCancelled
@@ -10623,3 +10726,7 @@ async def _run_agent_claimed(
             # cancellation during persistence still releases it.
             _cancel_events.pop(conversation_id, None)
             _steer_flags.pop(conversation_id, None)
+            # #1366: the run's live step counter goes with it - a later
+            # run re-arms its own (the brief's last_step outside a run
+            # stamps 0 by contract).
+            _run_step_counter.pop(conversation_id, None)

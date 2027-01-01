@@ -2184,6 +2184,31 @@ function PeerNoteChip({
   )
 }
 
+// #1366: a handoff-brief receipt row renders as a labeled chip - the same
+// labeled-row family as peer notes and watch notices. The write is the
+// event; the brief itself lives in the store (read through the rescue
+// tool), so the chip stays one line and never carries the body.
+function HandoffBriefChip({ brief }: { brief: { conversation_id?: number | null; goal?: string } }) {
+  const goal = (brief?.goal || '').trim()
+  const preview = goal.length > 80 ? goal.slice(0, 80) + '…' : goal
+  return (
+    <div className="flex justify-start">
+      <div className="flex max-w-[85%] flex-col items-start">
+        <div
+          data-handoff-brief-chip
+          title="This chat wrote its handoff brief (a durable baton pass - read it through the rescue tool)"
+          className="rounded border border-amber-500/30 bg-amber-500/5 px-2 py-1 text-[11px] text-amber-200"
+        >
+          <span className="font-mono text-[10px] uppercase tracking-widest text-amber-400/80">
+            🧾 Handoff brief · wrote
+          </span>
+          {preview ? <div className="mt-0.5 whitespace-pre-wrap break-words">{preview}</div> : null}
+        </div>
+      </div>
+    </div>
+  )
+}
+
 function WatchNoticeChip({
   notice,
   body,
@@ -2663,6 +2688,11 @@ const MessageView = memo(function MessageView({ msg, live, workspaceOverride }: 
         body={msg.content}
       />
     )
+  }
+  // #1366: a handoff-brief receipt row (meta.handoff_brief) renders as a
+  // labeled chip - the write is the event, the brief lives in the store.
+  if (msg.meta?.handoff_brief) {
+    return <HandoffBriefChip brief={msg.meta.handoff_brief} />
   }
   if (isUser) {
     return (
@@ -4275,12 +4305,15 @@ export function RemoteTranscriptDialog({
   // effective prompt), meta.peer_note (a note that crossed from another
   // chat) or meta.watch_notice (a run-end watch notice) is NOT the user's
   // objective — skip them so the goal banner never re-expands a system
-  // event or a fire prompt as the chat's objective.
+  // event or a fire prompt as the chat's objective. #1366: the
+  // handoff-brief receipt row is skipped too (a system event, and not a
+  // user row anyway).
   const remoteObjectiveRow = (renderedMessages ?? []).find(
     (m) => m.role === 'user'
       && !m.meta?.agent_prompt
       && !m.meta?.peer_note
-      && !m.meta?.watch_notice,
+      && !m.meta?.watch_notice
+      && !m.meta?.handoff_brief,
   )
   const remoteObjective = remoteObjectiveRow?.content ?? ''
 

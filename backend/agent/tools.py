@@ -903,6 +903,126 @@ _WATCH_RUN_SCHEMA = {
 WATCH_TOOLS = ("watch_run",)
 _WATCH_TOOL_NAMES = set(WATCH_TOOLS)
 
+# #1366: the handoff brief. Two tools - write_handoff_brief (this chat's
+# own six-section brief, one row, overwritten) and read_handoff_brief
+# (this chat's brief, or a peer's brief in THIS workspace). Same v1 scope
+# decision as the peer pair and the watch: interactive local parent chats
+# only (get_schemas strips both for scheduled fires and remote sessions;
+# sub-agents stay excluded via subagents._ALWAYS_EXCLUDED - the body's
+# "no sub-agent briefs" cut).
+_WRITE_HANDOFF_BRIEF_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "write_handoff_brief",
+        "description": (
+            "Write this chat's handoff brief: a durable baton pass for "
+            "whoever comes next (a resumed run, a fresh chat in this "
+            "workspace, a scheduled agent). One brief per chat, overwritten "
+            "on every write - newest wins. All six sections are required; "
+            "a section with nothing to say must say 'none'. The brief is a "
+            "map, not the territory: no transcript copying. A transcript "
+            "receipt line ('wrote handoff brief') marks the write."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "goal": {
+                    "type": "string",
+                    "description": (
+                        "What this chat was asked to do, in the owner's "
+                        "words where possible (one or two sentences)."
+                    ),
+                },
+                "sections": {
+                    "type": "object",
+                    "description": (
+                        "The six fixed sections. Each must be non-empty or "
+                        "explicitly 'none'."
+                    ),
+                    "properties": {
+                        "goal": {
+                            "type": "string",
+                            "description": (
+                                "The goal, in the owner's words where "
+                                "possible (may repeat the goal argument)."
+                            ),
+                        },
+                        "settled": {
+                            "type": "string",
+                            "description": (
+                                "Decisions and rulings that shape the work, "
+                                "with pointers (issue numbers, ADR numbers, "
+                                "file paths)."
+                            ),
+                        },
+                        "done": {
+                            "type": "string",
+                            "description": (
+                                "What landed, with verifiable evidence "
+                                "lines (commit, merged PR, file written)."
+                            ),
+                        },
+                        "open": {
+                            "type": "string",
+                            "description": (
+                                "What remains, in priority order."
+                            ),
+                        },
+                        "traps": {
+                            "type": "string",
+                            "description": (
+                                "Things that bit this run: environment "
+                                "quirks, commands that must run a certain "
+                                "way, files that must not be touched."
+                            ),
+                        },
+                        "resume": {
+                            "type": "string",
+                            "description": (
+                                "The exact next actions, ordered. Written "
+                                "so a stranger can execute them without "
+                                "asking questions."
+                            ),
+                        },
+                    },
+                    "required": [
+                        "goal", "settled", "done", "open", "traps", "resume",
+                    ],
+                },
+            },
+            "required": ["goal", "sections"],
+        },
+    },
+}
+_READ_HANDOFF_BRIEF_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "read_handoff_brief",
+        "description": (
+            "Read handoff briefs (read-only). No arguments: this chat's own "
+            "brief. With target_conversation_id: that chat's brief - same "
+            "workspace only. Before acting on a brief, compare its timestamp "
+            "and last step against the current state and report staleness: "
+            "Settled is constraints; Resume is instructions."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "target_conversation_id": {
+                    "type": "integer",
+                    "description": (
+                        "Optional: another chat's conversation id (as the "
+                        "list shows it). Omit for this chat's own brief."
+                    ),
+                },
+            },
+        },
+    },
+}
+HANDOFF_TOOLS = ("write_handoff_brief", "read_handoff_brief")
+_HANDOFF_TOOL_NAMES = set(HANDOFF_TOOLS)
+_HANDOFF_SECTIONS = ("goal", "settled", "done", "open", "traps", "resume")
+
 # #1462: the shared agent board. Two schemas - read_board (free read of the
 # newest entries on this workspace's board) and post_board (one entry per
 # run, the echo-storm cap from the issue's ruling). Offered on EVERY
@@ -5000,6 +5120,139 @@ EXECUTORS["post_board"] = post_board
 
 SCHEMAS = {s["function"]["name"]: s for s in TOOLS_SCHEMA}
 
+# ---- #1366: the handoff brief executors -------------------------------------
+
+_HANDOFF_HEADER = (
+    "Handoff brief. Settled is constraints; Resume is instructions; "
+    "verify against current state before acting."
+)
+
+
+def _handoff_current_step(conversation_id: int) -> int:
+    """The step stamp for a brief write: the live step counter of this
+    conversation's running turn when one is readable, else 0 (the brief's
+    updated_at timestamp is the primary staleness carrier; last_step is
+    the secondary). Never raises."""
+    from backend.agent import loop as loop_mod
+
+    getter = getattr(loop_mod, "handoff_current_step", None)
+    if getter is not None:
+        try:
+            return int(getter(conversation_id))
+        except Exception:  # noqa: BLE001
+            pass
+    return 0
+
+
+async def write_handoff_brief(
+    workspace: str, goal: str, sections: dict,
+    conversation_id: int | None = None,
+) -> dict:
+    """#1366: write (or overwrite) this chat's handoff brief. One row,
+    six fixed sections, each non-empty or explicitly 'none' (a missing
+    or blank section refuses the WHOLE write - a failed write leaves no
+    row and no broken state, the issue's criterion 6). The receipt line
+    is one system row tagged meta.handoff_brief: FTS5 indexes it through
+    the messages trigger, and the UI renders it as a labeled chip."""
+    from backend.db.database import upsert_handoff_brief, add_message
+
+    if conversation_id is None:
+        return {"error": "no conversation context for this call"}
+    goal = str(goal or "").strip()
+    if not goal:
+        return {"error": "goal is required"}
+    sections = sections if isinstance(sections, dict) else {}
+    cleaned = {}
+    missing = []
+    for sec in _HANDOFF_SECTIONS:
+        text = str(sections.get(sec) or "").strip()
+        if not text:
+            missing.append(sec)
+            continue
+        cleaned[sec] = text
+    if missing:
+        return {
+            "error": (
+                "handoff brief refused: section(s) missing or empty: "
+                + ", ".join(missing)
+                + ". Every section must be non-empty or explicitly 'none'."
+            )
+        }
+    lines = [_HANDOFF_HEADER, ""]
+    for sec in _HANDOFF_SECTIONS:
+        lines.append(f"== {sec.capitalize()} ==")
+        lines.append(cleaned[sec])
+        lines.append("")
+    body = "\n".join(lines).rstrip() + "\n"
+    try:
+        await upsert_handoff_brief(
+            int(conversation_id), goal, body,
+            _handoff_current_step(int(conversation_id)),
+        )
+        await add_message(
+            int(conversation_id), "system", "wrote handoff brief",
+            meta={"handoff_brief": {
+                "conversation_id": int(conversation_id),
+                "goal": goal[:200],
+            }},
+        )
+    except Exception as e:  # noqa: BLE001
+        return {"error": f"handoff brief write failed: {e}"}
+    return {"ok": True, "conversation_id": int(conversation_id)}
+
+
+async def read_handoff_brief(
+    workspace: str, conversation_id: int | None = None,
+    target_conversation_id: int | None = None,
+) -> dict:
+    """#1366: read a handoff brief (read-only). No target = this chat's
+    own brief; a target = that chat's brief, same workspace only (a
+    cross-workspace read is refused - the workspace scoping contract).
+    The result carries updated_at + last_step so the reader can report
+    staleness before acting, as the brief's header instructs."""
+    from backend.db.database import (
+        get_handoff_brief, get_conversation_meta, normalize_workspace,
+    )
+
+    own_ws = normalize_workspace(workspace)
+    cid = int(target_conversation_id or conversation_id or 0)
+    if not cid:
+        return {"error": "no conversation to read a brief for"}
+    meta = await get_conversation_meta(cid)
+    if meta is None:
+        return {"error": f"conversation {cid} does not exist"}
+    if (meta.get("workspace") or None) != own_ws:
+        return {
+            "error": (
+                f"conversation {cid} is not in this workspace; briefs are "
+                "read within the workspace only"
+            )
+        }
+    brief = await get_handoff_brief(cid)
+    if brief is None:
+        return {
+            "conversation_id": cid,
+            "brief": None,
+            "info": "this chat has no handoff brief yet",
+        }
+    return {
+        "conversation_id": cid,
+        "title": str(meta.get("title") or ""),
+        "goal": brief.get("goal"),
+        "body": brief.get("body"),
+        "last_step": brief.get("last_step"),
+        "updated_at": brief.get("updated_at"),
+    }
+
+
+# #1366: the handoff brief. Registered on every host's EXECUTORS table
+# like the peer pair and the watch; the schemas are offered to local
+# interactive chats only (get_schemas' strip pass), and the posture guard
+# in execute_tool refuses a scheduled / remote call that still arrives.
+TOOLS_SCHEMA += [_WRITE_HANDOFF_BRIEF_SCHEMA, _READ_HANDOFF_BRIEF_SCHEMA]
+EXECUTORS["write_handoff_brief"] = write_handoff_brief
+EXECUTORS["read_handoff_brief"] = read_handoff_brief
+
 # ---- access-mode classification -------------------------------------------
 # Three risk classes drive the access-mode gate (see PLAN-access-modes.md):
 #   read     - observation only; free in every mode
@@ -5028,6 +5281,8 @@ _READ_TOOLS = {
     "search_conversation_history",
     # #1333: the peer list is a pure read of the conversation registry
     "list_peers",
+    # #1366: the brief read is a pure read of the store
+    "read_handoff_brief",
     # #1462: the board read is a pure read of the append-only log
     "read_board",
     # #855: reads the conversation's durable todo list — observation only
@@ -5059,6 +5314,9 @@ _MUTATING_TOOLS = {
     # the watch never executes anything - it delivers text; the
     # subscriber's own access mode gates any action a notice motivates)
     "watch_run",
+    # #1366: writes/overwrites this chat's handoff brief row (a state
+    # mutation, like memory_save)
+    "write_handoff_brief",
 }
 _SHELL_TOOLS = {
     "bash", "powershell",
@@ -5192,7 +5450,8 @@ async def execute_tool(
         # Settings; crucially, the error must NOT name the config key or
         # file (the old message taught agents to bypass the toggle).
         return {"info": _SANDBOX_DISABLED_MSG}
-    if name in _PEER_TOOL_NAMES or name in _WATCH_TOOL_NAMES:
+    if (name in _PEER_TOOL_NAMES or name in _WATCH_TOOL_NAMES
+            or name in _HANDOFF_TOOL_NAMES):
         # #1333/#1334: the executor's posture guard (the schema-side
         # braces in get_schemas). A scheduled fire or a remote session
         # that still calls the tools (schemas sent before a posture flip)
@@ -5208,9 +5467,9 @@ async def execute_tool(
         if scheduled or _remote_target:
             return {
                 "error": (
-                    "The peer-note and watch tools are offered to "
-                    "interactive local chats only; this run is "
-                    + ("scheduled" if scheduled else "remote")
+                    "The peer-note, watch and handoff-brief tools are "
+                    "offered to interactive local chats only; this run "
+                    "is " + ("scheduled" if scheduled else "remote")
                     + ". Route the message to the owner instead."
                 )
             }
@@ -5259,6 +5518,16 @@ async def execute_tool(
         # never names itself. The workspace stays positional (the
         # subscriber's own workspace; watches are same-workspace only, so
         # there is no target-workspace remap like the peer channel's).
+        arguments = {**arguments, "conversation_id": conversation_id}
+    if name in _HANDOFF_TOOL_NAMES:
+        # #1366: the WRITER/READER is the calling conversation - the model
+        # never names itself for its OWN brief. The optional target on the
+        # read is a separate schema key (target_conversation_id), remapped
+        # here so it cannot collide with the injected own-conversation id.
+        arguments = dict(arguments)
+        if "target_conversation_id" in arguments:
+            arguments["target_conversation_id"] = int(
+                arguments.pop("target_conversation_id"))
         arguments = {**arguments, "conversation_id": conversation_id}
     if name in SCHEDULED_TOOLS:
         # #1441: the run's scheduled posture rides the same funnel as the
@@ -5391,6 +5660,12 @@ def get_schemas(workspace: str | None = None, scheduled: bool = False) -> list:
     if not local_interactive:
         schemas = [s for s in schemas
                    if s["function"]["name"] not in _WATCH_TOOL_NAMES]
+    # #1366: the handoff brief shares the same scope decision (the body's
+    # v1 cut: interactive parent chats only; sub-agents excluded via
+    # _ALWAYS_EXCLUDED, scheduled fires and remote sessions stripped here).
+    if not local_interactive:
+        schemas = [s for s in schemas
+                   if s["function"]["name"] not in _HANDOFF_TOOL_NAMES]
     # #1462: the board is LOCAL in-process state (this backend
     # database); a remote session never sees the two schemas -
     # its calls would answer from the wrong machine view.
