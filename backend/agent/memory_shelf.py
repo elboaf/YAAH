@@ -213,6 +213,17 @@ async def _call_selector(
         data = await asyncio.wait_for(coro, timeout=SHELF_SELECTOR_TIMEOUT)
     except Exception:  # noqa: BLE001 - a failed selector never breaks a turn
         return None
+    # Review round: capture the response's usage FIRST - the provider
+    # billed for this call even when its content is malformed or a
+    # non-string. A caller that records the sink must record it before
+    # ANY content-shape failure return, never after (the cost was spent).
+    if usage_sink is not None:
+        try:
+            usage = data.get("usage")
+            if isinstance(usage, dict) and usage:
+                usage_sink.append(usage)
+        except (AttributeError, TypeError):
+            pass
     content = ""
     try:
         content = (
@@ -225,13 +236,6 @@ async def _call_selector(
         return None
     if not isinstance(content, str):
         return None
-    if usage_sink is not None:
-        try:
-            usage = data.get("usage")
-            if isinstance(usage, dict) and usage:
-                usage_sink.append(usage)
-        except (AttributeError, TypeError):
-            pass
     return _parse_selector_output(content)
 
 
@@ -350,6 +354,11 @@ async def select_for(
         lines, task_text, model=model, effort=effort,
         usage_sink=usage_sink,
     )
+    # Review round: the call was billed even when its output is malformed
+    # (selections None) - record the usage before this failure return, so
+    # a malformed response's tokens still land on the run.
+    if usage_sink:
+        await record_selector_usage(conversation_id, usage_sink[-1])
     if selections is None:
         return None
     # Review round: a model answer can repeat a slug; dedupe preserving
@@ -361,10 +370,6 @@ async def select_for(
         if s["slug"] in valid and s["slug"] not in seen:
             seen.add(s["slug"])
             uniq.append(s)
-    # Review round (#1383 spec): the selector call's tokens are attributed
-    # to the run - record the billed usage once, here.
-    if usage_sink:
-        await record_selector_usage(conversation_id, usage_sink[-1])
     return {"selections": uniq, "refreshed_turns": 0}
 
 

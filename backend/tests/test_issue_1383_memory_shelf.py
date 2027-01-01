@@ -589,6 +589,97 @@ def test_shelf_block_keeps_heading_and_skips_deleted(monkeypatch):
     assert "19 more memories exist" in block
 
 
+async def test_malformed_selector_json_with_usage_is_recorded(monkeypatch):
+    """Review round (thread 3): a billed-but-malformed selector response -
+    usage with garbage JSON content - still records its usage on the
+    conversation before select_for's failure return, exactly once."""
+    from backend.agent import memory_shelf
+    from backend.db import database
+
+    _fill_store(40)
+    cid = await create_conversation("backend task")
+
+    async def malformed_chat(messages, tools=None, stream=True, **kw):
+        return {
+            "choices": [{"message": {"content": "not json at all"}}],
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 50,
+                "cost": 0.002,
+            },
+        }
+
+    monkeypatch.setattr("backend.agent.model_client.chat", malformed_chat)
+
+    state = await memory_shelf.select_for(
+        WS, "do a task", conversation_id=cid,
+    )
+    assert state is None  # malformed output: the full-index fallback
+
+    conv = await get_conversation(cid)
+    assert conv.get("cost_spent") == pytest.approx(0.002)
+    assert conv.get("completion_tokens_total") == 50
+    assert conv.get("tokens_spent") == 150  # prompt + completion, once
+
+
+async def test_non_string_content_with_usage_is_recorded(monkeypatch):
+    """Review round (thread 3): non-string selector content also returns
+    before the old usage capture - the billed usage must still record."""
+    from backend.agent import memory_shelf
+    from backend.db import database
+
+    _fill_store(40)
+    cid = await create_conversation("backend task")
+
+    async def nonstring_chat(messages, tools=None, stream=True, **kw):
+        return {
+            "choices": [{"message": {"content": ["a", "list"]}}],
+            "usage": {"prompt_tokens": 40, "completion_tokens": 10},
+        }
+
+    monkeypatch.setattr("backend.agent.model_client.chat", nonstring_chat)
+
+    state = await memory_shelf.select_for(
+        WS, "do a task", conversation_id=cid,
+    )
+    assert state is None
+
+    conv = await get_conversation(cid)
+    assert conv.get("completion_tokens_total") == 10
+    assert conv.get("tokens_spent") == 50
+
+
+async def test_valid_selection_records_usage_once(monkeypatch):
+    """Guard against double-recording: a VALID selection records its usage
+    exactly once (the pre-failure record must not add a second pass)."""
+    from backend.agent import memory_shelf
+    from backend.db import database
+
+    _fill_store(40)
+    cid = await create_conversation("backend task")
+
+    async def valid_chat(messages, tools=None, stream=True, **kw):
+        return {
+            "choices": [{"message": {"content": json.dumps(
+                {"selections": [{"slug": "mem-003", "reason": "r"}]})}}],
+            "usage": {
+                "prompt_tokens": 80, "completion_tokens": 20, "cost": 0.001,
+            },
+        }
+
+    monkeypatch.setattr("backend.agent.model_client.chat", valid_chat)
+
+    state = await memory_shelf.select_for(
+        WS, "do a task", conversation_id=cid,
+    )
+    assert state and len(state["selections"]) == 1
+
+    conv = await get_conversation(cid)
+    assert conv.get("cost_spent") == pytest.approx(0.001)
+    assert conv.get("completion_tokens_total") == 20
+    assert conv.get("tokens_spent") == 100
+
+
 def test_should_refresh_rule():
     assert memory_shelf.should_refresh(None, 0) is True
     # Review round: a cached EMPTY selection is a completed answer - it
