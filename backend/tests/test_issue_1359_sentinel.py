@@ -255,23 +255,22 @@ async def test_agent_delete_cascades_sentinel():
 # ---------------------------------------------------------------- AC 9
 
 @pytest.mark.asyncio
-async def test_missed_slot_skips_and_rolls_forward():
+async def test_missed_slot_skips_and_rolls_forward(monkeypatch):
     """AC 9: a slot missed while closed rolls forward; no backlog fire."""
     agent, sent = await _mk_agent_and_sentinel()
     overdue = (datetime.now() - timedelta(hours=6)).isoformat(timespec="seconds")
     await update_sentinel(sent["id"], {"next_fire_at": overdue})
     calls = []
     # The roll-forward itself must not fire anything; a silent script proves
-    # the tick would stay free even if one ran.
+    # the tick would stay free even if one ran. monkeypatch restores the real
+    # fire_agent afterwards - a manual assign + del would delete the module
+    # attribute for every later test in the worker session (CI shard 1: 33
+    # cascading AttributeErrors).
     async def fake_fire(a, **kw):
         calls.append(a)
         return "started"
-    sched.fire_agent = fake_fire
-    try:
-        await sched.roll_sentinels_forward()
-    finally:
-        import backend.agent.scheduler as _s
-        del _s.fire_agent  # restore the module attribute
+    monkeypatch.setattr(sched, "fire_agent", fake_fire)
+    await sched.roll_sentinels_forward()
     assert calls == []
     row = await get_sentinel(sent["id"])
     assert datetime.fromisoformat(row["next_fire_at"]) > datetime.now()
