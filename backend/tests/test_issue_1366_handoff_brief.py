@@ -749,6 +749,11 @@ async def test_pressure_arm_incremental_rows_cross_threshold(monkeypatch,
     )
 
     written = []
+    # The write must be a MID-RUN event: before the big row lands, the
+    # trigger line cannot be crossed (snapshot 10k < 71,544), so any
+    # write recorded before this point would prove nothing about the
+    # incremental-row path. An empty list here is what makes the
+    # final `assert written` evidence of the next boundary's read.
     real_write = tools.write_handoff_brief
 
     async def spy(workspace, goal, sections, conversation_id=None):
@@ -776,6 +781,15 @@ async def test_pressure_arm_incremental_rows_cross_threshold(monkeypatch,
             added = True
             await add_message(conv, "user", "x" * 240_000)
     assert frames[-1]["type"] == "done", frames[-3:]
+    # Order proof: the big row landed mid-run (added from the frame
+    # pump) and is still in the conversation's messages; the write
+    # recorded after this point crossed the trigger line with the
+    # incremental row present - a snapshot-only trigger could not
+    # have fired with the goal row alone (10k < 71,544).
+    msgs = await get_messages(conv)
+    assert len(msgs) >= 4 and any(
+        m.get("content") == "x" * 240_000 for m in msgs
+    ), [m.get("content", "")[:40] for m in msgs]
     assert written, (
         "the pressure arm never fired on incremental rows - the "
         "calculated boundary (snapshot + added rows) was not read"
