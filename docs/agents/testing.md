@@ -117,3 +117,5 @@ not a middle ground — it is the same tax paid slower.
   failed subset only.
 - Waiting for CI green before opening the PR or pushing the next
   slice. Push when your targeted runs pass.
+
+<!-- CI re-trigger: empty-commit 37715e5d was tree-identical (git hash-object -t tree /dev/null = empty tree), GitHub skipped the PR run; a real tree change re-triggers it. Shard-0 flake diagnosis in comment 8275604967. -->
