@@ -3257,10 +3257,14 @@ async def enqueue_fire(
     with the same source_id already exists (the UNIQUE dedupe against
     double-ticks and retries - #1382 AC 3).
 
-    #1382 review: only the duplicate-integrity case answers None - any
-    other insert/commit failure PROPAGATES, so a caller can never report
-    a lost row as queued. one_shot rides the row's payload (JSON) so a
-    drained manual run keeps its #199 posture."""
+    #1382 review: only the duplicate source_id conflict answers None -
+    any other insert/commit failure PROPAGATES, so a caller can never
+    report a lost row as queued. #1382 review round 2: the IntegrityError
+    catch is narrowed to the source_id unique violation specifically -
+    any OTHER integrity failure (an FK violation after the agent row was
+    deleted, say) would otherwise answer None and the caller would report
+    a lost run as 'already queued'. one_shot rides the row's payload
+    (JSON) so a drained manual run keeps its #199 posture."""
     async with open_db() as db:
         try:
             cur = await db.execute(
@@ -3271,9 +3275,16 @@ async def enqueue_fire(
             )
             await db.commit()
         except Exception as exc:  # noqa: BLE001 - narrowed below
-            if isinstance(exc, aiosqlite.IntegrityError):
+            if isinstance(exc, aiosqlite.IntegrityError) and (
+                "fire_queue.source_id" in str(exc)
+            ):
                 # A duplicate source_id (a double tick already appended
-                # this fire) - the existing row stands.
+                # this fire) - the existing row stands. The message check
+                # is the discriminator: SQLite names the failing
+                # constraint ("UNIQUE constraint failed:
+                # fire_queue.source_id"), so an FK violation or any other
+                # integrity failure PROPAGATES instead of masquerading as
+                # a duplicate.
                 return None
             raise
         cur = await db.execute(
@@ -3297,17 +3308,23 @@ def fire_row_one_shot(row: dict | None) -> bool:
 async def recover_running_fires() -> list[dict]:
     """#1382 review: a queue row left 'running' across a restart is a
     crash leftover - the run that owned it died with the process. Move
-    it back to 'pending' so the drain re-claims it with its attempt
-    budget intact; the caller charges the budget (bump + cap) after.
-    Returns the recovered rows."""
+    it back to 'pending' AND charge its attempt budget in ONE atomic
+    UPDATE, so a crash between the two writes can never leave a pending
+    row without the charge (an uncharged recovery would let the fire run
+    past its retry budget). Returns the recovered rows."""
     async with open_db() as db:
         cur = await db.execute(
             "SELECT * FROM fire_queue WHERE state = 'running'"
         )
         rows = [dict(r) for r in await cur.fetchall()]
         if rows:
+            # The state flip and the attempts charge commit together:
+            # either both land or neither does (aiosqlite autocommit would
+            # otherwise make the pair two independent durability points).
             await db.execute(
-                "UPDATE fire_queue SET state = 'pending' WHERE state = 'running'"
+                "UPDATE fire_queue"
+                " SET state = 'pending', attempts = attempts + 1"
+                " WHERE state = 'running'"
             )
             await db.commit()
         return rows

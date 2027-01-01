@@ -102,7 +102,10 @@ async def lifespan(app: FastAPI):
         # alive: desktop open, or the headless yaah-server service.
         from backend.agent import scheduler
 
-        await scheduler.ensure_scheduled()
+        # boot=True: this is the process-lifespan pass - the only place
+        # crash-leftover 'running' queue rows may be recovered (#1382
+        # review round 2; the agent-CRUD callers pass boot=False).
+        await scheduler.ensure_scheduled(boot=True)
         # Wake bridge (issue #688): config-gated tail of an external event
         # journal (e.g. an impeccable live session) that starts/queues turns
         # of one conversation. Off by default; start_wake_watcher re-checks

@@ -24,6 +24,7 @@ from backend.db.database import (
     get_agent,
     get_messages,
     list_pending_fires,
+    recover_running_fires,
 )
 
 
@@ -629,3 +630,175 @@ async def test_queued_manual_one_shot_keeps_its_mode(monkeypatch):
 
     assert await wait_until(settled), (
         "the queued one-shot's row settles with its run")
+
+
+@pytest.mark.asyncio
+async def test_real_busy_path_postponement_does_not_double_fire(monkeypatch):
+    """#1382 review round 2 (F1): the REAL busy path - fire_agent's busy
+    pre-check writes the ~60s postponement itself, then the tick's
+    _enqueue_slot_fire CAS must compare against the slot the database
+    ACTUALLY holds (the postponement), not the caller's stale pre-fire
+    read. A stale expected value is a guaranteed no-op and the postponed
+    slot stays due: a later tick direct-fires the same slot again.
+    run_agent is faked (the run never starts), fire_agent is NOT."""
+    conv = await create_conversation("agent chat", chat_type="agent")
+    row = await create_agent(make_agent(
+        conv,
+        next_fire_at=(datetime.now() - timedelta(seconds=1)).isoformat(
+            timespec="seconds"),
+    ))
+
+    async def never_start(cid, prompt, workspace, **kw):
+        raise RuntimeError("the run must never start")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(loop, "run_agent", never_start)
+    # The agent is mid-turn: fire_agent's busy pre-check fires for real.
+    loop._running_convs.add(conv)
+    try:
+        await sched._tick()
+        # The busy path postponed the slot ~60s out (fire_agent's write),
+        # and the queue-row CAS then replaced it with the NEXT recurring
+        # slot - computed from `now` (interval 30m -> now + 30m), strictly
+        # after the postponement (now + 60s). A stale expected value would
+        # have no-opped the CAS and left the postponement standing.
+        agent = await get_agent(row["id"])
+        stored = datetime.fromisoformat(agent["next_fire_at"])
+        assert stored > datetime.now() + timedelta(minutes=29), (
+            "the slot advance must replace the busy postponement with the "
+            "next recurring slot, not no-op against the caller's stale "
+            "pre-fire read")
+        assert len(await list_pending_fires(row["id"])) == 1
+    finally:
+        loop._running_convs.discard(conv)
+
+
+@pytest.mark.asyncio
+async def test_paused_agent_rows_stay_pending_and_drain_after_resume(
+    monkeypatch,
+):
+    """#1382 review round 2 (F2): a paused agent's regular queue rows are
+    never claimed - repeated drains must not burn the retry budget on
+    'disabled' refusals. The rows stay pending and drain after a resume."""
+    conv = await create_conversation("agent chat", chat_type="agent")
+    row = await create_agent(make_agent(conv, enabled=0))
+    r = await enqueue_fire(
+        row["id"], "scheduled", f"scheduled:{row['id']}:pz",
+        datetime.now().isoformat(timespec="seconds"))
+
+    ran = []
+
+    async def fake_run(cid, prompt, workspace, **kw):
+        ran.append(cid)
+        return
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(loop, "run_agent", fake_run)
+    # Three drains while paused: the row is never claimed, never charged,
+    # never failed. Assert on THIS test's row only (the shared suite DB
+    # carries other tests' stale-due agents - a foreign row can land in
+    # `ran`; the busy-slot test documents the same leak).
+    for _ in range(3):
+        await sched._drain_fire_queue()
+        await drain_pending()
+        assert await _row_state(r["id"]) == "pending"
+        assert await _row_attempts(r["id"]) == 0
+    assert conv not in ran, "a paused agent's fire must never run"
+    # Resume: the next drain claims and runs the fire.
+    await sched._patch(row["id"], enabled=1)
+    await sched._drain_fire_queue()
+    assert await wait_until(lambda: conv in ran), (
+        "a resumed agent's queued fire must drain")
+
+
+@pytest.mark.asyncio
+async def test_supersede_raise_re_pends_claimed_row(monkeypatch):
+    """#1382 review round 2 (F3): a raise inside the backlog supersede
+    (the pending-row read) must not strand the just-claimed row as
+    'running' - the startup-failure handler re-pends it while the budget
+    lasts."""
+    conv = await create_conversation("agent chat", chat_type="agent")
+    row = await create_agent(make_agent(conv))
+    r = await enqueue_fire(
+        row["id"], "scheduled", f"scheduled:{row['id']}:sb",
+        datetime.now().isoformat(timespec="seconds"))
+
+    async def boom(agent_id, keep_id):
+        raise RuntimeError("backlog read exploded")
+
+    monkeypatch.setattr(sched, "_supersede_backlog", boom)
+    monkeypatch.setattr(sched, "get_retry_settings", lambda: (2, 1))
+    await sched._drain_fire_queue()
+    assert await _row_state(r["id"]) == "pending", (
+        "a supersede raise must re-pend the claimed row, never strand it")
+
+
+@pytest.mark.asyncio
+async def test_enqueue_fire_non_duplicate_integrity_error_propagates():
+    """#1382 review round 2 (F4): only the source_id unique conflict
+    answers None. Any other IntegrityError (an FK violation after the
+    agent row was deleted) PROPAGATES - the caller must never report a
+    lost row as 'already queued'."""
+    import aiosqlite
+
+    with pytest.raises(aiosqlite.IntegrityError):
+        await enqueue_fire(
+            "no-such-agent", "manual", "manual:x:1",
+            datetime.now().isoformat(timespec="seconds"))
+
+
+@pytest.mark.asyncio
+async def test_recovery_charges_attempts_atomically(monkeypatch):
+    """#1382 review round 2 (F5): the crash recovery's state flip AND
+    attempt charge commit in ONE write - the recovered row never sits
+    'pending' without its charge (an uncharged recovery would let the
+    fire run past its retry budget)."""
+    conv = await create_conversation("agent chat", chat_type="agent")
+    row = await create_agent(make_agent(conv))
+    r = await enqueue_fire(
+        row["id"], "scheduled", f"scheduled:{row['id']}:rc",
+        datetime.now().isoformat(timespec="seconds"))
+    from backend.db.database import open_db
+
+    async with open_db() as db:
+        await db.execute(
+            "UPDATE fire_queue SET state = 'running' WHERE id = ?",
+            (r["id"],))
+        await db.commit()
+
+    recovered = await recover_running_fires()
+    assert [x["id"] for x in recovered] == [r["id"]]
+    # One write landed both: pending AND charged.
+    assert await _row_state(r["id"]) == "pending"
+    assert await _row_attempts(r["id"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_agent_update_mid_fire_does_not_recover_live_row(monkeypatch):
+    """#1382 review round 2 (F6): startup_roll_forward runs after every
+    agent CRUD too. A 'running' queue row whose fire is LIVE must not be
+    recovered by that pass - only the boot pass (boot=True) recovers
+    crash leftovers."""
+    conv = await create_conversation("agent chat", chat_type="agent")
+    row = await create_agent(make_agent(conv))
+    r = await enqueue_fire(
+        row["id"], "scheduled", f"scheduled:{row['id']}:lf",
+        datetime.now().isoformat(timespec="seconds"))
+    from backend.db.database import open_db
+
+    async with open_db() as db:
+        await db.execute(
+            "UPDATE fire_queue SET state = 'running' WHERE id = ?",
+            (r["id"],))
+        await db.commit()
+
+    # The agent-CRUD pass (boot=False): the live row is untouched.
+    await sched.startup_roll_forward(boot=False)
+    assert await _row_state(r["id"]) == "running", (
+        "an agent update mid-fire must never recover the live row")
+    assert await _row_attempts(r["id"]) == 0
+    # The boot pass: the same row recovers (charged).
+    monkeypatch.setattr(sched, "get_retry_settings", lambda: (2, 1))
+    await sched.startup_roll_forward(boot=True)
+    assert await _row_state(r["id"]) == "pending"
+    assert await _row_attempts(r["id"]) == 1

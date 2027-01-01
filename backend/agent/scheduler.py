@@ -1792,14 +1792,25 @@ async def _enqueue_slot_fire(agent: dict, now: datetime) -> None:
     # advances to the NEXT recurring fire here. Without this the agent's
     # ~60s busy postponement stays due and the tick would direct-fire the
     # same slot again while the row still waits (two executions of one
-    # fire). The CAS keeps a concurrent schedule edit's slot; a lost CAS
-    # still leaves the row durable.
+    # fire).
+    # #1382 review round 2: the CAS must compare against the slot the row
+    # ACTUALLY holds now, not the caller's pre-fire read. fire_agent's busy
+    # path wrote a fresh ~60s postponement through awaits this function
+    # already crossed (the enqueue above), so the stale expected value is a
+    # guaranteed no-op and the postponed slot stays due. Re-read the row
+    # and CAS against the observed slot: a concurrent schedule EDIT that
+    # changed the slot still wins (the CAS no-ops on the mismatch), while
+    # the busy postponement - the value the database really holds - is
+    # replaced. A lost CAS still leaves the row durable.
     try:
         nxt = compute_next_fire(
             agent["schedule_type"], agent["schedule_spec"], now
         ).isoformat(timespec="seconds")
-        await _db_cas_next_fire(
-            agent["id"], agent.get("next_fire_at"), nxt)
+        fresh = await get_agent(agent["id"])
+        expected_slot = (
+            (fresh or {}).get("next_fire_at") or agent.get("next_fire_at")
+        )
+        await _db_cas_next_fire(agent["id"], expected_slot, nxt)
     except Exception:  # noqa: BLE001 - the row is durable; the slot roll
         log.exception("slot advance failed after queue append (agent %s)",
                       agent.get("id"))
@@ -1865,7 +1876,11 @@ async def _handle_drain_startup_failure(
     row is already 'running'). Restore the row to pending while the retry
     budget lasts, or settle 'failed' with the terminal bookkeeping the
     normal settle path uses (agent status + incident line) - the failure
-    must never be log-only."""
+    must never be log-only.
+
+    #1382 review round 2: also covers a raise from the protected backlog
+    supersede - same shape (the row is claimed, no task exists), same
+    re-pend-then-fail contract."""
     try:
         attempts = await _db_bump_fire_attempts(keep["id"])
     except Exception:  # noqa: BLE001 - keep the tick alive
@@ -1935,6 +1950,34 @@ async def _drain_fire_queue() -> None:
         agent = await get_agent(agent_id)
         if agent is None:  # deleted between the read and now
             continue
+        # #1382 review round 2: a PAUSED agent's rows are never claimed.
+        # fire_agent answers "disabled" for every non-one-shot row, so
+        # claiming would burn the retry budget on a refusal and settle
+        # the fire 'failed' - the pause would silently destroy queued
+        # work (#1382: "Disable the agent and its pending rows die with
+        # it" - die, not fail-then-vanish). The rows stay pending and
+        # drain after a resume. A queued one-shot keeps its own visible
+        # refusal below (it never re-times the schedule either way).
+        if not agent.get("enabled"):
+            if _db_fire_row_one_shot(rows[-1]):
+                # A queued one-shot on a paused agent: fire_agent would
+                # answer "disabled" and strand the row - refuse it visibly
+                # instead (the API's own paused one-shot path never
+                # queues). #199's contract is honored: the run never
+                # happens, so the paused state and next_fire_at stay
+                # untouched; the refusal is row-visible, never silent.
+                await _db_settle_fire(rows[-1]["id"], "failed")
+                log.info(
+                    "agent %s queued one-shot settled failed: agent is paused",
+                    agent_id,
+                )
+            # #1382 review round 2: a paused agent's REGULAR rows are not
+            # claimed at all - they stay pending and drain after a resume
+            # (claiming would burn the retry budget on "disabled" refusals
+            # and settle the fire 'failed', silently destroying queued
+            # work). The one-shot refusal above stays: it is the visible
+            # end-state the row's own mode asked for.
+            continue
         conv_id = agent.get("conversation_id")
         if not conv_id or agent_is_running(conv_id) or run_marker(agent_id):
             continue  # busy: the newest pending waits for the next tick
@@ -1966,21 +2009,22 @@ async def _drain_fire_queue() -> None:
         keep = rows[-1]
         if not await _db_claim_fire(keep["id"]):
             continue  # another tick claimed it first
-        await _supersede_backlog(agent_id, keep["id"])
-        # #1382 review: one_shot rides the row's payload - a queued manual
+        # #1382 review round 2: the backlog supersede sits INSIDE the
+        # protected startup operation below. A raise in its pending-row
+        # read would otherwise strand the just-claimed row as 'running'
+        # with no handler in sight - later drains could never select it.
+        # one_shot rides the row's payload - a queued manual
         # run keeps its #199 posture (a paused agent stays paused, an
         # enabled one-shot never advances the schedule).
         one_shot = _db_fire_row_one_shot(keep)
-        if one_shot and not agent.get("enabled"):
-            # A queued one-shot on a paused agent: fire_agent would answer
-            # "disabled" and strand the row - refuse it visibly instead
-            # (the API's own paused one-shot path never queues).
-            await _db_settle_fire(keep["id"], "failed")
-            log.info(
-                "agent %s queued one-shot settled failed: agent is paused",
-                agent_id,
-            )
+        try:
+            await _supersede_backlog(agent_id, keep["id"])
+        except Exception:  # noqa: BLE001 - startup raised before any task
+            await _handle_drain_startup_failure(agent, keep, agent_id)
             continue
+        # (The paused-agent one-shot refusal moved up to the enabled gate
+        # above - a paused agent's rows are never claimed now, so the
+        # one-shot refusal is the gate's visible end-state.)
         try:
             outcome = await fire_agent(
                 agent,
@@ -2043,7 +2087,7 @@ async def _loop():
         raise
 
 
-async def startup_roll_forward():
+async def startup_roll_forward(*, boot: bool = True):
     """Skip-missed-fires semantics (issue #41): anything that came due while
     no backend was alive is skipped SILENTLY — its next_fire_at rolls
     forward to the next future slot. No catch-up fire.
@@ -2052,42 +2096,45 @@ async def startup_roll_forward():
     ensure_scheduled() reaches here on every agent CRUD call, and a row
     whose run is still in flight must not be stamped "error" while it runs
     (the UI would show a failed run), nor have its overdue busy-postponed
-    slot recomputed before settlement owns it. At boot the live-claim set
-    is empty, so crash-leftover recovery still runs for every row."""
+    slot recomputed before settlement owns it.
+
+    #1382 review round 2: the crash-leftover queue recovery runs ONLY on
+    the boot pass (boot=True). ensure_scheduled() also calls this after
+    every agent CRUD, and an agent update while a fire is LIVE would
+    otherwise recover that fire's 'running' row - re-pending or failing a
+    row whose run is still in flight and charging an attempt it never
+    spent. At boot the live-claim set is empty, so every leftover 'running'
+    row is genuinely abandoned."""
     from backend.agent.loop import agent_is_running
 
     now = datetime.now()
     # #1382 review: a queue row left 'running' across a restart is a
     # crash leftover - the run that owned it died with the process.
-    # Recover it to pending with its attempt budget charged: re-pend
-    # while the budget lasts, settle 'failed' visibly at the cap.
+    # recover_running_fires flips it to pending WITH its attempt budget
+    # charged (one atomic write); settle 'failed' visibly at the cap.
     # Unqueued clock slots stay on the skip-forward path below.
-    for row in await _db_recover_running_fires():
-        row_id = row["id"]
-        try:
-            attempts = await _db_bump_fire_attempts(row_id)
-        except Exception:  # noqa: BLE001 - keep the boot pass alive
-            log.exception("queue-row recovery: attempts bump failed (row %s)",
-                          row_id)
-            continue
-        retry_count, _ = get_retry_settings()
-        agent = await get_agent(row["agent_id"])
-        if agent is None:  # deleted between the read and now (FK cascade)
-            continue
-        if attempts <= retry_count:
-            log.warning(
-                "recovered abandoned queue row %s (agent %s) to pending "
-                "(attempt %s/%s)", row_id, row["agent_id"], attempts,
-                retry_count,
+    if boot:
+        for row in await _db_recover_running_fires():
+            row_id = row["id"]
+            attempts = int(row.get("attempts", 0)) + 1
+            retry_count, _ = get_retry_settings()
+            agent = await get_agent(row["agent_id"])
+            if agent is None:  # deleted between the read and now (FK cascade)
+                continue
+            if attempts <= retry_count:
+                log.warning(
+                    "recovered abandoned queue row %s (agent %s) to pending "
+                    "(attempt %s/%s)", row_id, row["agent_id"], attempts,
+                    retry_count,
+                )
+                continue
+            await _db_settle_fire(row_id, "failed")
+            log.error(
+                "recovered queue row %s settled failed after %s attempts "
+                "(abandoned running across a restart)", row_id, attempts,
             )
-            continue
-        await _db_settle_fire(row_id, "failed")
-        log.error(
-            "recovered queue row %s settled failed after %s attempts "
-            "(abandoned running across a restart)", row_id, attempts,
-        )
-        await _fail_bookkeeping(agent, row["agent_id"], row,
-                                "queued fire abandoned across a restart")
+            await _fail_bookkeeping(agent, row["agent_id"], row,
+                                    "queued fire abandoned across a restart")
     for agent in await list_agents():
         conv_id = agent.get("conversation_id")
         if conv_id and agent_is_running(conv_id):
@@ -2156,13 +2203,18 @@ def start_scheduler() -> bool:
     return True
 
 
-async def ensure_scheduled():
+async def ensure_scheduled(*, boot: bool = False):
     """Called after agent CRUD and at boot: roll overdue slots forward
     (skip-missed) and make sure the tick task is running when at least one
     agent exists. The tick re-reads the DB every pass, so new/edited agents
-    are picked up without a restart."""
+    are picked up without a restart.
+
+    boot=True (the lifespan pass only) additionally runs the crash-leftover
+    queue recovery - see startup_roll_forward's #1382 review round 2 note:
+    an agent CRUD mid-fire must never recover that fire's live 'running'
+    row."""
     if await start_if_needed():
-        await startup_roll_forward()
+        await startup_roll_forward(boot=boot)
 
 
 async def start_if_needed() -> bool:
