@@ -720,6 +720,7 @@ from backend.db.database import (
     list_conversations,
     list_workspaces,
     move_conversation,
+    set_workspace_label,
     touch_workspace,
     update_conversation,
     delete_conversation,
@@ -804,6 +805,10 @@ async def api_create_conversation(body: NewConversation):
 class NewWorkspace(BaseModel):
     path: str
     owner_id: str | None = None
+
+
+class WorkspaceLabelUpdate(BaseModel):
+    label: str | None = None
 
 
 @app.get("/api/workspaces")
@@ -950,6 +955,27 @@ async def api_delete_workspace(workspace_id: int, owner_id: str | None = None):
         result = await delete_workspace(workspace_id)
     except RemoteProtocolError as error:
         raise _remote_protocol_error(error)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except KeyError:
+        raise HTTPException(status_code=404, detail="workspace not found")
+    return {"ok": True, **result}
+
+
+@app.patch("/api/workspaces/{workspace_id}")
+async def api_update_workspace_label(workspace_id: int, body: WorkspaceLabelUpdate):
+    """Set a workspace's custom display label (#1472).
+
+    Local-only: no remote proxy path (matching the DELETE route's scope
+    decision — renaming is a sidebar convenience, not a remote operation).
+    An empty or null label resets to the path's basename.
+    """
+    label = body.label
+    if label is not None and label.strip():
+        if len(label.strip()) > 64:
+            raise HTTPException(status_code=400, detail="label must be 64 characters or fewer")
+    try:
+        result = await set_workspace_label(workspace_id, label)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except KeyError:

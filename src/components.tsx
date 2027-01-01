@@ -70,6 +70,7 @@ import {
   listLocalWorkspaces,
   addWorkspace,
   deleteWorkspace,
+  setWorkspaceLabel,
   discoverHosts,
   localInstanceInfo,
   listRemoteDeviceConversations,
@@ -5782,6 +5783,9 @@ export function ConversationList({
   // the workspace registry and POSTs /move, then this list refreshes.
   const [moveTarget, setMoveTarget] = useState<{ id: number; title: string; workspace: string | null } | null>(null)
   const [removeWsTarget, setRemoveWsTarget] = useState<WorkspaceRow | null>(null)
+  // #1472: inline workspace label editor — the workspace id being renamed, or null.
+  const [editingWsId, setEditingWsId] = useState<number | null>(null)
+  const [editingWsLabel, setEditingWsLabel] = useState('')
   const [menuOpenId, setMenuOpenId] = useState<number | null>(null)
   // #42: pointer-event drag reordering of workspace groups. HTML5 DnD never
   // fires its drop in WebView2 (two attempts on the original branch), so the
@@ -6152,14 +6156,49 @@ export function ConversationList({
                   toggleGroup(ws.path)
                 }}
               >
-                <span className="min-w-0 truncate">
-                  {ws.label}
-                  {ws.path !== null && !ws.exists && (
-                    <span className="ml-1 text-amber-500" title="Folder not found on disk">
-                      ⚠
-                    </span>
-                  )}
-                </span>
+                {editingWsId === ws.id ? (
+                  <input
+                    autoFocus
+                    className="min-w-0 flex-1 truncate rounded border border-zinc-600 bg-zinc-900 px-1 font-mono text-[11px] font-semibold uppercase tracking-wider text-zinc-100 outline-none focus:border-blue-500"
+                    value={editingWsLabel}
+                    maxLength={64}
+                    onChange={(e) => setEditingWsLabel(e.target.value)}
+                    onClick={(e) => e.stopPropagation()}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault()
+                        const trimmed = editingWsLabel.trim()
+                        if (trimmed && ws.id !== -1 && !ws.owner_id) {
+                          setWorkspaceLabel(ws.id, trimmed)
+                            .then(() => refresh())
+                            .catch((err) => setNotice({ title: 'Rename failed', message: String(err?.message ?? err) }))
+                        }
+                        setEditingWsId(null)
+                      } else if (e.key === 'Escape') {
+                        e.preventDefault()
+                        setEditingWsId(null)
+                      }
+                    }}
+                    onBlur={() => {
+                      const trimmed = editingWsLabel.trim()
+                      if (trimmed && ws.id !== -1 && !ws.owner_id) {
+                        setWorkspaceLabel(ws.id, trimmed)
+                          .then(() => refresh())
+                          .catch((err) => setNotice({ title: 'Rename failed', message: String(err?.message ?? err) }))
+                      }
+                      setEditingWsId(null)
+                    }}
+                  />
+                ) : (
+                  <span className="min-w-0 truncate">
+                    {ws.label}
+                    {ws.path !== null && !ws.exists && (
+                      <span className="ml-1 text-amber-500" title="Folder not found on disk">
+                        ⚠
+                      </span>
+                    )}
+                  </span>
+                )}
                 <span
                   className="ml-1.5 shrink-0 font-mono text-[10px] tracking-normal text-zinc-600"
                   title={`${items.length} conversation${items.length === 1 ? '' : 's'} in this workspace`}
@@ -6167,6 +6206,21 @@ export function ConversationList({
                   {items.length}
                 </span>
               </button>
+              {/* #1472: inline label editor — pencil on local, non-Default rows. */}
+              {ws.path !== null && !ws.owner_id && ws.id !== -1 && (
+                <button
+                  className="rounded px-1 text-[10px] text-zinc-600 opacity-0 hover:text-zinc-200 group-hover:opacity-100 focus:opacity-100"
+                  aria-label={`Rename workspace ${ws.label}`}
+                  title="Rename this workspace (display label only)"
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    setEditingWsId(ws.id)
+                    setEditingWsLabel(ws.label)
+                  }}
+                >
+                  <PencilIcon />
+                </button>
+              )}
               {/* Agents dialogue (issue #41): on-hover silhouette on each
                   workspace — lists the workspace's agents + new agent. */}
               <button
@@ -7152,6 +7206,27 @@ function PersonIcon({ className = '' }: { className?: string }) {
     >
       <circle cx="8" cy="4.5" r="2.8" />
       <path d="M2.5 14.5c0-3 2.5-5.2 5.5-5.2s5.5 2.2 5.5 5.2" />
+    </svg>
+  )
+}
+
+/** #1472: pencil glyph for the workspace rename affordance, drawn to match
+ *  PersonIcon's stroke weight. */
+function PencilIcon() {
+  return (
+    <svg
+      width="11"
+      height="11"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M11.5 1.5l3 3-9 9H2.5v-3l9-9z" />
+      <path d="M9.5 3.5l3 3" />
     </svg>
   )
 }
