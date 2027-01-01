@@ -322,6 +322,34 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_run_watches_pair
     ON run_watches(subscriber_conversation_id, target_conversation_id);
 CREATE INDEX IF NOT EXISTS idx_run_watches_target
     ON run_watches(target_conversation_id, state);
+
+-- #1359: the sentinel - a zero-token watch script row. The tick runs
+-- ONLY the script; a non-zero exit wakes the target agent through the
+-- existing fire path with the truncated output as the fire payload.
+CREATE TABLE IF NOT EXISTS sentinels (
+    id TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    schedule_type TEXT NOT NULL DEFAULT 'interval',
+    schedule_spec TEXT NOT NULL DEFAULT '{}',
+    script TEXT NOT NULL DEFAULT '',
+    timeout_seconds INTEGER NOT NULL DEFAULT 60,
+    target_conversation_id INTEGER REFERENCES conversations(id) ON DELETE CASCADE,
+    state TEXT NOT NULL DEFAULT 'armed' CHECK (state IN ('armed', 'paused')),
+    dampening INTEGER NOT NULL DEFAULT 0,
+    last_payload_hash TEXT NOT NULL DEFAULT '',
+    suppressed_count INTEGER NOT NULL DEFAULT 0,
+    last_run_at TEXT,
+    last_state TEXT NOT NULL DEFAULT '',      -- 'silent' | 'signal' | 'error'
+    last_output TEXT NOT NULL DEFAULT '',     -- truncated; last tick's stdout
+    error_count INTEGER NOT NULL DEFAULT 0,
+    next_fire_at TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_sentinels_agent
+    ON sentinels(agent_id);
 """
 
 
@@ -3108,6 +3136,79 @@ async def list_agents_for_conversation(conversation_id: int) -> list[str]:
             (conversation_id,),
         )
         return [row["id"] for row in await cur.fetchall()]
+
+
+
+SENTINEL_FIELDS = (
+    "agent_id", "name", "schedule_type", "schedule_spec", "script",
+    "timeout_seconds", "target_conversation_id", "state", "dampening",
+    "last_payload_hash", "suppressed_count", "last_run_at", "last_state",
+    "last_output", "error_count", "next_fire_at",
+)
+
+
+async def list_sentinels(agent_id: str) -> list[dict]:
+    """All sentinel rows of one agent (#1359), oldest first."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT * FROM sentinels WHERE agent_id = ? ORDER BY created_at", (agent_id,)
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+
+async def list_sentinels_all() -> list[dict]:
+    """Every sentinel row (#1359), oldest first - the boot roll-forward's read."""
+    async with open_db() as db:
+        cur = await db.execute("SELECT * FROM sentinels ORDER BY created_at")
+        return [dict(r) for r in await cur.fetchall()]
+
+
+async def get_sentinel(sentinel_id: str) -> dict | None:
+    async with open_db() as db:
+        cur = await db.execute("SELECT * FROM sentinels WHERE id = ?", (sentinel_id,))
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+
+async def create_sentinel(fields: dict) -> dict:
+    """Insert one sentinel row; returns it as a dict. `id` is required."""
+    allowed = {"id", *SENTINEL_FIELDS}
+    cols = [k for k in fields if k in allowed]
+    sets = ", ".join(cols)
+    marks = ", ".join("?" for _ in cols)
+    async with open_db() as db:
+        await db.execute(
+            f"INSERT INTO sentinels ({sets}) VALUES ({marks})",
+            tuple(fields[k] for k in cols),
+        )
+        await db.commit()
+        cur = await db.execute("SELECT * FROM sentinels WHERE id = ?", (fields["id"],))
+        row = await cur.fetchone()
+        return dict(row)
+
+
+async def update_sentinel(sentinel_id: str, fields: dict) -> dict | None:
+    """Merge-update allowed sentinel columns; bumps updated_at."""
+    fields = {k: v for k, v in fields.items() if k in SENTINEL_FIELDS}
+    if not fields:
+        return await get_sentinel(sentinel_id)
+    sets = ", ".join(f"{k} = ?" for k in fields)
+    async with open_db() as db:
+        await db.execute(
+            f"UPDATE sentinels SET {sets}, updated_at = datetime('now') WHERE id = ?",
+            (*fields.values(), sentinel_id),
+        )
+        await db.commit()
+        cur = await db.execute("SELECT * FROM sentinels WHERE id = ?", (sentinel_id,))
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+
+async def delete_sentinel(sentinel_id: str) -> bool:
+    async with open_db() as db:
+        cur = await db.execute("DELETE FROM sentinels WHERE id = ?", (sentinel_id,))
+        await db.commit()
+        return cur.rowcount > 0
 
 
 async def compare_and_set_next_fire(

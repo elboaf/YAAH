@@ -32,7 +32,13 @@ from backend.agent import incidents as incidents_mod
 from backend.db.database import (
     cas_next_fire_with_status as _db_cas_with_status,
     compare_and_set_next_fire as _db_cas_next_fire,
+    create_sentinel as _db_create_sentinel,
+    delete_sentinel as _db_delete_sentinel,
     get_agent,
+    get_sentinel as _db_get_sentinel,
+    list_sentinels as _db_list_sentinels,
+    list_sentinels_all as _db_list_sentinels_all,
+    update_sentinel as _db_update_sentinel,
     get_conversation_meta,
     list_agents,
     list_instructions,
@@ -754,6 +760,196 @@ def _is_due(agent: dict, now: datetime) -> bool:
         return datetime.fromisoformat(nxt) <= now
     except ValueError:
         return False
+
+
+
+# ---- sentinels (#1359) ------------------------------------------------------
+# A sentinel is a zero-token watch: the tick runs ONLY its script; a non-zero
+# exit wakes the target agent through the existing fire path with the
+# truncated output as the fire payload. Signal convention (owner ruling
+# 2026-12-30): non-zero exit ONLY - stdout on exit zero never signals.
+# Build order (owner ruling): the signal handoff rides #1382's fire queue
+# when it lands; until then it goes through the agent's own fire path.
+
+SENTINEL_PAYLOAD_CAP = 4000        # signal payload cap (the issue's 4k)
+SENTINEL_ERROR_PAUSE_COUNT = 3     # consecutive errors pause the sentinel
+SENTINEL_DEFAULT_TIMEOUT = 60
+SENTINEL_MAX_TIMEOUT = 900         # tools.MAX_BASH_TIMEOUT ceiling
+
+
+def _sentinel_is_due(sentinel: dict, now: datetime) -> bool:
+    """Due = armed + a stored next_fire_at at or before `now`."""
+    if sentinel.get("state") != "armed":
+        return False
+    nxt = sentinel.get("next_fire_at")
+    if not nxt:
+        return False
+    try:
+        return datetime.fromisoformat(nxt) <= now
+    except ValueError:
+        return False
+
+
+async def _run_sentinel_script(sentinel: dict) -> dict:
+    """Run the sentinel's script in the agent's workspace at BelowNormal
+    process priority (owner ruling 2026-12-30). Returns the _run_shell
+    result shape {exit_code, output, timed_out, ...}; a spawn failure
+    answers exit_code -1 (the error path)."""
+    import sys
+
+    from backend.agent import tools as tools_mod
+
+    async def spawn(_cmd: str):
+        kwargs: dict = {}
+        if sys.platform == "win32":
+            # BELOW_NORMAL_PRIORITY_CLASS: the watch runs at the bottom of
+            # the priority ladder, never ahead of the owner's work.
+            kwargs["creationflags"] = 0x4000
+        return await tools_mod._create_bash_process(
+            sentinel["script"],
+            tools_mod.workspace_root(sentinel.get("workspace")),
+            tools_mod._tool_env(),
+            **kwargs,
+        )
+
+    try:
+        return await tools_mod._run_shell(
+            spawn,
+            sentinel.get("workspace") or "",
+            sentinel["script"],
+            sentinel.get("timeout_seconds") or SENTINEL_DEFAULT_TIMEOUT,
+            None,
+        )
+    except Exception:  # noqa: BLE001 - a spawn error is an error tick
+        log.exception("sentinel %s: script spawn failed", sentinel.get("id"))
+        return {"exit_code": -1, "output": "error: spawn failed",
+                "timed_out": False, "truncated": False}
+
+
+async def _fire_sentinel_signal(agent: dict, sentinel: dict,
+                                output: str) -> None:
+    """Wake the target chat with the script output as the fire payload.
+
+    The wake rides the agent's own fire path (fire_agent, one_shot so the
+    agent's schedule never advances for a sentinel wake): the target wakes
+    under its own profile, model, and memory, and the busy postpone applies
+    unchanged. When #1382's fire queue lands, this handoff swaps to a queue
+    append - one drain vocabulary (owner ruling, build order).
+    """
+    target_conv = sentinel.get("target_conversation_id") or agent.get("conversation_id")
+    if not target_conv:
+        return
+    name = sentinel.get("name") or sentinel.get("id")
+    fire_dict = {
+        "id": agent["id"],
+        "workspace": agent.get("workspace") or "",
+        "name": agent["name"],
+        "prompt": (
+            f"[sentinel {name}] signal - the watch script exited non-zero; "
+            f"its output is below.\n\n{output}"
+        ),
+        "schedule_type": agent.get("schedule_type") or "interval",
+        "schedule_spec": agent.get("schedule_spec") or "{}",
+        "model": agent.get("model") or "",
+        "effort": agent.get("effort") or "",
+        "subagent_model": agent.get("subagent_model") or "",
+        "enabled": agent.get("enabled"),
+        "conversation_id": target_conv,
+    }
+    try:
+        await fire_agent(fire_dict, one_shot=True)
+    except Exception:  # noqa: BLE001 - a failed wake is an error tick
+        log.exception("sentinel %s: signal fire failed", sentinel.get("id"))
+
+
+async def _run_one_sentinel(agent: dict, sentinel: dict) -> None:
+    """One sentinel's due tick: script, verdict, and at most one wake."""
+    import hashlib
+
+    now = datetime.now()
+    sid = sentinel["id"]
+    # The script runs in the agent's workspace (a sentinel row stores no
+    # workspace of its own - it belongs to the agent).
+    scoped = {**sentinel, "workspace": agent.get("workspace") or ""}
+    result = await _run_sentinel_script(scoped)
+    timed_out = bool(result.get("timed_out"))
+    exit_code = result.get("exit_code")
+    output = (result.get("output") or "")[:SENTINEL_PAYLOAD_CAP]
+    fields: dict = {
+        "last_run_at": now.isoformat(timespec="seconds"),
+        "last_output": output,
+    }
+    if timed_out or (exit_code is not None and int(exit_code) < 0):
+        # Timeout kill / spawn error: counted as an error (AC 4/5).
+        fields.update(
+            last_state="error",
+            error_count=int(sentinel.get("error_count") or 0) + 1,
+        )
+        if fields["error_count"] >= SENTINEL_ERROR_PAUSE_COUNT:
+            fields["state"] = "paused"
+    else:
+        fields["error_count"] = 0
+        if int(exit_code or 0) != 0:
+            # SIGNAL: non-zero exit only (owner ruling). One wake, unless
+            # dampening suppresses an identical consecutive payload.
+            fields["last_state"] = "signal"
+            suppressed = False
+            if sentinel.get("dampening"):
+                digest = hashlib.sha256(
+                    output.encode("utf-8")).hexdigest()
+                if digest == sentinel.get("last_payload_hash"):
+                    suppressed = True
+                    fields["suppressed_count"] = int(
+                        sentinel.get("suppressed_count") or 0) + 1
+                else:
+                    fields["last_payload_hash"] = digest
+            if not suppressed:
+                await _fire_sentinel_signal(agent, sentinel, output)
+        else:
+            # Silence: zero model calls; only the run stamp moves (AC 2).
+            fields["last_state"] = "silent"
+    await _db_update_sentinel(sid, fields)
+
+
+async def _tick_sentinels(now: datetime):
+    """Run every due armed sentinel's script - no model call, no run.
+
+    A signal (non-zero exit) wakes the target agent; the row records the
+    verdict. Three consecutive errors pause the sentinel. Dampening (off by
+    default): an identical consecutive payload suppresses the wake and
+    bumps the counter instead.
+    """
+    from backend.db.database import list_agents as _db_list_agents
+
+    for agent in await _db_list_agents():
+        for sentinel in await _db_list_sentinels(agent["id"]):
+            if not _sentinel_is_due(sentinel, now):
+                continue
+            try:
+                await _run_one_sentinel(agent, sentinel)
+            except Exception:  # noqa: BLE001 - keep the tick alive
+                log.exception("sentinel tick failed %s", sentinel.get("id"))
+
+
+async def roll_sentinels_forward(now: datetime | None = None):
+    """#1359 AC 9: a due slot missed while YAAH was closed skips silently
+    and rolls forward - the same skip-missed posture as agent slots, and a
+    signal that never got captured while closed is gone by design (v1)."""
+    now = now or datetime.now()
+    for sentinel in await _db_list_sentinels_all():
+        nxt = sentinel.get("next_fire_at")
+        if not nxt:
+            continue
+        try:
+            overdue = datetime.fromisoformat(nxt) <= now
+        except ValueError:
+            overdue = True
+        if overdue and sentinel.get("state") == "armed":
+            await _db_update_sentinel(sentinel["id"], {
+                "next_fire_at": compute_next_fire(
+                    sentinel["schedule_type"], sentinel["schedule_spec"], now
+                ).isoformat(timespec="seconds"),
+            })
 
 
 async def fire_agent(
@@ -1686,6 +1882,9 @@ async def _tick():
             await fire_agent(agent, is_retry=agent["id"] in _retry_state)
         except Exception:  # noqa: BLE001 — keep the tick alive
             log.exception("failed to fire agent %s", agent.get("id"))
+    # #1359: the sentinel branch rides the same tick - a watch script
+    # runs, and only a non-zero exit wakes anyone.
+    await _tick_sentinels(now)
 
 
 async def _loop():
@@ -1786,6 +1985,10 @@ async def ensure_scheduled():
     are picked up without a restart."""
     if await start_if_needed():
         await startup_roll_forward()
+        # #1359: sentinel slots skip-missed the same way - a watch is time,
+        # not work; only its signals would be work, and a signal that never
+        # got captured while closed is gone by design (v1).
+        await roll_sentinels_forward()
 
 
 async def start_if_needed() -> bool:
