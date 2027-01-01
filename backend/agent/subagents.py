@@ -618,8 +618,18 @@ def _sub_agent_system_prompt(
                 from backend.agent import memory_shelf
 
                 lines = memory_shelf.parse_index_lines(memory_block)
+                # Review round: the tier-2 remainder needs the store's real
+                # trimmed count (the hardcoded 0 hid entries the index cap
+                # trimmed - the sub reported an incomplete remainder and
+                # dropped the trimmed annotation the parent's render carries).
+                try:
+                    _trimmed = memory_shelf.trimmed_count(
+                        memory_workspace or workspace
+                    )
+                except Exception:  # noqa: BLE001
+                    _trimmed = 0
                 memory_block = memory_shelf.render_shelf(
-                    memory_block, lines, shelf_selection, 0
+                    memory_block, lines, shelf_selection, _trimmed
                 )
         except Exception:  # noqa: BLE001 — optional context never breaks a turn
             memory_block = ""
@@ -1028,8 +1038,14 @@ async def run_sub_agent(
                 # the parent's cache. One selector call per (workspace,
                 # task), memoised for the process; failure falls back to
                 # the inherited selection.
+                # Review round: the own-task selector runs on the sub's
+                # resolved model scope (#1383 spec: the selector is the
+                # run's own configured model); its usage bills to the
+                # parent conversation like any sub spend (#303/#1245).
                 _own_state = await memory_shelf.select_for(
-                    sub_memory_workspace or run_workspace, prompt
+                    sub_memory_workspace or run_workspace, prompt,
+                    model=sub_model,
+                    conversation_id=conversation_id,
                 )
                 _own = (_own_state or {}).get("selections") or None
                 _SUB_SHELF_CACHE[_key] = _own

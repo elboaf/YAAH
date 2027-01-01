@@ -451,7 +451,8 @@ async def test_full_run_renders_shelf_block(monkeypatch):
     assert state and len(state["selections"]) == 8
     assert state["refreshed_turns"] == 1  # stamped at the turn's user count
 
-    # The frozen head carries the two-tier block, not the full index.
+    # Review round: the freeze turn's head carries the two-tier block
+    # (the freeze turn is NOT a frozen replay - the head path renders it).
     conv = await database.get_conversation(cid)
     head = conv.get("frozen_system_prompt") or ""
     assert "mem-000.md" in head
@@ -470,6 +471,101 @@ async def test_full_run_renders_shelf_block(monkeypatch):
     )
     assert len(shelf_block) < len(full_block)
     assert shelf_block in head
+
+
+async def test_frozen_turn_still_evaluates_shelf(monkeypatch):
+    """Review round (finding 3): a SECOND run on the same conversation
+    replays the frozen head - the shelf must still be evaluated at the
+    turn boundary (the refresh rule keeps firing) and its fresh block
+    rides a tail message, never the byte-stable head."""
+    from backend.agent import loop as loop_mod
+    from backend.db import database
+
+    _fill_store(40)
+    cid = await create_conversation("backend task")
+
+    selection = [{"slug": "mem-005", "reason": "still relevant"}]
+    selector_calls = []
+
+    async def fake_chat(messages, tools=None, stream=True, **kw):
+        if (
+            not stream
+            and messages
+            and messages[0].get("role") == "system"
+            and "saved memories are relevant" in str(messages[0].get("content"))
+        ):
+            selector_calls.append(messages)
+            return {
+                "choices": [
+                    {"message": {"content": json.dumps(
+                        {"selections": selection})}}
+                ]
+            }
+
+        class _S:
+            def __init__(self):
+                self._ev = iter([
+                    {"type": "content", "text": "done"},
+                    {"type": "finish"},
+                ])
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                try:
+                    return next(self._ev)
+                except StopIteration:
+                    raise StopAsyncIteration
+
+        return _S()
+
+    monkeypatch.setattr("backend.agent.model_client.chat", fake_chat)
+
+    async def no_title(*_a, **_k):
+        return None
+
+    monkeypatch.setattr(loop_mod, "_generate_conversation_title", no_title)
+
+    # Run 1: freezes the head with the shelf block.
+    async for _ev in loop_mod.run_agent(cid, "first task", WS):
+        pass
+    conv = await database.get_conversation(cid)
+    assert conv.get("frozen_system_prompt")
+    assert len(selector_calls) == 1
+
+    # Run 2: the head replays frozen. Push the turn clock past the refresh
+    # window so the shelf MUST re-evaluate at the turn boundary.
+    for i in range(11):
+        await database.add_message(cid, "user", f"step {i}")
+
+    # Spy on the messages the second run builds: the turn's own model call
+    # carries the assembled prompt (system head + tail messages).
+    built = []
+
+    async def spy_chat(messages, tools=None, stream=True, **kw):
+        if stream:
+            built.append(list(messages))
+        return await fake_chat(messages, tools=tools, stream=stream, **kw)
+
+    monkeypatch.setattr("backend.agent.model_client.chat", spy_chat)
+    async for _ev in loop_mod.run_agent(cid, "second task", WS):
+        pass
+    # The refresh rule fired again on the frozen turn (10+ new user
+    # messages since the first stamp): a second selector call happened
+    # even though the head was frozen.
+    assert len(selector_calls) == 2
+    # And the fresh shelf block rode a TAIL message: the frozen head is
+    # byte-stable (no shelf re-render inside it), while the tail carries
+    # the current selection.
+    assert built, "the second run made no model call"
+    head2 = built[-1][0]["content"]
+    assert "mem-005.md" not in head2 or "more memories exist" in head2
+    tail_text = "\n".join(
+        str(m.get("content") or "") for m in built[-1] if m.get("role") == "user"
+    )
+    assert "mem-005.md" in tail_text
+    assert "Persistent memory (current shelf)" in tail_text
 
 
 # ---------------------------------------------------------------------------
@@ -495,7 +591,11 @@ def test_shelf_block_keeps_heading_and_skips_deleted(monkeypatch):
 
 def test_should_refresh_rule():
     assert memory_shelf.should_refresh(None, 0) is True
-    assert memory_shelf.should_refresh({"selections": []}, 5) is True
+    # Review round: a cached EMPTY selection is a completed answer - it
+    # follows the same 10-turn rule as any selection (only a missing or
+    # unparseable cache forces an immediate refresh).
+    assert memory_shelf.should_refresh({"selections": []}, 5) is False
+    assert memory_shelf.should_refresh({"selections": [], "refreshed_turns": 2}, 12) is True
     state = {"selections": [{"slug": "a", "reason": "r"}], "refreshed_turns": 3}
     assert memory_shelf.should_refresh(state, 3) is False
     assert memory_shelf.should_refresh(state, 12) is False  # 9 < 10

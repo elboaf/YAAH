@@ -1000,6 +1000,8 @@ async def _shelf_block(
     task_text: str,
     *,
     scheduled: bool = False,
+    model_override: str = "",
+    effort_override: str | None = None,
 ) -> str:
     """The persistent-memory block for one turn, shelf-aware.
 
@@ -1016,10 +1018,19 @@ async def _shelf_block(
     from backend.db import database
 
     state = None
+    conv_ws = None
     try:
         conv = await database.get_conversation(conversation_id)
+        conv_ws = (conv or {}).get("workspace")
         state = memory_shelf.cache_state(conv)
     except Exception:  # noqa: BLE001
+        state = None
+    # Review round: the cached selection is stamped with the workspace it
+    # was made for. A conversation moved to another workspace (the PATCH
+    # API) must not reuse the old workspace's relevance reasons - a
+    # mismatched stamp rejects the cache (refresh is due, and a failed
+    # refresh renders the full index).
+    if state is not None and state.get("workspace") != conv_ws:
         state = None
     try:
         turns = await _shelf_user_turns(conversation_id)
@@ -1037,17 +1048,22 @@ async def _shelf_block(
             fresh = await memory_shelf.refresh(
                 conversation_id, workspace, opening,
                 refreshed_turns=turns,
+                model=model_override,
+                effort=effort_override,
+                workspace_stamp=conv_ws,
             )
         except Exception:  # noqa: BLE001
             fresh = None
         if fresh is not None:
             state = fresh
         else:
-            # Selector failed / small store / no provider: keep the old
-            # cache (if any) and render what it says - full index when
-            # nothing is cached. The fallback IS the retry policy: no
-            # retry storm, the next turn boundary re-evaluates.
-            pass
+            # Review round: the spec's failure fallback - a failed refresh
+            # (selector failure, small store, no provider) renders the
+            # FULL INDEX for this turn, not the stale cached shelf. The
+            # persisted cache stays on the row for a later retry; the
+            # fallback IS the retry policy (no retry storm, the next turn
+            # boundary re-evaluates).
+            state = None
     return _shelf_render(workspace, state)
 
 
@@ -6199,6 +6215,14 @@ async def _run_agent_claimed(
         if static_mode and _skill_tail_ws_valid(conv, workspace or "")
         else ""
     )
+    # #1383 review round: the shelf is evaluated at the turn boundary on
+    # EVERY turn - including frozen replays. The frozen head is byte-stable
+    # by contract (prefix cache), so on a frozen turn the fresh shelf block
+    # rides a TAIL message instead of the head (same tail-message class as
+    # the workspace-map fragment / objective tail below): the refresh rule
+    # keeps firing, and the head never mutates. Bound here, appended after
+    # history at the tail slot.
+    _frozen_shelf_tail = ""
     if frozen_turn:
         system_prompt = frozen_prompt
         # The frozen bytes already carry the project notes; nothing fresh to
@@ -6206,6 +6230,15 @@ async def _run_agent_claimed(
         # sub-agents the parent's notes (#346 regression: UnboundLocalError
         # on every spawn_agent call of a frozen-head turn).
         notes = ""
+        try:
+            _frozen_shelf_tail = await _shelf_block(
+                conversation_id, workspace, turn_user_text or "",
+                scheduled=scheduled,
+                model_override=model_override,
+                effort_override=effort_override,
+            )
+        except Exception:  # noqa: BLE001 - the shelf never breaks a turn
+            _frozen_shelf_tail = ""
         # Self-heal for rows frozen by the pre-guard bug: an invoked-skill
         # turn could persist its "# Invoked skills" block permanently into
         # the head (reached via the frozen-replay freeze-write). Those bytes
@@ -6285,6 +6318,8 @@ async def _run_agent_claimed(
         memory_notes = await _shelf_block(
             conversation_id, workspace, turn_user_text or "",
             scheduled=scheduled,
+            model_override=model_override,
+            effort_override=effort_override,
         )
         if memory_notes:
             system_prompt = f"{system_prompt}\n\n---\n\n{memory_notes}"
@@ -6757,6 +6792,18 @@ async def _run_agent_claimed(
     # tail block and a mid-turn fold's rebuild dropped it for the rest of
     # the turn.
     _fold_tails_from = len(messages)
+    # #1383 review round: the frozen turn's fresh shelf block - after
+    # history, inside the tail region (rebuilt fresh every turn, never
+    # persisted into the head). Empty on non-frozen turns (the head path
+    # already carried it there).
+    if _frozen_shelf_tail:
+        messages.append({
+            "role": "user",
+            "content": (
+                "# Persistent memory (current shelf)\n\n"
+                + _frozen_shelf_tail
+            ),
+        })
     map_fragment = await _workspace_map_fragment(workspace)
     if map_fragment:
         messages.append({"role": "user", "content": map_fragment})

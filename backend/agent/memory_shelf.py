@@ -116,7 +116,10 @@ def render_shelf(
         tier1.append(f"{ln} ({reason})" if reason else ln)
     if not tier1:
         return full_block
-    remaining = max(len(lines) - len(tier1), 0)
+    # Review round: the tier-2 remainder is the ON-DISK remainder
+    # (criterion 6): entries the index cap trimmed are still on disk and
+    # memory_search finds them, so they count in the total.
+    remaining = max(len(lines) + trimmed - len(tier1), 0)
     if trimmed:
         footer = (
             f"\n\n{remaining} more memories exist "
@@ -187,15 +190,25 @@ def _build_selector_prompt(manifest_lines: list[str], task_text: str) -> list:
 
 
 async def _call_selector(
-    manifest_lines: list[str], task_text: str
+    manifest_lines: list[str], task_text: str,
+    *, model: str = "", effort: str | None = "",
+    usage_sink: list | None = None,
 ) -> list[dict] | None:
     """One cheap selector call on the run's own configured model. None on
     any failure (no provider, timeout, malformed output) - the caller
-    falls back to the full index; the fallback IS the retry policy."""
+    falls back to the full index; the fallback IS the retry policy.
+
+    model/effort: the run's per-call overrides (review round: the spec's
+    "the run's own configured model" - a pinned run must not send its
+    memory manifest to the ambient provider). usage_sink: when given, the
+    response's usage dict is appended there so the caller can record the
+    billed tokens (the spec's cost-accounting clause)."""
     from backend.agent import model_client
 
     messages = _build_selector_prompt(manifest_lines, task_text)
-    coro = model_client.chat(messages, tools=None, stream=False)
+    coro = model_client.chat(
+        messages, tools=None, stream=False, model=model, effort=effort
+    )
     try:
         data = await asyncio.wait_for(coro, timeout=SHELF_SELECTOR_TIMEOUT)
     except Exception:  # noqa: BLE001 - a failed selector never breaks a turn
@@ -212,13 +225,26 @@ async def _call_selector(
         return None
     if not isinstance(content, str):
         return None
+    if usage_sink is not None:
+        try:
+            usage = data.get("usage")
+            if isinstance(usage, dict) and usage:
+                usage_sink.append(usage)
+        except (AttributeError, TypeError):
+            pass
     return _parse_selector_output(content)
 
 
 def cache_state(conv: dict | None) -> dict | None:
     """Parse a conversation row's memory_shelf column into a state dict
     ({"selections": [...], "refreshed_turns": N}), or None. Never raises:
-    corrupt JSON reads as no cache (the full-index fallback renders)."""
+    corrupt JSON reads as no cache (the full-index fallback renders).
+
+    A CACHED EMPTY selection ({"selections": [], ...}) is a valid state,
+    not "no cache": it is a completed selector answer that selected
+    nothing, and it follows the same refresh rule as any selection
+    (review round: an empty answer must not re-trigger the selector
+    every turn)."""
     raw = (conv or {}).get("memory_shelf")
     if not raw or not isinstance(raw, str):
         return None
@@ -244,19 +270,69 @@ def cache_turn_count(state: dict | None) -> int:
 
 def should_refresh(state: dict | None, user_turns: int) -> bool:
     """The settled refresh rule: a new selection is needed when none is
-    cached, or when SHELF_REFRESH_TURNS new user messages have arrived
-    since the last refresh. Never mid-run - the caller evaluates this at
+    cached (missing or unparseable state), or when SHELF_REFRESH_TURNS
+    new user messages have arrived since the last refresh. A cached
+    EMPTY selection is a completed answer and follows the same 10-turn
+    rule (review round: only a missing/unparseable cache forces an
+    immediate refresh). Never mid-run - the caller evaluates this at
     the turn boundary only."""
-    if not isinstance(state, dict) or not state.get("selections"):
+    if not isinstance(state, dict):
         return True
     return user_turns - cache_turn_count(state) >= SHELF_REFRESH_TURNS
 
 
-async def select_for(workspace: str, task_text: str) -> dict | None:
+async def record_selector_usage(
+    conversation_id: int | None, usage: dict | None
+) -> None:
+    """Record one selector call's billed usage on the conversation (#1383
+    spec: "the selector call's tokens are attributed to the run like any
+    call, and the spend dial sees them"). Same atomic-increment discipline
+    as the loop's per-call writes. Never raises: an accounting failure is
+    never a failed selection."""
+    if conversation_id is None or not isinstance(usage, dict) or not usage:
+        return
+    try:
+        from backend.db import database
+
+        cost = usage.get("cost")
+        if cost is not None:
+            try:
+                cost = float(cost)
+            except (TypeError, ValueError):
+                cost = None
+        completion = int(usage.get("completion_tokens", 0) or 0)
+        prompt = usage.get("prompt_tokens")
+        if cost is not None or completion:
+            await database.add_conversation_cost(
+                conversation_id, cost, completion
+            )
+        if prompt is not None:
+            try:
+                total = int(prompt) + completion
+            except (TypeError, ValueError):
+                total = None
+            if total:
+                await database.add_conversation_tokens(
+                    conversation_id, total
+                )
+    except Exception:  # noqa: BLE001 - accounting never breaks a selection
+        log.warning("memory_shelf usage record failed conv=%s", conversation_id)
+
+
+async def select_for(
+    workspace: str, task_text: str,
+    *, model: str = "", effort: str | None = "",
+    conversation_id: int | None = None,
+    usage_sink: list | None = None,
+) -> dict | None:
     """One selector call for a task, WITHOUT a conversation cache (the
     sub-agent own-task lane: its conversation_id is the parent's chat,
     so its selection must not be written to that row). Returns the state
-    dict or None on any failure. Same never-raises contract as refresh."""
+    dict or None on any failure. Same never-raises contract as refresh.
+
+    conversation_id: when given, the call's usage is recorded there
+    (the sub's own-task spend bills to the parent conversation, matching
+    the sub spend discipline). model/effort: the run's per-call overrides."""
     try:
         from backend.agent.tools import memory_enabled
 
@@ -269,11 +345,27 @@ async def select_for(workspace: str, task_text: str) -> dict | None:
     if len(lines) < SHELF_MIN_ENTRIES:
         return None  # small store: no selection to make
     valid = _slug_set(lines)
-    selections = await _call_selector(lines, task_text)
+    usage_sink: list = []
+    selections = await _call_selector(
+        lines, task_text, model=model, effort=effort,
+        usage_sink=usage_sink,
+    )
     if selections is None:
         return None
-    selections = [s for s in selections if s["slug"] in valid]
-    return {"selections": selections, "refreshed_turns": 0}
+    # Review round: a model answer can repeat a slug; dedupe preserving
+    # selection order before caching (duplicates would render as
+    # duplicate rows and skew the remainder count).
+    seen: set = set()
+    uniq: list[dict] = []
+    for s in selections:
+        if s["slug"] in valid and s["slug"] not in seen:
+            seen.add(s["slug"])
+            uniq.append(s)
+    # Review round (#1383 spec): the selector call's tokens are attributed
+    # to the run - record the billed usage once, here.
+    if usage_sink:
+        await record_selector_usage(conversation_id, usage_sink[-1])
+    return {"selections": uniq, "refreshed_turns": 0}
 
 
 async def refresh(
@@ -282,6 +374,9 @@ async def refresh(
     task_text: str,
     *,
     refreshed_turns: int = 0,
+    model: str = "",
+    effort: str | None = "",
+    workspace_stamp: str | None = None,
 ) -> dict | None:
     """Run one selector call for the conversation and cache the answer on
     its record. `refreshed_turns` stamps the refresh clock (the persisted
@@ -293,10 +388,19 @@ async def refresh(
         return None
     from backend.db import database
 
-    state = await select_for(workspace, task_text)
+    usage_sink: list = []
+    state = await select_for(
+        workspace, task_text, model=model, effort=effort,
+        conversation_id=cid, usage_sink=usage_sink,
+    )
     if state is None:
         return None
     state["refreshed_turns"] = refreshed_turns
+    if workspace_stamp is not None:
+        # Review round: stamp the canonical workspace the selection was
+        # made for - a conversation moved to another workspace must not
+        # reuse this selection.
+        state["workspace"] = workspace_stamp
     try:
         await database.update_conversation(
             cid, touch_updated_at=False, memory_shelf=json.dumps(state)
