@@ -9,6 +9,7 @@ degradation.
 
 import asyncio
 import hashlib
+import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -585,3 +586,29 @@ async def test_move_witnesses_both_endpoints(tmp_path):
     assert "error" not in r
     assert "witness" in r
     assert "alpha sweep" in r["witness"]
+
+
+# ---- review round: the journal hash never opens a non-regular file
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows cannot create FIFOs")
+@pytest.mark.asyncio
+async def test_move_of_a_fifo_hashes_without_blocking(tmp_path):
+    # Review round (2026-12-31): _hash_file opened ANY non-symlink path
+    # for reading. A FIFO with no writer blocks the open indefinitely,
+    # so moving one could wedge the tool call inside the journal hash.
+    # The regular-file guard must let the move complete: the FIFO row
+    # hashes to the empty string (same semantics as _read_path).
+    ws = _repo(tmp_path)
+    fifo = tmp_path / "repo" / "pipe"
+    os.mkfifo(fifo)
+    run_git(ws, "add", "-A")
+    run_git(ws, "commit", "-q", "-m", "add fifo")
+    # A hang fails the wait_for instead of blocking CI forever.
+    r = await asyncio.wait_for(
+        tools_mod.move_file(ws, "pipe", "moved-pipe", conversation_id=None),
+        timeout=30,
+    )
+    assert "error" not in r
+    assert fifo.exists() is False
+    rows = await _journal_rows(ws, "moved-pipe")
+    assert rows and rows[-1]["content_hash"] == ""

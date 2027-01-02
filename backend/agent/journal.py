@@ -80,7 +80,13 @@ def _hash_file(path: Path) -> str:
     try:
         if path.is_symlink():
             h.update(os.fsencode(os.readlink(path)))
-        else:
+        elif path.is_file():
+            # The regular-file guard: a FIFO, socket or device opened
+            # for reading blocks until a writer shows up - move_file
+            # accepts FIFOs, so an unguarded open could wedge the tool
+            # call (and the journal write riding it) indefinitely.
+            # Non-regular paths hash to the empty string, matching
+            # file_changes._read_path's is_file() semantics.
             with open(path, "rb") as f:
                 while True:
                     chunk = f.read(1024 * 1024)
