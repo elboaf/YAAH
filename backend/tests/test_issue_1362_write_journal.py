@@ -638,7 +638,9 @@ async def test_symlink_vanishing_mid_hash_hashes_to_missing_sentinel(
         # The race, deterministically: the link is gone by the time
         # readlink() runs - and stays gone, so every later existence
         # check inside the hash sees the missing-path shape too.
-        p.unlink()
+        # p may be a str (os.path.realpath calls readlink with the
+        # joined string path, not a Path), so unlink via os.
+        os.unlink(p)
         return real_readlink(p)
 
     # The hash itself: a vanished link is the missing-path sentinel,
@@ -648,14 +650,18 @@ async def test_symlink_vanishing_mid_hash_hashes_to_missing_sentinel(
     assert journal_mod._hash_file(link) == ""
     monkeypatch.undo()
 
-    # The caller shape record_write rides: re-create the link, arm the
-    # race, and let record_write's own _content_hash hit it. The row
-    # must still be inserted with the "" sentinel - record_write never
-    # raises, and the journal key is the resolved workspace path.
+    # The caller shape record_write rides: re-create the link and pass
+    # the absolute link path directly - link.resolve() would itself
+    # call the patched readlink (pathlib -> os.path.realpath passes a
+    # str), unlinking the link inside the argument evaluation. With
+    # the raw path, record_write's own _content_hash hits the race.
+    # The row must still be inserted with the "" sentinel -
+    # record_write never raises, and the journal key is the resolved
+    # workspace path (tmp_path is symlink-free on the runner).
     link.symlink_to("nowhere")
     monkeypatch.setattr(os, "readlink", _vanishing_readlink)
     await journal_mod.record_write(
-        ws, None, "dangling", "write", link.resolve()
+        ws, None, "dangling", "write", link.absolute()
     )
     rows = await _journal_rows(ws, "dangling")
     assert rows and rows[-1]["content_hash"] == ""
