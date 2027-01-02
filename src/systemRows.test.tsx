@@ -95,6 +95,67 @@ describe('persisted system rows', () => {
     expect(chip.textContent).toMatch(/\+2 more/)
   })
 
+  // #1362: the live-writer collision marker on the file-change row.
+  it('shows the live-writer collision marker when another chat is in flight', () => {
+    render(
+      <MessageView
+        msg={sys(
+          JSON.stringify({
+            file_changes: {
+              files: [{ path: 'src/App.tsx', added: 3, deleted: 1 }],
+              added: 3,
+              deleted: 1,
+              collisions: [{ conversation_id: 481, title: 'refactor the parser' }],
+            },
+          }),
+        )}
+      />,
+    )
+    const chip = screen.getByRole('button', { name: /1 file changed\+3-1/ })
+    expect(chip.textContent).toMatch(/live writer/)
+    const marker = screen.getByText(/live writer/)
+    expect(marker.getAttribute('title')).toMatch(/shell-made changes are not journaled/)
+    // #1362 review round: the marker names the colliding chat by title.
+    expect(marker.textContent).toMatch(/refactor the parser/)
+  })
+
+  it('falls back to the chat id when the colliding chat has no title', () => {
+    render(
+      <MessageView
+        msg={sys(
+          JSON.stringify({
+            file_changes: {
+              files: [{ path: 'src/App.tsx', added: 3, deleted: 1 }],
+              added: 3,
+              deleted: 1,
+              collisions: [{ conversation_id: 481 }],
+            },
+          }),
+        )}
+      />,
+    )
+    const marker = screen.getByText(/live writer/)
+    expect(marker.textContent).toMatch(/chat 481/)
+  })
+
+  it('shows no collision marker for a quiet run', () => {
+    render(
+      <MessageView
+        msg={sys(
+          JSON.stringify({
+            file_changes: {
+              files: [{ path: 'src/App.tsx', added: 3, deleted: 1 }],
+              added: 3,
+              deleted: 1,
+            },
+          }),
+        )}
+      />,
+    )
+    const chip = screen.getByRole('button', { name: /1 file changed\+3-1/ })
+    expect(chip.textContent).not.toMatch(/live writer/)
+  })
+
   it('shows "not committed" when changes stayed uncommitted', () => {
     render(
       <MessageView

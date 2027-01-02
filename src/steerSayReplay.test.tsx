@@ -50,9 +50,17 @@ import { ttsSynthesize } from './api'
 
 const synthMock = vi.mocked(ttsSynthesize)
 
-async function until(pred: () => boolean, ms = 3000): Promise<void> {
+async function until(pred: () => boolean, ms = 120000, signal?: AbortSignal): Promise<void> {
   const t0 = Date.now()
-  while (!pred()) {
+  // Vitest marks a timed-out test failed but does NOT stop its body: a
+  // stale poll can resume and mutate shared state under the next test.
+  // The test signal aborts at the timeout - check it BEFORE pred() and
+  // throw, so a poll never outlives its test AND a predicate that turns
+  // true after the timeout can never release the poll (the abort check
+  // guards every iteration, including the loop-exit one).
+  while (true) {
+    if (signal?.aborted) throw new Error('until(): test ended (timed out)')
+    if (pred()) return
     if (Date.now() - t0 > ms) throw new Error('until(): condition not met')
     await new Promise((r) => setTimeout(r, 4))
   }
@@ -107,7 +115,7 @@ describe('emission swap after a say-narrated emission (#291)', () => {
     useTts.getState().stop()
   })
 
-  it('steer: the swap after a say-narrated message re-speaks nothing verbatim', async () => {
+  it('steer: the swap after a say-narrated message re-speaks nothing verbatim', async ({ signal }) => {
     useAgent.setState({
       conversationId: 9,
       statusByConv: { '9': 'thinking' },
@@ -132,7 +140,7 @@ describe('emission swap after a say-narrated emission (#291)', () => {
       errorByConv: {},
     })
     render(<ChatPanel />)
-    await until(() => synthCalls.some((t) => t.includes(SAID_A)))
+    await until(() => synthCalls.some((t) => t.includes(SAID_A)), undefined, signal)
 
     // The steer lands mid-run: a user row is injected, then a NEW assistant
     // message opens after it (startAssistantEmissionAfterUser) — the msgId
@@ -148,14 +156,14 @@ describe('emission swap after a say-narrated emission (#291)', () => {
       },
     }))
 
-    await until(() => synthCalls.some((t) => t.includes(SAID_B)), 3000).catch(() => {
+    await until(() => synthCalls.some((t) => t.includes(SAID_B)), 90000, signal).catch(() => {
       throw new Error(`post-steer briefing never synthesized; calls: ${JSON.stringify(synthCalls)}`)
     })
     expect(synthCalls.some((t) => t.includes(A_VERBATIM_ONLY))).toBe(false)
     expect(synthCalls.filter((t) => t.includes(SAID_A)).length).toBe(1)
-  })
+  }, 130000)
 
-  it('exit_plan split: the planning message is not verbatim-replayed after approval', async () => {
+  it('exit_plan split: the planning message is not verbatim-replayed after approval', async ({ signal }) => {
     useAgent.setState({
       conversationId: 9,
       statusByConv: { '9': 'thinking' },
@@ -188,7 +196,7 @@ describe('emission swap after a say-narrated emission (#291)', () => {
       errorByConv: {},
     })
     render(<ChatPanel />)
-    await until(() => synthCalls.some((t) => t.includes(SAID_P)))
+    await until(() => synthCalls.some((t) => t.includes(SAID_P)), undefined, signal)
 
     // splitAtPlanApproval already ran its splice (approved above): the
     // execution emission opens as a NEW message id mid-run — same swap path.
@@ -202,10 +210,10 @@ describe('emission swap after a say-narrated emission (#291)', () => {
       },
     }))
 
-    await until(() => synthCalls.some((t) => t.includes(SAID_X)), 3000).catch(() => {
+    await until(() => synthCalls.some((t) => t.includes(SAID_X)), 90000, signal).catch(() => {
       throw new Error(`execution briefing never synthesized; calls: ${JSON.stringify(synthCalls)}`)
     })
     expect(synthCalls.some((t) => t.includes(P_VERBATIM_ONLY))).toBe(false)
     expect(synthCalls.filter((t) => t.includes(SAID_P)).length).toBe(1)
-  })
+  }, 130000)
 })

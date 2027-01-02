@@ -139,6 +139,7 @@ SECTION_OPENINGS = [
     ("sandbox-only", "# Scheduled agent: sandbox-only policy"),
     ("project-notes", "# Project notes ("),
     ("project-notes", "# Project notes"),
+    ("persistent-memory", "# Persistent memory (current shelf)"),
     ("persistent-memory", "# Persistent memory ("),
     ("persistent-memory", "# Persistent memory"),
     ("workspace-map", "# Workspace map"),
@@ -874,6 +875,18 @@ def render_local_family(combo: str, flags: dict) -> dict:
     # Only the system messages surface in the manifest — never replayed
     # history rows.
     manifest_messages = [m for m in messages if m.get("role") == "system"]
+    # #1383: the memory block rides a TAIL user message
+    # ("# Persistent memory (current shelf)") — the head is shelf-free by
+    # design (prefix cache). The system-only manifest went blind to it;
+    # capture the tail-carried memory block so the axis stays observable.
+    tail_memory = [
+        _canonicalize_chat_ids(str(m.get("content") or ""))
+        for m in messages
+        if m.get("role") == "user"
+        and str(m.get("content") or "").startswith(
+            "# Persistent memory (current shelf)"
+        )
+    ]
     sep = chr(10) * 2 + "====" + chr(10) * 2
     rendered = _canonicalize_chat_ids(
         sep.join(str(m.get("content") or "") for m in manifest_messages)
@@ -910,6 +923,18 @@ def render_local_family(combo: str, flags: dict) -> dict:
         "auxiliary_prompts": {},
         "rendered_text": rendered,
         "stable_prefix": stable_prefix,
+        # #1383: the tail-carried persistent-memory block(s), when the turn
+        # carried one (memory on + a non-empty index). Empty list when the
+        # memory axis is off or the store renders nothing.
+        "tail_memory_blocks": [
+            {
+                "name": _name_section(t),
+                "bytes": len(t.encode("utf-8")),
+                "sha256": _sha256_text(t),
+                "text": t,
+            }
+            for t in tail_memory
+        ],
     }
 
 
@@ -983,6 +1008,7 @@ def render_subagents(combo: str, flags: dict) -> dict:
         "subagent_prompts": prompts,
         "auxiliary_prompts": {},
         "rendered_text": rendered,
+        "tail_memory_blocks": [],
     }
 
 
@@ -1054,6 +1080,7 @@ def render_auxiliary(combo: str, flags: dict) -> dict:
         "subagent_prompts": {},
         "auxiliary_prompts": out,
         "rendered_text": "",
+        "tail_memory_blocks": [],
     }
 
 

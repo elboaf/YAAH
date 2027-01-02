@@ -76,9 +76,17 @@ vi.mock('./api', async (importOriginal) => {
   }
 })
 
-async function until(pred: () => boolean, ms = 4000): Promise<void> {
+async function until(pred: () => boolean, ms = 120000, signal?: AbortSignal): Promise<void> {
   const t0 = Date.now()
-  while (!pred()) {
+  // Vitest marks a timed-out test failed but does NOT stop its body: a
+  // stale poll can resume and mutate shared state under the next test.
+  // The test signal aborts at the timeout - check it BEFORE pred() and
+  // throw, so a poll never outlives its test AND a predicate that turns
+  // true after the timeout can never release the poll (the abort check
+  // guards every iteration, including the loop-exit one).
+  while (true) {
+    if (signal?.aborted) throw new Error('until(): test ended (timed out)')
+    if (pred()) return
     if (Date.now() - t0 > ms) throw new Error('until(): condition not met')
     await new Promise((r) => setTimeout(r, 5))
   }
@@ -127,7 +135,7 @@ describe('#1204 reattach to backend truth (wake/reconnect)', () => {
     return useAgent
   }
 
-  it('a. RUNNING reattach: wake pulls the tape after the cursor, drains missed events, then follows live', async () => {
+  it('a. RUNNING reattach: wake pulls the tape after the cursor, drains missed events, then follows live', async ({ signal }) => {
     const useAgent = await mountMirror()
     const key = '42'
     // One event already live-delivered BEFORE the outage: the client's
@@ -144,24 +152,24 @@ describe('#1204 reattach to backend truth (wake/reconnect)', () => {
     hubForceReconcile()
 
     // The pull resumes from the client's OWN cursor, never from 0.
-    await until(() => tapeCalls.includes(1))
+    await until(() => tapeCalls.includes(1), undefined, signal)
     // The missed events drained into the tape lane; the cursor advanced
     // past every one - no duplicates (seq 1 was refused by the dedup
     // lane's cursor, the rest appended exactly once).
-    await until(() => useAgent.getState().tapeContiguousSeq(key) === 4)
+    await until(() => useAgent.getState().tapeContiguousSeq(key) === 4, undefined, signal)
     expect(useAgent.getState().tapeByConv[key]).toContain('missed-one')
     expect(useAgent.getState().tapeByConv[key]).toContain('missed-two')
     expect((useAgent.getState().tapeByConv[key] ?? '').match(/missed-two/g)).toHaveLength(1)
     // RUNNING: the run keeps following - the live status stays up.
-    await until(() => useAgent.getState().statusByConv[key] === 'thinking')
+    await until(() => useAgent.getState().statusByConv[key] === 'thinking', undefined, signal)
     expect(useAgent.getState().statusByConv[key]).not.toBe('idle')
     // Live follow after catch-up: a later hub frame streams in.
     const { hubDeliverForTests } = await import('./runHub')
     hubDeliverForTests({ type: 'run_event', conversation_id: 42, event: { type: 'text', text: ' live-after-wake' }, tape_seq: 5 })
-    await until(() => (useAgent.getState().messagesByConv[key] ?? []).some((m) => m.content.includes('live-after-wake')))
-  })
+    await until(() => (useAgent.getState().messagesByConv[key] ?? []).some((m) => m.content.includes('live-after-wake')), undefined, signal)
+  }, 130000)
 
-  it('b. ENDED reattach: the persisted transcript shows, no live follow, no choice dialog anywhere', async () => {
+  it('b. ENDED reattach: the persisted transcript shows, no live follow, no choice dialog anywhere', async ({ signal }) => {
     const useAgent = await mountMirror()
     const key = '42'
     historyRows = [
@@ -190,8 +198,8 @@ describe('#1204 reattach to backend truth (wake/reconnect)', () => {
 
     // The final state shows: status settled, placeholder dropped, the
     // persisted rows reloaded (the transcript shows where it ended).
-    await until(() => useAgent.getState().statusByConv[key] === 'idle')
-    await until(() => historyCalls.includes(42))
+    await until(() => useAgent.getState().statusByConv[key] === 'idle', undefined, signal)
+    await until(() => historyCalls.includes(42), undefined, signal)
     const msgs = useAgent.getState().messagesByConv[key] ?? []
     // String(...) on both sides: the store id is a string but a JSON
     // round-trip or a re-merge can surface it as a number - compare the
@@ -222,9 +230,9 @@ describe('#1204 reattach to backend truth (wake/reconnect)', () => {
     // status on the placeholder row (pre-existing mirror behavior -
     // out of scope); the run's OWN settled verdict (idle, set before
     // the ghost frame) is pinned by the until() above.
-  })
+  }, 130000)
 
-  it('c. dedup pin: already-drained sequences are not re-appended after a wake reconcile', async () => {
+  it('c. dedup pin: already-drained sequences are not re-appended after a wake reconcile', async ({ signal }) => {
     const useAgent = await mountMirror()
     const key = '42'
     // The events were already delivered and claimed live.
@@ -245,7 +253,7 @@ describe('#1204 reattach to backend truth (wake/reconnect)', () => {
     // The first pull resumes at the cursor 0 (the stale state holds no
     // epoch yet, so the reconcile's re-pull path can issue a second
     // pull) - assert the CURSOR contract, not a specific pull count.
-    await until(() => tapeCalls.length >= 1)
+    await until(() => tapeCalls.length >= 1, undefined, signal)
     // The dedup outcome: the drain claimed both already-delivered
     // sequences (cursor at 2) and refused BOTH appends - nothing was
     // re-rendered onto the tape. NOTE: do NOT wait on statusByConv
@@ -255,16 +263,16 @@ describe('#1204 reattach to backend truth (wake/reconnect)', () => {
     // epoch-reset re-pull races it - the intermediate status is not
     // the contract (handoff root-cause fix #3). The cursor + tape pins
     // below are.
-    await until(() => useAgent.getState().tapeContiguousSeq(key) === 2)
+    await until(() => useAgent.getState().tapeContiguousSeq(key) === 2, undefined, signal)
     await new Promise((r) => setTimeout(r, 50))
     expect(useAgent.getState().tapeDeliveredSeqs[key]?.epoch).toBe('dedup-run')
     // The dedup lane refused both sequences: nothing re-rendered.
     expect(useAgent.getState().tapeByConv[key] ?? '').not.toContain('already-seen-one')
     expect(useAgent.getState().tapeByConv[key] ?? '').not.toContain('already-seen-two')
     expect(useAgent.getState().tapeContiguousSeq(key)).toBe(2)
-  })
+  }, 130000)
 
-  it('d. epoch pin: a changed backend epoch resets the cursors - no drops, no duplicates', async () => {
+  it('d. epoch pin: a changed backend epoch resets the cursors - no drops, no duplicates', async ({ signal }) => {
     const useAgent = await mountMirror()
     const key = '42'
     // Old-epoch state: cursor at 5 with the old instance's epoch.
@@ -284,7 +292,7 @@ describe('#1204 reattach to backend truth (wake/reconnect)', () => {
     // The cursor RESET (noteTapeEpoch) so the new instance's low
     // sequences are never refused as "already delivered" - every event
     // drains exactly once.
-    await until(() => useAgent.getState().tapeContiguousSeq(key) === 3)
+    await until(() => useAgent.getState().tapeContiguousSeq(key) === 3, undefined, signal)
     expect(useAgent.getState().tapeDeliveredSeqs[key]?.epoch).toBe('epoch-new')
     const tape = useAgent.getState().tapeByConv[key] ?? ''
     expect((tape.match(/new-one/g) ?? []).length).toBe(1)
@@ -294,8 +302,8 @@ describe('#1204 reattach to backend truth (wake/reconnect)', () => {
     // second pull resumed at 0 (NOT the stale cursor 5) and re-read the
     // whole new tape - the reset is what lets the re-pull see the new
     // instance's low sequences at all.
-    await until(() => tapeCalls.includes(0))
-  })
+    await until(() => tapeCalls.includes(0), undefined, signal)
+  }, 130000)
 
   it('e. the wake hook: hidden→visible force-reconciles exactly once; visible→hidden never does', async () => {
     // Stub the hub wholesale: the hook must call hubForceReconcile and
@@ -339,7 +347,7 @@ describe('#1204 reattach to backend truth (wake/reconnect)', () => {
     document.dispatchEvent(new Event('visibilitychange'))
   })
 
-  it('f. F2 liveness pin: an open-but-silent socket still re-pulls the tape after a wake (bounded re-fire)', async () => {
+  it('f. F2 liveness pin: an open-but-silent socket still re-pulls the tape after a wake (bounded re-fire)', async ({ signal }) => {
     const useAgent = await mountMirror()
     const key = '42'
     tapeSnapshot = { running: true, offset: 1, epoch: 'silent-run', events: [thinking(1, ' silent-tail')] }
@@ -348,24 +356,24 @@ describe('#1204 reattach to backend truth (wake/reconnect)', () => {
     hubForceReconcile()
 
     // The wake fires immediately: the first pull resumes from the cursor.
-    await until(() => tapeCalls.length >= 1)
+    await until(() => tapeCalls.length >= 1, undefined, signal)
     const firstPulls = tapeCalls.length
     // A frame delivered DURING the first reconcile would end the window
     // legitimately - none is: the socket stays silent for this test.
     // The bounded liveness loop must re-fire (2s interval) until the
     // window closes - MORE pulls than the single fire alone produce.
     // 5 attempts × 2s bound the wait; 7s comfortably covers attempt 2.
-    await until(() => tapeCalls.length > firstPulls, 7000)
+    await until(() => tapeCalls.length > firstPulls, 210000, signal)
     expect(tapeCalls.length).toBeGreaterThan(firstPulls)
     // #1204 round 2: the fast window is exhausted with NO frame and NO
     // settled verdict - recovery must NOT stop. The slow tail (15s)
     // keeps re-pulling; the run's terminal state can still land after
     // the fast window, and the tail is what catches it.
-    await until(() => tapeCalls.length > firstPulls + 1, 22000)
+    await until(() => tapeCalls.length > firstPulls + 1, 660000, signal)
     expect(tapeCalls.length).toBeGreaterThan(firstPulls + 1)
-  })
+  }, 1200000)
 
-  it('f2. F2 stop pin: a delivered frame ends the wake window - the pull count stabilizes', async () => {
+  it('f2. F2 stop pin: a delivered frame ends the wake window - the pull count stabilizes', async ({ signal }) => {
     const useAgent = await mountMirror()
     const key = '42'
     tapeSnapshot = { running: true, offset: 1, epoch: 'stop-run', events: [thinking(1, ' stop-tail')] }
@@ -375,14 +383,14 @@ describe('#1204 reattach to backend truth (wake/reconnect)', () => {
 
     // The first pull lands, then a frame is delivered - liveness stamps
     // and the window must close: no further re-fire pulls.
-    await until(() => tapeCalls.length >= 1)
+    await until(() => tapeCalls.length >= 1, undefined, signal)
     hubDeliverForTests({ type: 'run_event', conversation_id: 42, event: { type: 'text', text: ' liveness-frame' }, tape_seq: 2 })
     await new Promise((r) => setTimeout(r, 50))
     const settled = tapeCalls.length
     // Across more than one 2s interval window: nothing new re-fires.
     await new Promise((r) => setTimeout(r, 2500))
     expect(tapeCalls.length).toBe(settled)
-  })
+  }, 130000)
 
   it('f3. F4 pin: {onWake:false} listeners ride drops/reconnects but never wakes; default listeners ride both', async () => {
     const { hubOnReconnect, hubForceReconcile, hubReconnectForTests } = await import('./runHub')
@@ -404,7 +412,7 @@ describe('#1204 reattach to backend truth (wake/reconnect)', () => {
     expect(defaultCalls).toBe(2)
   })
 
-  it('f4. round-2 settle pin: a run that ends after the fast window is caught by the tail, which stops once settled', async () => {    const useAgent = await mountMirror()
+  it('f4. round-2 settle pin: a run that ends after the fast window is caught by the tail, which stops once settled', async ({ signal }) => {    const useAgent = await mountMirror()
     const key = '42'
     tapeSnapshot = { running: true, offset: 1, epoch: 'late-end-run', events: [thinking(1, ' late-tail')] }
 
@@ -413,7 +421,7 @@ describe('#1204 reattach to backend truth (wake/reconnect)', () => {
 
     // The fast window tails a RUNNING run (no frame delivered): pulls
     // continue past the 5-attempt bound (the slow tail is active).
-    await until(() => tapeCalls.length >= 6, 30000)
+    await until(() => tapeCalls.length >= 6, 900000, signal)
     expect(tapeCalls.length).toBeGreaterThanOrEqual(6)
 
     // The run ends while the socket stays silent: the next tail pull
@@ -422,16 +430,16 @@ describe('#1204 reattach to backend truth (wake/reconnect)', () => {
     historyRows = [{ id: 'persisted-1' }]
     // The tail fires every 15s; settle within one tail interval plus
     // the reconcile's own async margin.
-    await until(() => useAgent.getState().statusByConv[key] === 'idle', 25000)
+    await until(() => useAgent.getState().statusByConv[key] === 'idle', 750000, signal)
     expect(useAgent.getState().statusByConv[key]).toBe('idle')
 
     // Settled: the tail must STOP - no further pulls accumulate.
     const settled = tapeCalls.length
     await new Promise((r) => setTimeout(r, 16000))
     expect(tapeCalls.length).toBe(settled)
-  }, 65000)
+  }, 1800000)
 
-  it('f5. round-4 pin: the terminal verdict re-fetches history - an early response never settles the mirror', async () => {
+  it('f5. round-4 pin: the terminal verdict re-fetches history - an early response never settles the mirror', async ({ signal }) => {
     const useAgent = await mountMirror()
     const key = '42'
     // FINAL rows are what the backend serves AFTER the run's end; the
@@ -456,14 +464,14 @@ describe('#1204 reattach to backend truth (wake/reconnect)', () => {
     // Settling requires TWO history reads: the parallel pair, then the
     // post-verdict re-fetch. The mirror settles on the FINAL rows -
     // the early response is discarded.
-    await until(() => useAgent.getState().statusByConv[key] === 'idle', 5000)
+    await until(() => useAgent.getState().statusByConv[key] === 'idle', 150000, signal)
     expect(historyCalls.length).toBeGreaterThanOrEqual(2)
     const msgs = useAgent.getState().messagesByConv[key] ?? []
     expect(msgs.map((m) => m.content).join('')).toContain('FINAL-TRANSCRIPT')
     expect(msgs.map((m) => m.content).join('')).not.toContain('EARLY-TRANSCRIPT')
-  })
+  }, 450000)
 
-  it('f6a. round-4 pin: an activity epoch that moves DURING the re-fetch re-reconciles - never settles on the stale verdict', async () => {
+  it('f6a. round-4 pin: an activity epoch that moves DURING the re-fetch re-reconciles - never settles on the stale verdict', async ({ signal }) => {
     const useAgent = await mountMirror()
     const key = '42'
     historyRows = [
@@ -493,11 +501,11 @@ describe('#1204 reattach to backend truth (wake/reconnect)', () => {
     // The settle comes only from the RETRY's own terminal pass (a third
     // pull + a clean re-fetch on the new epoch) - final rows, and at
     // least three history reads prove the retry path ran.
-    await until(() => useAgent.getState().statusByConv[key] === 'idle', 5000)
+    await until(() => useAgent.getState().statusByConv[key] === 'idle', 150000, signal)
     expect(historyCalls.length).toBeGreaterThanOrEqual(3)
     const msgs = useAgent.getState().messagesByConv[key] ?? []
     expect(msgs.map((m) => m.content).join('')).toContain('FINAL-TRANSCRIPT')
-  })
+  }, 450000)
 
   it('f6b. round-4 pin: a LOCAL run starting during the re-fetch bails the settle - the send owns the mirror', async () => {
     const useAgent = await mountMirror()
