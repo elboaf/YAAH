@@ -7289,7 +7289,18 @@ async def _run_agent_claimed(
                         # pressure text only fills what is missing.
                         _hb_prev = await _tools_hb.get_stored_brief_sections(
                             conversation_id
-                        ) or {}
+                        )
+                        # #1366 review round 5 (owed demand): an AMBIGUOUS
+                        # stored body (False - the brief exists but does
+                        # not parse) is PRESERVED, never overwritten with
+                        # placeholders: the stored text is the owner's,
+                        # and a lossy reconstruction of an unreadable
+                        # brief destroys it. The pressure write is skipped
+                        # for that chat this tick (the brief stays as it
+                        # is; a later deliberate write owns it). None (no
+                        # brief yet) and dict (parsed) proceed as before.
+                        _hb_preserve = _hb_prev is False
+                        _hb_prev = {} if _hb_prev is False else (_hb_prev or {})
                         _hb_fallback = {
                             "goal": "see the transcript",
                             "settled": "none recorded",
@@ -7312,19 +7323,35 @@ async def _run_agent_claimed(
                             for sec in ("goal", "settled", "done", "open",
                                         "traps", "resume")
                         }
-                        _hb_res = await _tools_hb.write_handoff_brief(
-                            workspace,
-                            goal=str((conv or {}).get("session_goal") or "")
-                            or "auto pressure brief (context threshold crossed)",
-                            sections=_hb_sections,
-                            conversation_id=conversation_id,
-                        )
-                        if _hb_res.get("error"):
-                            log.warning(
-                                "handoff_pressure_brief_failed conv=%s: %s",
-                                conversation_id, _hb_res["error"],
+                        if _hb_preserve:
+                            # #1366 review round 5 (owed demand): the
+                            # stored brief's body is ambiguous (exists but
+                            # does not parse). PRESERVE it - the pressure
+                            # write is skipped for this tick; the stored
+                            # text stays the owner's, never replaced by a
+                            # lossy placeholder reconstruction. A later
+                            # deliberate write owns the brief.
+                            log.info(
+                                "handoff_pressure_brief_skipped conv=%s: "
+                                "stored brief body is ambiguous - "
+                                "preserving it, no placeholder overwrite",
+                                conversation_id,
                             )
                             _hb_fired = False
+                        else:
+                            _hb_res = await _tools_hb.write_handoff_brief(
+                                workspace,
+                                goal=str((conv or {}).get("session_goal") or "")
+                                or "auto pressure brief (context threshold crossed)",
+                                sections=_hb_sections,
+                                conversation_id=conversation_id,
+                            )
+                            if _hb_res.get("error"):
+                                log.warning(
+                                    "handoff_pressure_brief_failed conv=%s: %s",
+                                    conversation_id, _hb_res["error"],
+                                )
+                                _hb_fired = False
                 except Exception as e:  # noqa: BLE001 - never break the turn
                     log.warning("handoff_pressure_check_failed conv=%s: %s",
                                 conversation_id, e)

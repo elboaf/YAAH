@@ -542,42 +542,53 @@ async def test_stored_sections_ignore_header_shaped_lines(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_stored_sections_ambiguous_body_refuses_parse():
-    # tools.py (round 3): a body that is not the writer's exact layout -
-    # a missing canonical header, a duplicated header, or a foreign first
-    # line - is AMBIGUOUS. The parser returns None (the pressure arm then
-    # falls back to its placeholders) instead of reconstructing a
-    # lossy parse that the write would silently store over the real text.
+    # tools.py (round 3, extended round 5): a body that is not the
+    # writer's exact layout - a missing canonical header, a duplicated
+    # header, or a foreign first line - is AMBIGUOUS. The parser
+    # returns False (an existing brief whose text must be PRESERVED),
+    # never None (which would mean "no brief stored" and let the
+    # pressure arm overwrite the owner's text with placeholders).
     from backend.agent.tools import _HANDOFF_HEADER, _HANDOFF_SECTIONS
 
+    NL = chr(10)
     good = [_HANDOFF_HEADER, ""]
     for sec in _HANDOFF_SECTIONS:
-        good += [f"== {sec.capitalize()} ==\ncontent for {sec}\n"]
-    base = "\n".join(good)
+        good += ["== " + sec.capitalize() + " ==" + NL
+                 + "content for " + sec + NL]
+    base = NL.join(good)
+
+    # no brief at all -> None (the placeholders path)
+    conv_none = await create_conversation("none", WS)
+    assert await tools.get_stored_brief_sections(conv_none) is None
 
     conv_missing = await create_conversation("miss", WS)
     await upsert_handoff_brief(
-        conv_missing, "g", base.replace("== Traps ==\n", ""), 0)
-    assert await tools.get_stored_brief_sections(conv_missing) is None
+        conv_missing, "g", base.replace("== Traps ==" + NL, ""), 0)
+    assert await tools.get_stored_brief_sections(conv_missing) is False
 
     conv_dup = await create_conversation("dup", WS)
     await upsert_handoff_brief(
         conv_dup, "g",
-        base.replace("== Goal ==\n", "== Goal ==\n== Goal ==\n"), 0)
-    assert await tools.get_stored_brief_sections(conv_dup) is None
+        base.replace("== Goal ==" + NL,
+                     "== Goal ==" + NL + "== Goal ==" + NL), 0)
+    assert await tools.get_stored_brief_sections(conv_dup) is False
 
     conv_foreign = await create_conversation("foreign", WS)
     await upsert_handoff_brief(
-        conv_foreign, "g", "some other tool wrote this\n" + base, 0)
-    assert await tools.get_stored_brief_sections(conv_foreign) is None
+        conv_foreign, "g",
+        "some other tool wrote this" + NL + base, 0)
+    assert await tools.get_stored_brief_sections(conv_foreign) is False
+
 
 
 @pytest.mark.asyncio
-async def test_pressure_arm_ambiguous_body_writes_placeholders(monkeypatch,
-                                                                tmp_path):
-    # loop.py (round 3): the pressure arm's preservation pass treats a
-    # None parse as "nothing stored to preserve" - the write proceeds
-    # with the fallback placeholders, and the stored ambiguous text is
-    # never spliced into a truncated reconstruction.
+async def test_pressure_arm_ambiguous_body_preserves_the_stored_brief(monkeypatch,
+                                                                       tmp_path):
+    """#1366 review round 5 (owed demand): an AMBIGUOUS stored body (a
+    brief that exists but does not parse - here, a missing Traps header)
+    is PRESERVED, never overwritten with placeholders. The parse refuses
+    (get_stored_brief_sections answers False), and the pressure arm
+    skips its write for this tick: the owner's stored text stays."""
     from backend.agent.tools import _HANDOFF_HEADER
 
     conv = await create_conversation("ambig", WS)
@@ -585,25 +596,40 @@ async def test_pressure_arm_ambiguous_body_writes_placeholders(monkeypatch,
     monkeypatch.setattr(loop, "agent_is_running", lambda cid: False)
     _install_model(monkeypatch)
     # an ambiguous stored body (missing the Traps header) - the parse
-    # refuses, so the pressure write uses its placeholders
+    # refuses; the pressure write must NOT replace it
+    NL = chr(10)
     body = (
-        _HANDOFF_HEADER + "\n\n"
-        "== Goal ==\nkeep me out of the parse, not out of the write\n\n"
-        "== Settled ==\nsettled\n\n"
-        "== Done ==\ndone\n\n"
-        "== Open ==\nopen\n\n"
-        "== Resume ==\nresume\n"
+        _HANDOFF_HEADER + NL + NL
+        + "== Goal ==" + NL
+        + "keep me out of the parse, not out of the write" + NL + NL
+        + "== Settled ==" + NL + "settled" + NL + NL
+        + "== Done ==" + NL + "done" + NL + NL
+        + "== Open ==" + NL + "open" + NL + NL
+        + "== Resume ==" + NL + "resume" + NL
     )
     await upsert_handoff_brief(conv, "g", body, 0)
+
+    written = []
+    real_write = tools.write_handoff_brief
+
+    async def spy(workspace, goal, sections, conversation_id=None):
+        written.append(dict(sections))
+        return await real_write(
+            workspace, goal, sections, conversation_id=conversation_id)
+
+    monkeypatch.setattr(tools, "write_handoff_brief", spy)
     from backend.agent.loop import run_agent
 
     frames = []
     async for line in run_agent(conv, "go", str(tmp_path)):
         frames.append(json.loads(line))
     assert frames[-1]["type"] == "done", frames[-3:]
+    # the pressure arm never wrote: the ambiguous brief is untouched
+    assert written == [], "an ambiguous stored brief must not be overwritten"
     brief = await get_handoff_brief(conv)
     assert brief is not None
-    assert "pressure" in brief["body"].lower()
+    assert brief["body"] == body, (
+        "the stored ambiguous text survives the pressure tick verbatim")
 
 
 

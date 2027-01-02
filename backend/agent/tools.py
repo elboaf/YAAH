@@ -5240,11 +5240,21 @@ async def write_handoff_brief(
 
 async def get_stored_brief_sections(
     conversation_id: int,
-) -> dict | None:
-    """#1366 review: the stored brief's six sections, parsed back out of
-    its body - the pressure arm's preservation input. None when the chat
-    has no brief yet or the body does not parse (the caller then falls
-    back to its placeholders, never to a crash)."""
+) -> dict | None | bool:
+    """#1366 review (round 5 owed demand): the stored brief's six
+    sections, parsed back out of its body - the pressure arm's
+    preservation input. THREE answers, never two:
+
+    - None: the chat has NO brief yet - the caller fills placeholders.
+    - False: a brief EXISTS but its body does not parse (a duplicated
+      header, an out-of-order header, a hand-edited row) - AMBIGUOUS.
+      The caller must PRESERVE the stored text, never overwrite it with
+      placeholders: an ambiguous body is still the owner's text, and a
+      lossy reconstruction is worse than the unreadable original.
+    - dict: the parsed sections.
+
+    Never raises; the pressure arm's outer guard still catches anything
+    unforeseen."""
     from backend.db.database import get_handoff_brief
 
     brief = await get_handoff_brief(int(conversation_id))
@@ -5261,7 +5271,9 @@ async def get_stored_brief_sections(
     # None, so the pressure arm falls back to its placeholders and the
     # stored text is never replaced by a truncated parse.
     if not lines or lines[0] != _HANDOFF_HEADER:
-        return None
+        # A stored brief whose body does not carry the writer's header
+        # line is ambiguous, not missing: False (preserve), not None.
+        return False
     idx = {}
     for sec in _HANDOFF_SECTIONS:
         header = f"== {sec.capitalize()} =="
@@ -5270,12 +5282,13 @@ async def get_stored_brief_sections(
         positions = [i for i, ln in enumerate(lines)
                      if i > 0 and ln == header]
         if len(positions) != 1:
-            return None
+            # Duplicated or missing header: ambiguous -> False.
+            return False
         idx[sec] = positions[0]
     order = [idx[sec] for sec in _HANDOFF_SECTIONS]
     if order != sorted(order):
-        # headers out of order: not the writer's layout
-        return None
+        # headers out of order: not the writer's layout -> False.
+        return False
     parsed: dict[str, str] = {}
     for i, sec in enumerate(_HANDOFF_SECTIONS):
         sec_start = idx[sec] + 1
@@ -5288,7 +5301,10 @@ async def get_stored_brief_sections(
         while chunk and not chunk[-1].strip():
             chunk.pop()
         parsed[sec] = "\n".join(chunk).strip("\n")
-    return parsed if any(parsed.values()) else None
+    # A parsed body with no content is still a stored (empty) brief -
+    # the empty dict answers "nothing to preserve"; the caller's
+    # placeholders fill every section.
+    return parsed
 
 
 async def list_handoff_briefs(workspace: str) -> dict:
