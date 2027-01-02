@@ -1345,6 +1345,8 @@ def _default_system_prompt(workspace: str = "",
             "durable six-section baton pass, overwritten on every write)",
             "read_handoff_brief (read this chat's brief, or a peer's "
             "brief in this workspace - read-only)",
+            "list_handoff_briefs (list this workspace's briefs, newest "
+            "first, each with its goal preview and step count)",
         ]
 
     # 1-3. Fixed core: identity + env + tools + guidelines + ask-user.
