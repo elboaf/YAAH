@@ -42,17 +42,30 @@ export function hubEpochValue(): number {
 }
 
 /** React hook: the hub epoch as reactive state. A component holding it
- *  re-runs its effects whenever the hub socket (re)connects. */
+ *  re-runs its effects whenever the hub socket (re)connects.
+ *
+ *  The bump source is registered LAZILY (inside the effect, not at module
+ *  top level): the 'subscribed' ack is the server's own proof the
+ *  subscription landed - it fires on the first connect AND on every
+ *  re-subscribe after a reconnect, which is exactly the moment a
+ *  background restore should re-run. A top-level registration would run
+ *  hubOnAck() at import time, breaking every test that partial-mocks
+ *  './runHub' (the mock lacks the export; the import throws and the
+ *  broken mock leaks into the rest of the file). The epoch only matters
+ *  to mounted components, so the lazy registration preserves the
+ *  behavior: ConversationList (the only consumer) mounts for the whole
+ *  app lifetime, so the epoch still bumps on every reconnect. */
 export function useHubEpoch(): number {
   const [value, setValue] = useState(epoch)
-  useEffect(() => onHubEpochBump(() => setValue(epoch)), [])
+  useEffect(() => {
+    const offBump = onHubEpochBump(() => setValue(epoch))
+    const offAck = hubOnAck((frame: RunHubAckFrame) => {
+      if (frame.type === 'subscribed') noteHubEpochBump()
+    })
+    return () => {
+      offBump()
+      offAck()
+    }
+  }, [])
   return value
 }
-
-// The bump source: the 'subscribed' ack is the server's own proof the
-// subscription landed - it fires on the first connect AND on every
-// re-subscribe after a reconnect, which is exactly the moment a
-// background restore should re-run.
-hubOnAck((frame: RunHubAckFrame) => {
-  if (frame.type === 'subscribed') noteHubEpochBump()
-})
