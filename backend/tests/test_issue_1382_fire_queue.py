@@ -892,6 +892,61 @@ async def test_drain_never_claims_a_row_over_the_retry_budget(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_interrupted_recovery_pending_cap_row_settles_failed_at_drain(monkeypatch):
+    """#1382 review round 2 owed demand: the cap decision is
+    crash-safe. A boot crash between recover_running_fires' committed
+    charge and startup_roll_forward's settle loop leaves an
+    over-budget row 'pending' - recovery never looks at pending rows
+    again. The next drain must settle it 'failed' visibly at claim
+    time; the fire must never run past its retry budget."""
+    conv = await create_conversation("agent chat", chat_type="agent")
+    row = await create_agent(make_agent(conv))
+    r = await enqueue_fire(
+        row["id"], "scheduled", f"scheduled:{row['id']}:icr",
+        datetime.now().isoformat(timespec="seconds"))
+    from backend.db.database import open_db
+
+    # The crash window, exactly: recover_running_fires committed the
+    # charge (a running row -> pending, attempts + 1), then the
+    # process died before the settle loop could fail the capped row.
+    # The row is left 'running' with the charge that pushes it OVER the
+    # budget (retry_count 2: attempts 2 -> 3 on recovery).
+    async with open_db() as db:
+        await db.execute(
+            "UPDATE fire_queue SET state = 'running', attempts = 2 "
+            "WHERE id = ?",
+            (r["id"],))
+        await db.commit()
+    monkeypatch.setattr(sched, "get_retry_settings", lambda: (2, 1))
+    from backend.db.database import recover_running_fires as _db_recover
+    await _db_recover()  # committed charge: pending, attempts 3 (over cap)
+    assert await _row_state(r["id"]) == "pending"
+    assert await _row_attempts(r["id"]) == 3, (
+        "the recovery charge survives the crash")
+    # The settle loop never ran (crash). Recovery passes on later
+    # boots never see a pending row - only the drain can settle it.
+    await sched.startup_roll_forward()
+    assert await _row_state(r["id"]) == "pending", (
+        "recovery selects only running rows; the pending leftover survives")
+
+    ran = []
+
+    async def fake_run(cid, prompt, workspace, **kw):
+        ran.append(cid)
+        return
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(loop, "run_agent", fake_run)
+    await sched._drain_fire_queue()
+    assert await _row_state(r["id"]) == "failed", (
+        "the crash-leftover over-cap pending row settles failed at claim")
+    assert conv not in ran, "an over-cap row must never run"
+    agent = await get_agent(row["id"])
+    assert agent["last_status"] == "error", (
+        "the cap settle owes the terminal bookkeeping")
+
+
+@pytest.mark.asyncio
 async def test_agent_update_mid_fire_does_not_recover_live_row(monkeypatch):
     """#1382 review round 2 (F6): startup_roll_forward runs after every
     agent CRUD too. A 'running' queue row whose fire is LIVE must not be
