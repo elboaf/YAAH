@@ -1812,8 +1812,13 @@ async def _enqueue_slot_fire(agent: dict, now: datetime) -> None:
         expected_slot = fresh.get("next_fire_at") or agent.get("next_fire_at")
         exp_stype = fresh.get("schedule_type") or agent.get("schedule_type")
         exp_spec = fresh.get("schedule_spec") or agent.get("schedule_spec")
+        # #1382 review round 4 (owed demand, thread ...MUT43w): compute
+        # the advance against FRESH wall-clock time, not the tick's frozen
+        # `now` - an edit that committed inside the tick's awaits can set
+        # a daily slot already past the tick's stale `now`; computing from
+        # the stale clock would roll the slot back onto that past time.
         nxt = compute_next_fire(
-            exp_stype, exp_spec, now
+            exp_stype, exp_spec, datetime.now()
         ).isoformat(timespec="seconds")
         await _db_cas_next_fire_if(
             agent["id"], expected_slot, exp_stype, exp_spec, nxt

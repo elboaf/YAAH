@@ -3638,10 +3638,24 @@ async def api_agents_run(agent_id: str, one_shot: bool = False):
                 status_code=500,
                 detail="the run could not be queued - the queue write failed",
             )
+        # #1382 review round 4 (owed demand, thread PRRT_kwDOUUYFh88AAAABMUT5kA):
+        # the 202 promise must match what the drain actually does. The drain
+        # never claims a paused agent's row - the run becomes eligible only
+        # after a resume. When fire_agent refused 'disabled' (the agent was
+        # paused between the entry read and the verdict), the queued row
+        # waits for the resume, so the detail says so instead of promising
+        # "when the turn finishes".
+        paused = not agent.get("enabled")
+        detail = (
+            "agent is paused; the run is queued — it starts after the "
+            "agent is resumed"
+            if paused else
+            "agent chat is mid-turn; the run is queued — it starts "
+            "when the turn finishes"
+        )
         return JSONResponse(
             status_code=202,
-            content={"ok": True, "queued": True,
-                     "detail": "agent chat is mid-turn; the run is queued — it starts when the turn finishes"},
+            content={"ok": True, "queued": True, "detail": detail}
         )
     return {"ok": True}
 

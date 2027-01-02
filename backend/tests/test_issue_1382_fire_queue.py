@@ -925,3 +925,104 @@ async def test_agent_update_mid_fire_does_not_recover_live_row(monkeypatch):
     await sched.startup_roll_forward(boot=True)
     assert await _row_state(r["id"]) == "pending"
     assert await _row_attempts(r["id"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_slot_advance_uses_fresh_clock_not_the_ticks_stale_now(monkeypatch):
+    """#1382 review round 4 (owed demand, thread ...MUT43w): the slot
+    advance computes the next recurring slot from FRESH wall-clock time,
+    never the tick's frozen `now`. A tick that started at 23:59:58 with a
+    daily 07:00 schedule, plus an edit committing inside its await window,
+    must not land the advance on the stale clock's 07:00 TODAY (already
+    past at advance time) - the fresh clock rolls it to tomorrow 07:00.
+    """
+    conv = await create_conversation("agent chat", chat_type="agent")
+    row = await create_agent(make_agent(
+        conv,
+        next_fire_at=(datetime.now() - timedelta(seconds=1)).isoformat(
+            timespec="seconds"),
+    ))
+
+    async def never_start(cid, prompt, workspace, **kw):
+        raise RuntimeError("the run must never start")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(loop, "run_agent", never_start)
+    loop._running_convs.add(conv)
+    # The edit commits inside the tick's await window, after `now` froze:
+    # a daily 07:00 schedule lands on the row while the tick still holds
+    # its stale clock.
+    edited = {"schedule_type": "daily",
+              "schedule_spec": json.dumps({"time": "07:00"})}
+    real_get_agent = sched.get_agent
+    fired = {"edit": False}
+
+    async def racing_get_agent(agent_id):
+        agent = await real_get_agent(agent_id)
+        if not fired["edit"] and agent and agent.get("next_fire_at"):
+            fired["edit"] = True
+            await sched._patch(agent_id, **edited)
+        return await real_get_agent(agent_id)
+
+    monkeypatch.setattr(sched, "get_agent", racing_get_agent)
+    try:
+        await sched._tick()
+        agent = await get_agent(row["id"])
+        assert (agent["schedule_type"], agent["schedule_spec"]) == (
+            edited["schedule_type"], edited["schedule_spec"]), (
+            "the concurrent edit survives the slot advance")
+        stored = datetime.fromisoformat(agent["next_fire_at"])
+        # The stale-clock roll would put the slot at 07:00 TODAY - within
+        # a day in the PAST. The fresh-clock roll is strictly ahead.
+        assert stored > datetime.now(), (
+            "the advance must compute from fresh wall-clock time - the "
+            "the tick's frozen `now` can be stale by the await window "
+            "and land a past daily slot")
+        assert len(await list_pending_fires(row["id"])) == 1, (
+            "the queue row stays durable through the slot advance")
+    finally:
+        loop._running_convs.discard(conv)
+
+
+@pytest.mark.asyncio
+async def test_paused_queued_one_shot_api_detail_says_resume(monkeypatch):
+    """#1382 review round 4 (owed demand, thread ...MUT5kA): the drain
+    never claims a paused agent's row - the queued one-shot becomes
+    eligible only after a resume. The 202 the API answers must tell that
+    story: the agent is paused at queue time (the pause landed between
+    the API's entry read and fire_agent's verdict - fire_agent answered
+    busy for the mid-turn chat), so the queued row waits for the resume
+    and the detail promises the run starts after the resume - not "when
+    the turn finishes" (there is no turn; the agent is paused)."""
+    conv = await create_conversation("agent chat", chat_type="agent")
+    row = await create_agent(make_agent(conv, enabled=1))
+
+    async def busy_verdict(agent, **kw):
+        # fire_agent answered busy for the mid-turn chat; the entry read
+        # passed it an enabled row, the pause lands in the stored row
+        # inside the verdict window.
+        return "busy"
+
+    monkeypatch.setattr(sched, "fire_agent", busy_verdict)
+    from backend.main import api_agents_run
+    from backend.main import db_get_agent as real_db_get_agent
+    paused = {"done": False}
+
+    async def pausing_db_get_agent(agent_id):
+        agent = await real_db_get_agent(agent_id)
+        if not paused["done"] and agent:
+            paused["done"] = True
+            await sched._patch(agent_id, enabled=0)
+        return await real_db_get_agent(agent_id)
+
+    from backend import main as main_mod
+    monkeypatch.setattr(main_mod, "db_get_agent",
+                        pausing_db_get_agent)
+    resp = await api_agents_run(row["id"], one_shot=True)
+    assert paused["done"], "the race window never opened"
+    assert resp.status_code == 202
+    body = json.loads(resp.body)
+    assert body["ok"] and body["queued"]
+    assert "resumed" in body["detail"], (
+        "the 202 detail must tell the paused-agent story")
+    assert "turn finishes" not in body["detail"]
