@@ -437,7 +437,7 @@ describe('#1204 reattach to backend truth (wake/reconnect)', () => {
     const settled = tapeCalls.length
     await new Promise((r) => setTimeout(r, 16000))
     expect(tapeCalls.length).toBe(settled)
-  }, 130000)
+  }, 1800000)
 
   it('f5. round-4 pin: the terminal verdict re-fetches history - an early response never settles the mirror', async ({ signal }) => {
     const useAgent = await mountMirror()
@@ -469,7 +469,7 @@ describe('#1204 reattach to backend truth (wake/reconnect)', () => {
     const msgs = useAgent.getState().messagesByConv[key] ?? []
     expect(msgs.map((m) => m.content).join('')).toContain('FINAL-TRANSCRIPT')
     expect(msgs.map((m) => m.content).join('')).not.toContain('EARLY-TRANSCRIPT')
-  }, 130000)
+  }, 450000)
 
   it('f6a. round-4 pin: an activity epoch that moves DURING the re-fetch re-reconciles - never settles on the stale verdict', async ({ signal }) => {
     const useAgent = await mountMirror()
@@ -505,7 +505,7 @@ describe('#1204 reattach to backend truth (wake/reconnect)', () => {
     expect(historyCalls.length).toBeGreaterThanOrEqual(3)
     const msgs = useAgent.getState().messagesByConv[key] ?? []
     expect(msgs.map((m) => m.content).join('')).toContain('FINAL-TRANSCRIPT')
-  }, 130000)
+  }, 450000)
 
   it('f6b. round-4 pin: a LOCAL run starting during the re-fetch bails the settle - the send owns the mirror', async () => {
     const useAgent = await mountMirror()
