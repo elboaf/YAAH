@@ -6686,7 +6686,7 @@ export function ConversationList({
                   </span>
                 )}
                 <span
-                  className="ml-1.5 shrink-0 font-mono text-[9px] tracking-normal text-zinc-500"
+                  className="ml-1.5 shrink-0 font-mono text-[9px] max-lg:text-[12px] tracking-normal text-zinc-500"
                   title={`${items.length} conversation${items.length === 1 ? '' : 's'} in this workspace`}
                 >
                   {items.length}
