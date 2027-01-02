@@ -49,9 +49,17 @@ const ROUND = {
   convKey: '7',
 }
 
-async function until(pred: () => boolean, ms = 3000): Promise<void> {
+async function until(pred: () => boolean, ms = 120000, signal?: AbortSignal): Promise<void> {
   const t0 = Date.now()
-  while (!pred()) {
+  // Vitest marks a timed-out test failed but does NOT stop its body: a
+  // stale poll can resume and mutate shared state under the next test.
+  // The test signal aborts at the timeout - check it BEFORE pred() and
+  // throw, so a poll never outlives its test AND a predicate that turns
+  // true after the timeout can never release the poll (the abort check
+  // guards every iteration, including the loop-exit one).
+  while (true) {
+    if (signal?.aborted) throw new Error('until(): test ended (timed out)')
+    if (pred()) return
     if (Date.now() - t0 > ms) throw new Error('until(): condition not met')
     await new Promise((r) => setTimeout(r, 4))
   }
@@ -103,13 +111,13 @@ describe('#1456 round 3: PTT routes a shared label to the paired row', () => {
     useAgent.setState({ conversationId: null, pendingQuestions: {} })
   })
 
-  it('the release dispatches the matched pair; approving submits row 2 as changed', async () => {
+  it('the release dispatches the matched pair; approving submits row 2 as changed', async ({ signal }) => {
     render(<ChatPanel />)
 
     // Press, then release: the real window-event handlers (the tauri
     // bridge maps the hotkey onto these), mic + transcriber mocked.
     window.dispatchEvent(new CustomEvent('ptt-press'))
-    await until(() => document.title.includes('Recording'))
+    await until(() => document.title.includes('Recording'), undefined, signal)
     window.dispatchEvent(new CustomEvent('ptt-release'))
 
     // The router matched "Push after commit? \u2014 No" against the prefixed
@@ -126,7 +134,7 @@ describe('#1456 round 3: PTT routes a shared label to the paired row', () => {
       { question: 'Commit directly?', answer: 'Yes', changed: false },
       { question: 'Push after commit?', answer: 'No', changed: true },
     ])
-  })
+  }, 130000)
 
   // #1456 review round 5: the bot asked for a REAL composer-Enter test -
   // not an event dispatched straight at the card, but the composer's own

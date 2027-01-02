@@ -322,6 +322,53 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_run_watches_pair
     ON run_watches(subscriber_conversation_id, target_conversation_id);
 CREATE INDEX IF NOT EXISTS idx_run_watches_target
     ON run_watches(target_conversation_id, state);
+
+-- #1359: the sentinel - a zero-token watch script row. The tick runs
+-- ONLY the script; a non-zero exit wakes the target agent through the
+-- existing fire path with the truncated output as the fire payload.
+CREATE TABLE IF NOT EXISTS sentinels (
+    id TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    schedule_type TEXT NOT NULL DEFAULT 'interval',
+    schedule_spec TEXT NOT NULL DEFAULT '{}',
+    script TEXT NOT NULL DEFAULT '',
+    timeout_seconds INTEGER NOT NULL DEFAULT 60,
+    target_conversation_id INTEGER REFERENCES conversations(id) ON DELETE CASCADE,
+    state TEXT NOT NULL DEFAULT 'armed' CHECK (state IN ('armed', 'paused')),
+    dampening INTEGER NOT NULL DEFAULT 0,
+    last_payload_hash TEXT NOT NULL DEFAULT '',
+    suppressed_count INTEGER NOT NULL DEFAULT 0,
+    last_run_at TEXT,
+    last_state TEXT NOT NULL DEFAULT '',      -- 'silent' | 'signal' | 'error'
+    last_output TEXT NOT NULL DEFAULT '',     -- truncated; last tick's stdout
+    error_count INTEGER NOT NULL DEFAULT 0,
+    next_fire_at TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_sentinels_agent
+    ON sentinels(agent_id);
+
+-- #1362: the write journal - an append-only witness ledger of tool
+-- file writes (write_file / edit_file / create_file / move_file /
+-- delete_file). Hashes only, never content; no conversation FK on
+-- purpose: a deleted chat's journal entries survive (the witness line
+-- falls back to the opaque id), and the retention sweep (14 days,
+-- settled ruling) is the only lifecycle. The pre-write witness check
+-- consults the newest entry per (workspace, path); the index serves it.
+CREATE TABLE IF NOT EXISTS write_journal (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    workspace TEXT NOT NULL DEFAULT '',
+    path TEXT NOT NULL,
+    conversation_id INTEGER,
+    written_at TEXT NOT NULL DEFAULT (datetime('now')),
+    content_hash TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL CHECK (kind IN ('write', 'edit', 'move', 'delete'))
+);
+CREATE INDEX IF NOT EXISTS idx_write_journal_path
+    ON write_journal(workspace, path, written_at DESC);
 """
 
 
@@ -617,6 +664,17 @@ async def get_db() -> aiosqlite.Connection:
         # via TodoWrite; NULL/empty = feature inactive.
         await db.execute(
             "ALTER TABLE conversations ADD COLUMN session_todos TEXT"
+        )
+    if "memory_shelf" not in conv_cols:
+        # #1383: the memory shelf's per-conversation cached selection.
+        # JSON {selections:[{slug,reason}], refreshed_turns:N} - the
+        # selector's last answer for THIS conversation, read every turn
+        # by the prompt builder and refreshed at most once per 10 turns
+        # on a new user message. Written only by the agent loop; never
+        # exposed through the PATCH API. NULL = no selection cached yet
+        # (full-index render).
+        await db.execute(
+            "ALTER TABLE conversations ADD COLUMN memory_shelf TEXT"
         )
     if "scheduled_todos" not in conv_cols:
         # #1394: a scheduled fire's checklist lives in its OWN column so it
@@ -1261,6 +1319,35 @@ async def delete_workspace(workspace_id: int) -> dict:
         return {"relocated": relocated}
 
 
+async def set_workspace_label(workspace_id: int, label: str | None) -> dict:
+    """Set a workspace's custom display label (#1472).
+
+    An empty or None label resets to the path's basename (re-derives it).
+    Local workspaces only: raises ValueError for the Default row (NULL path).
+    Raises KeyError for an unknown id.
+    """
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT id, path, label FROM workspaces WHERE id = ?", (workspace_id,)
+        )
+        row = await cur.fetchone()
+        if row is None:
+            raise KeyError(workspace_id)
+        ws = dict(row)
+        if ws["path"] is None:
+            raise ValueError("the Default workspace cannot be renamed")
+        if label is None or not label.strip():
+            new_label = basename(ws["path"])
+        else:
+            new_label = label.strip()
+        await db.execute(
+            "UPDATE workspaces SET label = ? WHERE id = ?",
+            (new_label, workspace_id),
+        )
+        await db.commit()
+        return {"id": workspace_id, "label": new_label}
+
+
 
 # ---- Conversation CRUD ----
 
@@ -1552,6 +1639,9 @@ async def update_conversation(conversation_id: int, *, touch_updated_at: bool = 
         "subagent_model",
         # #1342: the spend dial's per-run ceiling (None/absent = unset).
         "token_ceiling",
+        # #1383: the memory shelf's cached selection (written only by the
+        # agent loop; an empty string normalises to NULL below).
+        "memory_shelf",
     }
     updates = {
         k: normalize_workspace(v) if k == "workspace" else v
@@ -1578,6 +1668,10 @@ async def update_conversation(conversation_id: int, *, touch_updated_at: bool = 
     # #1394: same rule for the fire-scoped checklist column.
     if "scheduled_todos" in updates and not updates["scheduled_todos"].strip():
         updates["scheduled_todos"] = None
+    # #1383: same rule for the shelf cache - an empty selection is the
+    # same as no selection (the full-index fallback renders).
+    if "memory_shelf" in updates and not updates["memory_shelf"].strip():
+        updates["memory_shelf"] = None
     if not updates:
         return False
     if updates.get("model"):
@@ -3108,6 +3202,112 @@ async def list_agents_for_conversation(conversation_id: int) -> list[str]:
             (conversation_id,),
         )
         return [row["id"] for row in await cur.fetchall()]
+
+
+
+SENTINEL_FIELDS = (
+    "agent_id", "name", "schedule_type", "schedule_spec", "script",
+    "timeout_seconds", "target_conversation_id", "state", "dampening",
+    "last_payload_hash", "suppressed_count", "last_run_at", "last_state",
+    "last_output", "error_count", "next_fire_at",
+)
+
+
+async def list_sentinels(agent_id: str) -> list[dict]:
+    """All sentinel rows of one agent (#1359), oldest first."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT * FROM sentinels WHERE agent_id = ? ORDER BY created_at", (agent_id,)
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+
+async def list_sentinels_all() -> list[dict]:
+    """Every sentinel row (#1359), oldest first - the boot roll-forward's read."""
+    async with open_db() as db:
+        cur = await db.execute("SELECT * FROM sentinels ORDER BY created_at")
+        return [dict(r) for r in await cur.fetchall()]
+
+
+async def get_sentinel(sentinel_id: str) -> dict | None:
+    async with open_db() as db:
+        cur = await db.execute("SELECT * FROM sentinels WHERE id = ?", (sentinel_id,))
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+
+async def create_sentinel(fields: dict) -> dict:
+    """Insert one sentinel row; returns it as a dict. `id` is required."""
+    allowed = {"id", *SENTINEL_FIELDS}
+    cols = [k for k in fields if k in allowed]
+    sets = ", ".join(cols)
+    marks = ", ".join("?" for _ in cols)
+    async with open_db() as db:
+        await db.execute(
+            f"INSERT INTO sentinels ({sets}) VALUES ({marks})",
+            tuple(fields[k] for k in cols),
+        )
+        await db.commit()
+        cur = await db.execute("SELECT * FROM sentinels WHERE id = ?", (fields["id"],))
+        row = await cur.fetchone()
+        return dict(row)
+
+
+async def update_sentinel(sentinel_id: str, fields: dict) -> dict | None:
+    """Merge-update allowed sentinel columns; bumps updated_at."""
+    fields = {k: v for k, v in fields.items() if k in SENTINEL_FIELDS}
+    if not fields:
+        return await get_sentinel(sentinel_id)
+    sets = ", ".join(f"{k} = ?" for k in fields)
+    async with open_db() as db:
+        await db.execute(
+            f"UPDATE sentinels SET {sets}, updated_at = datetime('now') WHERE id = ?",
+            (*fields.values(), sentinel_id),
+        )
+        await db.commit()
+        cur = await db.execute("SELECT * FROM sentinels WHERE id = ?", (sentinel_id,))
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+
+async def update_sentinel_cas(
+    sentinel_id: str, expected: dict, fields: dict
+) -> dict | None:
+    """#1359 review: merge-update a sentinel ONLY while the watched columns
+    still hold `expected` values (a compare-and-set on the row's revision).
+
+    Two callers: the tick's slot advance (expected next_fire_at == the slot
+    the tick read, so a concurrent schedule edit's fresh slot is never
+    overwritten) and the verdict write (expected script == the script that
+    ran, so a run finishing after an edit cannot stamp verdict fields onto
+    the new definition). Returns the fresh row when the write landed, None
+    when it did not."""
+    fields = {k: v for k, v in fields.items() if k in SENTINEL_FIELDS}
+    if not fields:
+        return await get_sentinel(sentinel_id)
+    sets = ", ".join(f"{k} = ?" for k in fields)
+    wheres = " AND ".join(f"{k} IS ?" for k in expected)
+    async with open_db() as db:
+        cur = await db.execute(
+            f"UPDATE sentinels SET {sets}, updated_at = datetime('now')"
+            f" WHERE id = ? AND {wheres}",
+            (*fields.values(), sentinel_id, *expected.values()),
+        )
+        if cur.rowcount == 0:
+            return None
+        await db.commit()
+        cur = await db.execute(
+            "SELECT * FROM sentinels WHERE id = ?", (sentinel_id,)
+        )
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+
+async def delete_sentinel(sentinel_id: str) -> bool:
+    async with open_db() as db:
+        cur = await db.execute("DELETE FROM sentinels WHERE id = ?", (sentinel_id,))
+        await db.commit()
+        return cur.rowcount > 0
 
 
 async def compare_and_set_next_fire(

@@ -482,3 +482,9 @@ _Avoid_: "abandoned round" (a partial round is an artifact, not a shrug); "incom
 **Probe**:
 The free CodeRabbit quota check - the PR comment `@coderabbitai reviews remaining?`, which answers with the calling identity's remaining reviews without starting one. The skill's first move before any manual review trigger: the user is asked with the real number attached. Quota is per developer identity with rolling adaptive refill - never framed as a shared repo-wide slot.
 _Avoid_: "rate-limit check" (the probe asks remaining, not limits); manual trigger (the probe never triggers a review)
+
+### Write journal (#1362)
+
+**Write journal**:
+The append-only witness ledger of tool file writes: one record per successful write_file / edit_file / create_file / move_file / delete_file (path, writing conversation, timestamp, post-write hash - hashes only, never content). Before a write lands, the path's newest entry is consulted; a DIFFERENT conversation's recent write (30-minute lookback) on a file with uncommitted changes yields one witness line inside the writer's own tool result. Nothing is ever refused, locked, or blocked - the journal witnesses, it does not ward (ADR-0017). Retention: 14 days, swept on boot. Honest limits: shell-made changes are NOT journaled, and the journal is local-only (a remote workspace's writes are not journaled in v1).
+_Avoid_: "lock/lease" (there are none - enforcement is #1357's standing question); content storage (bytes belong to #1340's tape, a different feature)
