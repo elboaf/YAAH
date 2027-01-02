@@ -637,6 +637,17 @@ async def get_db() -> aiosqlite.Connection:
         await db.execute(
             "ALTER TABLE conversations ADD COLUMN session_todos TEXT"
         )
+    if "memory_shelf" not in conv_cols:
+        # #1383: the memory shelf's per-conversation cached selection.
+        # JSON {selections:[{slug,reason}], refreshed_turns:N} - the
+        # selector's last answer for THIS conversation, read every turn
+        # by the prompt builder and refreshed at most once per 10 turns
+        # on a new user message. Written only by the agent loop; never
+        # exposed through the PATCH API. NULL = no selection cached yet
+        # (full-index render).
+        await db.execute(
+            "ALTER TABLE conversations ADD COLUMN memory_shelf TEXT"
+        )
     if "scheduled_todos" not in conv_cols:
         # #1394: a scheduled fire's checklist lives in its OWN column so it
         # can never displace the goal's checklist (#855). The verifier
@@ -1571,6 +1582,9 @@ async def update_conversation(conversation_id: int, *, touch_updated_at: bool = 
         "subagent_model",
         # #1342: the spend dial's per-run ceiling (None/absent = unset).
         "token_ceiling",
+        # #1383: the memory shelf's cached selection (written only by the
+        # agent loop; an empty string normalises to NULL below).
+        "memory_shelf",
     }
     updates = {
         k: normalize_workspace(v) if k == "workspace" else v
@@ -1597,6 +1611,10 @@ async def update_conversation(conversation_id: int, *, touch_updated_at: bool = 
     # #1394: same rule for the fire-scoped checklist column.
     if "scheduled_todos" in updates and not updates["scheduled_todos"].strip():
         updates["scheduled_todos"] = None
+    # #1383: same rule for the shelf cache - an empty selection is the
+    # same as no selection (the full-index fallback renders).
+    if "memory_shelf" in updates and not updates["memory_shelf"].strip():
+        updates["memory_shelf"] = None
     if not updates:
         return False
     if updates.get("model"):

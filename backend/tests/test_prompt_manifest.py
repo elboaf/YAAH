@@ -309,10 +309,18 @@ def test_skills_axis_flips_skills_index_section():
 
 
 def test_memory_axis_flips_memory_section():
+    """#1383: the memory block rides a TAIL user message
+    ("# Persistent memory (current shelf)"), not the system head -- the
+    head is shelf-free by design (prefix cache). The axis flips the
+    tail-carried block: present with memory on, absent with it off."""
     with_memory = pm.render_combo(f"{PFX}-local")
     without = pm.render_combo(f"{PFX}-local-nomemory")
-    with_names = [s["name"] for s in with_memory["sections"]]
-    without_names = [s["name"] for s in without["sections"]]
+    with_names = [
+        b["name"] for b in with_memory["tail_memory_blocks"]
+    ]
+    without_names = [
+        b["name"] for b in without["tail_memory_blocks"]
+    ]
     assert "persistent-memory" in with_names
     assert "persistent-memory" not in without_names
 
