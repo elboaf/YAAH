@@ -155,6 +155,11 @@ const ComposerInner = ({
 }) => {
   const [editor] = useLexicalComposerContext()
 
+  // The last value this effect actually synced (or confirmed equal): a
+  // deps re-run (the skills Set flips identity when the skills fetch
+  // resolves) must not wipe user text just because this renders
+  // scope still carries the lagged previous value.
+  const lastSyncedValueRef = useRef<string | null>(null)
   // Push `value` into the editor whenever the parent changes it (dictation,
   // draft restore, skill pick, programmatic clear). Parse `$name` tokens
   // matching known skills into SkillChipNodes. Wrap content in a paragraph.
@@ -194,7 +199,14 @@ const ComposerInner = ({
       })
       return dirty
     })
-    if (current === value && !hasUnchippedToken) return
+    if (current === value && !hasUnchippedToken) {
+      lastSyncedValueRef.current = value
+      return
+    }
+    // A re-run whose value is UNCHANGED carries no parent intent - the
+    // editor may hold fresher typed text the parent echo has not
+    // delivered into this render scope yet: never wipe it.
+    if (value === lastSyncedValueRef.current && !hasUnchippedToken) return
     syncingRef.current = true
     editor.update(() => {
       // Preserve the caret across the rebuild. `root.clear()` drops the
@@ -244,6 +256,7 @@ const ComposerInner = ({
       // are created with type 'element' at the sibling boundary.
       restoreCaret(paragraph, caretChar)
     })
+    lastSyncedValueRef.current = value
     syncingRef.current = false
   }, [value, editor, knownSkills, syncingRef])
 
