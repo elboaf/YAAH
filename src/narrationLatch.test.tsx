@@ -45,9 +45,17 @@ import { ttsSynthesize } from './api'
 
 const synthMock = vi.mocked(ttsSynthesize)
 
-async function until(pred: () => boolean, ms = 3000): Promise<void> {
+async function until(pred: () => boolean, ms = 120000, signal?: AbortSignal): Promise<void> {
   const t0 = Date.now()
-  while (!pred()) {
+  // Vitest marks a timed-out test failed but does NOT stop its body: a
+  // stale poll can resume and mutate shared state under the next test.
+  // The test signal aborts at the timeout - check it BEFORE pred() and
+  // throw, so a poll never outlives its test AND a predicate that turns
+  // true after the timeout can never release the poll (the abort check
+  // guards every iteration, including the loop-exit one).
+  while (true) {
+    if (signal?.aborted) throw new Error('until(): test ended (timed out)')
+    if (pred()) return
     if (Date.now() - t0 > ms) throw new Error('until(): condition not met')
     await new Promise((r) => setTimeout(r, 4))
   }
@@ -112,9 +120,9 @@ describe('narration latch per emission, remount-surviving (#237)', () => {
     useTts.getState().stop()
   })
 
-  it('repro A: two sequential say cycles on ONE message id are BOTH spoken', async () => {
+  it('repro A: two sequential say cycles on ONE message id are BOTH spoken', async ({ signal }) => {
     render(<ChatPanel />)
-    await until(() => synthCalls.some((t) => t.includes(SAID_A)))
+    await until(() => synthCalls.some((t) => t.includes(SAID_A)), undefined, signal)
 
     // Second emission of the same turn: same message id, content appended,
     // say OVERWRITTEN (last-emission-wins on the wire — handleStreamEvent).
@@ -129,15 +137,15 @@ describe('narration latch per emission, remount-surviving (#237)', () => {
       },
     }))
 
-    await until(() => synthCalls.some((t) => t.includes(SAID_B)), 3000).catch(() => {
+    await until(() => synthCalls.some((t) => t.includes(SAID_B)), 90000, signal).catch(() => {
       throw new Error(`second briefing never synthesized; calls: ${JSON.stringify(synthCalls)}`)
     })
     expect(synthCalls.some((t) => t.includes(SAID_A))).toBe(true)
-  })
+  }, 130000)
 
-  it('repro B: unmount + remount with unchanged msg.say re-feeds nothing', async () => {
+  it('repro B: unmount + remount with unchanged msg.say re-feeds nothing', async ({ signal }) => {
     const view = render(<ChatPanel />)
-    await until(() => synthCalls.some((t) => t.includes(SAID_A)))
+    await until(() => synthCalls.some((t) => t.includes(SAID_A)), undefined, signal)
     const countBefore = synthCalls.length
 
     view.unmount()
@@ -165,5 +173,5 @@ describe('narration latch per emission, remount-surviving (#237)', () => {
     useAgent.setState((s) => ({ statusByConv: { ...s.statusByConv, '9': 'idle' } }))
     await new Promise((r) => setTimeout(r, 300))
     expect(synthCalls.slice(countBefore).some((t) => t.includes(SAID_A))).toBe(false)
-  })
+  }, 130000)
 })

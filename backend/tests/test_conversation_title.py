@@ -57,6 +57,38 @@ def _setup_conversation(monkeypatch, title="New chat"):
     return updates
 
 
+def test_manual_title_flag_skips_generation_even_on_sentinel(monkeypatch):
+    """#1466 review: explicit ownership beats text inference. A stamped
+    manual_title survives auto-titling even when the manual name happens to
+    equal 'New chat' or the first message's slice (the sentinel case the
+    text guard used to replace)."""
+    fake_chat, calls = _chat_factory(["Should Not Appear"])
+
+    fake_chat_nonstream = fake_chat
+
+    monkeypatch.setattr(loop.model_client, "chat", fake_chat_nonstream)
+
+    async def fake_meta(cid):
+        return {"chat_type": "chat", "title": "New chat", "manual_title": 1}
+
+    async def fake_messages(cid):
+        return [{"role": "user", "content": "open a new gh issue in elboaf/YAH"}]
+
+    updates = []
+
+    async def fake_update(cid, title=None, **kw):
+        updates.append(title)
+
+    monkeypatch.setattr(loop, "get_conversation_meta", fake_meta)
+    monkeypatch.setattr(loop, "get_messages", fake_messages)
+    monkeypatch.setattr(loop, "update_conversation", fake_update)
+
+    title = asyncio.run(loop._generate_conversation_title(1, "x"))
+    assert title is None
+    assert updates == []
+    assert calls == []
+
+
 def test_title_prompt_quotes_first_message(monkeypatch):
     """The user message arrives fenced as quoted material, not a live turn."""
     fake_chat, calls = _chat_factory(["Open GH Issue in Repo"])

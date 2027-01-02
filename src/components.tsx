@@ -42,6 +42,11 @@ import {
   addAgent,
   updateAgent,
   updateAgentModelEffort,
+  addSentinel,
+  updateSentinel,
+  deleteSentinel,
+  type AgentSentinel,
+  type AgentSentinelBody,
   deleteAgent,
   runAgentNow,
   getAgentTape,
@@ -70,6 +75,7 @@ import {
   listLocalWorkspaces,
   addWorkspace,
   deleteWorkspace,
+  setWorkspaceLabel,
   discoverHosts,
   localInstanceInfo,
   listRemoteDeviceConversations,
@@ -5947,6 +5953,9 @@ export function ConversationList({
   // the workspace registry and POSTs /move, then this list refreshes.
   const [moveTarget, setMoveTarget] = useState<{ id: number; title: string; workspace: string | null } | null>(null)
   const [removeWsTarget, setRemoveWsTarget] = useState<WorkspaceRow | null>(null)
+  // #1472: inline workspace label editor — the workspace id being renamed, or null.
+  const [editingWsId, setEditingWsId] = useState<number | null>(null)
+  const [editingWsLabel, setEditingWsLabel] = useState('')
   const [menuOpenId, setMenuOpenId] = useState<number | null>(null)
   // #42: pointer-event drag reordering of workspace groups. HTML5 DnD never
   // fires its drop in WebView2 (two attempts on the original branch), so the
@@ -5960,7 +5969,16 @@ export function ConversationList({
 
   const refresh = useCallback(() => {
     listConversations().then((rows) => {
-      setConvs(rows)
+      // #1466 review (stale list response): a manual rename stamps
+      // manualTitleByConv; a list response that raced the rename keeps the
+      // user-set title instead of restoring the pre-rename row.
+      const manual = useAgent.getState().manualTitleByConv
+      const merged = Object.keys(manual).length
+        ? rows.map((r) =>
+            manual[String(r.id)] != null ? { ...r, title: manual[String(r.id)] } : r,
+          )
+        : rows
+      setConvs(merged)
       // Feed the send-target workspace cache (#460): a conversation drain
       // resolves the conversation's OWN workspace from these rows instead of
       // the active workspace at drain time.
@@ -6497,6 +6515,35 @@ export function ConversationList({
           ? undefined
           : () => setMoveTarget({ id: c.id, title: c.title, workspace: c.workspace ?? null })
       }
+      onRename={
+        isAgent
+          ? undefined
+          : (title) => {
+              // #1466: optimistic rename - the row shows the new name
+              // instantly (conv list + the live-title override, so a
+              // streaming chat's title events cannot clobber it), then the
+              // cosmetic PATCH persists it (the backend skips the
+              // updated_at bump for a title-only write, so the sidebar
+              // does not re-sort). A failed write rolls back via refresh().
+              setConvs((rows) =>
+                rows.map((r) => (r.id === c.id ? { ...r, title } : r)),
+              )
+              // #1466 review: setManualTitle (not setTitle) records the
+              // ownership so queued automatic title events cannot clobber
+              // the optimistic write; a failed write drops the ownership
+              // record (the rollback refresh then shows the true state).
+              useAgent.getState().setManualTitle(c.id, title)
+              updateConversation(c.id, { title }).catch(() => {
+                useAgent.setState((s) => {
+                  const next = { ...s.manualTitleByConv }
+                  delete next[String(c.id)]
+                  return { manualTitleByConv: next }
+                })
+                setNotice({ title: 'Rename failed', message: 'The chat kept its old name.' })
+                void refresh()
+              })
+            }
+      }
       onRunOnce={isAgent ? () => runAgentOnce(c) : undefined}
       onStopRun={isAgent ? () => stopAgentAndPause(c) : undefined}
       stopping={stoppingConvs.has(c.id)}
@@ -6589,14 +6636,53 @@ export function ConversationList({
                   toggleGroup(ws.path)
                 }}
               >
-                <span className="min-w-0 truncate">
-                  {ws.label}
-                  {ws.path !== null && !ws.exists && (
-                    <span className="ml-1 text-amber-500" title="Folder not found on disk">
-                      ⚠
-                    </span>
-                  )}
-                </span>
+                {editingWsId === ws.id ? (
+                  <input
+                    autoFocus
+                    className="min-w-0 flex-1 truncate rounded border border-zinc-600 bg-zinc-900 px-1 font-mono text-[11px] font-semibold uppercase tracking-wider text-zinc-100 outline-none focus:border-blue-500"
+                    value={editingWsLabel}
+                    maxLength={64}
+                    onChange={(e) => setEditingWsLabel(e.target.value)}
+                    onClick={(e) => e.stopPropagation()}
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onKeyDown={(e) => {
+                      // IME safety: Enter confirming a CJK composition must
+                      // never submit the label (same guard as the composer).
+                      if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                      if (e.key === 'Enter') {
+                        e.preventDefault()
+                        const trimmed = editingWsLabel.trim()
+                        if (trimmed && ws.id !== -1 && !ws.owner_id) {
+                          setWorkspaceLabel(ws.id, trimmed)
+                            .then(() => refresh())
+                            .catch((err) => setNotice({ title: 'Rename failed', message: String(err?.message ?? err) }))
+                        }
+                        setEditingWsId(null)
+                      } else if (e.key === 'Escape') {
+                        e.preventDefault()
+                        setEditingWsId(null)
+                      }
+                    }}
+                    onBlur={() => {
+                      const trimmed = editingWsLabel.trim()
+                      if (trimmed && ws.id !== -1 && !ws.owner_id) {
+                        setWorkspaceLabel(ws.id, trimmed)
+                          .then(() => refresh())
+                          .catch((err) => setNotice({ title: 'Rename failed', message: String(err?.message ?? err) }))
+                      }
+                      setEditingWsId(null)
+                    }}
+                  />
+                ) : (
+                  <span className="min-w-0 truncate">
+                    {ws.label}
+                    {ws.path !== null && !ws.exists && (
+                      <span className="ml-1 text-amber-500" title="Folder not found on disk">
+                        ⚠
+                      </span>
+                    )}
+                  </span>
+                )}
                 <span
                   className="ml-1.5 shrink-0 font-mono text-[10px] tracking-normal text-zinc-600"
                   title={`${items.length} conversation${items.length === 1 ? '' : 's'} in this workspace`}
@@ -6604,6 +6690,21 @@ export function ConversationList({
                   {items.length}
                 </span>
               </button>
+              {/* #1472: inline label editor — pencil on local, non-Default rows. */}
+              {ws.path !== null && !ws.owner_id && ws.id !== -1 && (
+                <button
+                  className="rounded px-1 text-[10px] text-zinc-600 opacity-0 hover:text-zinc-200 group-hover:opacity-100 focus:opacity-100"
+                  aria-label={`Rename workspace ${ws.label}`}
+                  title="Rename this workspace (display label only)"
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    setEditingWsId(ws.id)
+                    setEditingWsLabel(ws.label)
+                  }}
+                >
+                  <PencilIcon />
+                </button>
+              )}
               {/* Agents dialogue (issue #41): on-hover silhouette on each
                   workspace — lists the workspace's agents + new agent. */}
               <button
@@ -6860,6 +6961,7 @@ export function ConversationRow({
   onSys,
   onDelete,
   onMove,
+  onRename,
 }: {
   conv: { id: number; title: string; updated_at: string }
   active: boolean
@@ -6907,6 +7009,9 @@ export function ConversationRow({
   /** Offered for normal chats only: a scheduled agent's pinned chat is
    *  welded to the agent's workspace row, so it is not movable. */
   onMove?: () => void
+  /** #1466: offered for normal chats only - start the inline title edit (the
+   *  … menu's "Rename" item); the argument is the committed new name. */
+  onRename?: (title: string) => void
 }) {
   const liveTitle = useAgent((s) => s.titleByConv[String(conv.id)])
   // Issue #127: the open menu must close on any pointerdown outside it (the
@@ -6914,6 +7019,18 @@ export function ConversationRow({
   // level listener, added only while open, cleaned up on close/unmount.
   const menuRef = useRef<HTMLDivElement>(null)
   const toggleRef = useRef<HTMLButtonElement>(null)
+  // #1466: inline title edit (the deliberate inline pattern for the sidebar -
+  // every other sidebar edit goes through a dialog). The input is
+  // uncontrolled: editing starts from the displayed title, and only the
+  // committed value leaves (Enter/blur commit, Esc cancels).
+  // #1466 review: the title the row DISPLAYED when the edit STARTED, held in
+  // a ref so it never recomputes. The uncontrolled input seeds its
+  // defaultValue from this snapshot and commitRename's unchanged-check reads
+  // the same ref, so a live title update re-rendering the row mid-edit cannot
+  // turn an untouched blur into an unintended rename that restores the older
+  // title (a render-time snapshot would move under the edit).
+  const titleAtEditStartRef = useRef(stripProviderMarkup(liveTitle ?? conv.title) || 'New chat')
+  const [renaming, setRenaming] = useState(false)
   useEffect(() => {
     if (!menuOpen) return
     const onPointerDown = (e: PointerEvent) => {
@@ -6926,6 +7043,18 @@ export function ConversationRow({
     document.addEventListener('pointerdown', onPointerDown)
     return () => document.removeEventListener('pointerdown', onPointerDown)
   }, [menuOpen, setMenuOpen])
+
+  // #1466: commit the inline rename. Empty/unchanged input is a cancel (the
+  // old title stays - no silent empty string). The parent (Sidebar) owns the
+  // optimistic row update + the API write; this only ends the edit and
+  // forwards a real new name.
+  const commitRename = (raw: string) => {
+    const value = raw.trim()
+    setRenaming(false)
+    if (!value || value === titleAtEditStartRef.current) return
+    onRename?.(value)
+  }
+
   return (
     <div className="lg-row group relative flex items-center">
       <button
@@ -6992,6 +7121,35 @@ export function ConversationRow({
             <PersonIcon />
           </span>
         )}
+        {renaming ? (
+          // #1466: the title slot becomes an inline input. autoFocus + the
+          // row button's onClick stopPropagation keep the edit self-contained:
+          // clicks/keys inside the input never reach the row's open handler.
+          <input
+            autoFocus
+            defaultValue={titleAtEditStartRef.current}
+            maxLength={120}
+            aria-label="Rename conversation"
+            className="min-w-0 flex-1 rounded border border-zinc-600 bg-zinc-900 px-1 text-xs text-zinc-100 outline-none focus:border-zinc-500"
+            onClick={(e) => e.stopPropagation()}
+            onPointerDown={(e) => e.stopPropagation()}
+            onKeyDown={(e) => {
+              // #1466 review: an IME confirmation can arrive as Enter while
+              // composition is still active - committing then would eat the
+              // user's in-flight characters. isComposing Enter is ignored;
+              // the composition end follows with its own (non-Enter) events.
+              if (e.nativeEvent.isComposing) return
+              if (e.key === 'Enter') {
+                e.preventDefault()
+                commitRename((e.currentTarget as HTMLInputElement).value)
+              } else if (e.key === 'Escape') {
+                e.preventDefault()
+                setRenaming(false)
+              }
+            }}
+            onBlur={(e) => commitRename(e.currentTarget.value)}
+          />
+        ) : (
         <span
           className={`min-w-0 flex-1 truncate ${isAgent && agentEnabled === false ? 'italic text-zinc-500' : ''}`}
         >
@@ -7004,6 +7162,7 @@ export function ConversationRow({
             </span>
           )}
         </span>
+        )}
         <span
           className={`ml-1.5 shrink-0 font-mono text-[9px] ${active ? 'text-blue-200' : 'text-zinc-600'}`}
         >
@@ -7153,6 +7312,21 @@ export function ConversationRow({
                 }}
               >
                 Move to workspace…
+              </button>
+            )}
+            {onRename && (
+              <button
+                className="block w-full px-3 py-1.5 text-left text-xs text-zinc-300 hover:bg-zinc-700"
+                onClick={() => {
+                  setMenuOpen(false)
+                  // Snapshot the DISPLAYED title at edit start (the ref is
+                  // otherwise frozen from mount); this is the value the
+                  // unchanged-check compares against for the whole edit.
+                  titleAtEditStartRef.current = stripProviderMarkup(liveTitle ?? conv.title) || 'New chat'
+                  setRenaming(true)
+                }}
+              >
+                Rename
               </button>
             )}
             {onAgentSettings && (
@@ -7656,6 +7830,27 @@ function PersonIcon({ className = '' }: { className?: string }) {
   )
 }
 
+/** #1472: pencil glyph for the workspace rename affordance, drawn to match
+ *  PersonIcon's stroke weight. */
+function PencilIcon() {
+  return (
+    <svg
+      width="11"
+      height="11"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M11.5 1.5l3 3-9 9H2.5v-3l9-9z" />
+      <path d="M9.5 3.5l3 3" />
+    </svg>
+  )
+}
+
 /** Add-workspace glyph for the sidebar's New chat row: folder with a plus,
  * drawn to match PersonIcon's stroke weight. */
 function FolderPlusIcon() {
@@ -7777,6 +7972,319 @@ function InstructionRow({ agentId, ins }: { agentId: string; ins: AgentInstructi
 }
 
 /** Standing instructions block: shown for a saved agent. */
+// #1359: the sentinel section of the agent editor - a list of zero-token
+// watch scripts. The trust pin is the save itself: the owner types and
+// approves the exact script text in the form (the issue's approval ruling);
+// editing the script requires a re-save, which re-arms a paused sentinel
+// and resets its error count.
+function SentinelsEditor({ agent }: { agent: ScheduledAgent }) {
+  const refreshAgents = useAgent((s) => s.refreshAgents)
+  const [rows, setRows] = useState<AgentSentinel[]>(agent?.sentinels ?? [])
+  // #1359 review: a store refresh (the scheduler pausing a sentinel
+  // mid-edit, another window's CRUD) updates the agent prop - keep the
+  // displayed rows in step WITHOUT touching the separate edit draft.
+  useEffect(() => {
+    if (agent?.sentinels) setRows(agent.sentinels)
+  }, [agent?.sentinels])
+  const [draft, setDraft] = useState<AgentSentinelBody | null>(null)
+  const [editId, setEditId] = useState<string | null>(null)
+  const [err, setErr] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  const emptyDraft = (): AgentSentinelBody => ({
+    name: '',
+    schedule_type: 'interval',
+    schedule_spec: { minutes: 60 },
+    script: '',
+    timeout_seconds: 60,
+    state: 'armed',
+    dampening: false,
+  })
+
+  const saveDraft = async () => {
+    if (!draft) return
+    if (!draft.name.trim() || !draft.script.trim()) {
+      setErr('name and script are required')
+      return
+    }
+    setBusy(true)
+    setErr(null)
+    try {
+      if (editId) {
+        await updateSentinel(agent.id, editId, draft)
+      } else {
+        await addSentinel(agent.id, draft)
+      }
+      setDraft(null)
+      setEditId(null)
+      await refreshAgents()
+      const fresh = await listAgents()
+      const mine = fresh.agents.find((a) => a.id === agent.id)
+      setRows(mine?.sentinels ?? [])
+    } catch (e) {
+      setErr(String((e as { message?: string }).message ?? e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const startEdit = (s: AgentSentinel) => {
+    setEditId(s.id)
+    setDraft({
+      name: s.name,
+      schedule_type: s.schedule_type,
+      schedule_spec: s.schedule_spec,
+      script: s.script,
+      timeout_seconds: s.timeout_seconds,
+      state: s.state === 'paused' ? 'paused' : 'armed',
+      dampening: s.dampening,
+    })
+    setErr(null)
+  }
+
+  const remove = async (s: AgentSentinel) => {
+    setBusy(true)
+    try {
+      await deleteSentinel(agent.id, s.id)
+      await refreshAgents()
+      const fresh = await listAgents()
+      const mine = fresh.agents.find((a) => a.id === agent.id)
+      setRows(mine?.sentinels ?? [])
+    } catch (e) {
+      setErr(String((e as { message?: string }).message ?? e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const togglePause = async (s: AgentSentinel) => {
+    setBusy(true)
+    try {
+      await updateSentinel(agent.id, s.id, {
+        name: s.name,
+        schedule_type: s.schedule_type,
+        schedule_spec: s.schedule_spec,
+        script: s.script,
+        timeout_seconds: s.timeout_seconds,
+        state: s.state === 'paused' ? 'armed' : 'paused',
+        dampening: s.dampening,
+      })
+      await refreshAgents()
+      const fresh = await listAgents()
+      const mine = fresh.agents.find((a) => a.id === agent.id)
+      setRows(mine?.sentinels ?? [])
+    } catch (e) {
+      setErr(String((e as { message?: string }).message ?? e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="space-y-1.5">
+      <div className="flex items-center justify-between">
+        <span className="text-[10px] uppercase tracking-wider text-zinc-500">Sentinels</span>
+        {draft === null && (
+          <button
+            className="rounded px-1.5 py-0.5 text-[10px] text-zinc-300 hover:bg-zinc-800"
+            onClick={() => { setDraft(emptyDraft()); setEditId(null); setErr(null) }}
+          >
+            + Add
+          </button>
+        )}
+      </div>
+      {rows.length === 0 && draft === null && (
+        <p className="text-[10px] text-zinc-600">
+          No sentinels - add one to wake this agent only on a signal.
+        </p>
+      )}
+      {rows.map((s) => (
+        <div key={s.id} className="rounded bg-zinc-900/60 p-2">
+          <div className="flex items-center gap-2">
+            <span
+              className={`font-mono text-[10px] uppercase ${
+                s.state === 'paused' ? 'text-zinc-500'
+                  : s.last_state === 'signal' ? 'text-amber-400'
+                  : s.last_state === 'error' ? 'text-red-400'
+                  : 'text-emerald-400'
+              }`}
+            >
+              {s.state === 'paused' ? 'paused' : s.last_state || 'armed'}
+            </span>
+            <span className="truncate font-mono text-xs text-zinc-200">{s.name}</span>
+            <span className="flex-1 truncate font-mono text-[10px] text-zinc-600">
+              {s.schedule_text}
+              {s.next_fire_at && s.state === 'armed' ? ` · next ${relTime(s.next_fire_at)}` : ''}
+              {s.last_run_at ? ` · last ran ${relTime(s.last_run_at)}` : ''}
+              {s.error_count > 0 ? ` · ${s.error_count} error${s.error_count === 1 ? '' : 's'}` : ''}
+              {s.suppressed_count > 0 ? ` · ${s.suppressed_count} suppressed` : ''}
+            </span>
+            <button
+              className="rounded px-1.5 py-0.5 text-[10px] text-zinc-400 hover:bg-zinc-800 disabled:opacity-50"
+              disabled={busy}
+              onClick={() => void togglePause(s)}
+              title={s.state === 'paused' ? 'Re-arm this sentinel' : 'Pause this sentinel'}
+            >
+              {s.state === 'paused' ? 'resume' : 'pause'}
+            </button>
+            <button
+              className="rounded px-1.5 py-0.5 text-[10px] text-zinc-400 hover:bg-zinc-800 disabled:opacity-50"
+              disabled={busy}
+              onClick={() => startEdit(s)}
+            >
+              edit
+            </button>
+            <button
+              className="rounded px-1.5 py-0.5 text-[10px] text-red-400 hover:bg-zinc-800 disabled:opacity-50"
+              disabled={busy}
+              onClick={() => void remove(s)}
+            >
+              delete
+            </button>
+          </div>
+          {s.state === 'paused' && s.error_count >= 3 && (
+            <p className="mt-1 text-[10px] text-amber-400">
+              paused after 3 errors - fix the script and re-arm
+            </p>
+          )}
+        </div>
+      ))}
+      {draft !== null && (
+        <div className="space-y-1.5 rounded bg-zinc-900/60 p-2">
+          <div className="flex gap-2">
+            <label className="min-w-0 flex-1">
+              <span className="mb-0.5 block text-[10px] uppercase tracking-wider text-zinc-500">Name</span>
+              <input
+                className={`w-full ${agentInputCls}`}
+                value={draft.name}
+                onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+              />
+            </label>
+            <label className="w-24 shrink-0">
+              <span className="mb-0.5 block text-[10px] uppercase tracking-wider text-zinc-500">Timeout (s)</span>
+              <input
+                className={`w-full ${agentInputCls}`}
+                inputMode="numeric"
+                value={String(draft.timeout_seconds)}
+                onChange={(e) => setDraft({ ...draft, timeout_seconds: parseInt(e.target.value, 10) || 60 })}
+              />
+            </label>
+          </div>
+          <div className="flex gap-2">
+            <label className="w-32 shrink-0">
+              <span className="mb-0.5 block text-[10px] uppercase tracking-wider text-zinc-500">Schedule</span>
+              <select
+                className={`w-full ${agentInputCls}`}
+                value={draft.schedule_type}
+                onChange={(e) => {
+                  const t = e.target.value as AgentScheduleType
+                  setDraft({
+                    ...draft,
+                    schedule_type: t,
+                    schedule_spec: t === 'interval' ? { minutes: 60 } : t === 'daily' ? { time: '09:00' } : { weekday: 0, time: '09:00' },
+                  })
+                }}
+              >
+                <option value="interval">interval</option>
+                <option value="daily">daily</option>
+                <option value="weekly">weekly</option>
+              </select>
+            </label>
+            {draft.schedule_type === 'interval' ? (
+              <label className="w-28 shrink-0">
+                <span className="mb-0.5 block text-[10px] uppercase tracking-wider text-zinc-500">Minutes</span>
+                <input
+                  className={`w-full ${agentInputCls}`}
+                  inputMode="numeric"
+                  value={String(draft.schedule_spec.minutes ?? 60)}
+                  onChange={(e) => setDraft({
+                    ...draft,
+                    schedule_spec: { ...draft.schedule_spec, minutes: parseInt(e.target.value, 10) || 60 },
+                  })}
+                />
+              </label>
+            ) : (
+              <>
+                <label className="w-28 shrink-0">
+                  <span className="mb-0.5 block text-[10px] uppercase tracking-wider text-zinc-500">Time</span>
+                  <input
+                    className={`w-full ${agentInputCls}`}
+                    value={String(draft.schedule_spec.time ?? '09:00')}
+                    onChange={(e) => setDraft({
+                      ...draft,
+                      schedule_spec: { ...draft.schedule_spec, time: e.target.value },
+                    })}
+                  />
+                </label>
+                {draft.schedule_type === 'weekly' && (
+                  <label className="w-28 shrink-0">
+                    <span className="mb-0.5 block text-[10px] uppercase tracking-wider text-zinc-500">Weekday</span>
+                    <select
+                      className={`w-full ${agentInputCls}`}
+                      value={String(draft.schedule_spec.weekday ?? 0)}
+                      onChange={(e) => setDraft({
+                        ...draft,
+                        schedule_spec: { ...draft.schedule_spec, weekday: parseInt(e.target.value, 10) || 0 },
+                      })}
+                    >
+                      <option value={0}>Monday</option>
+                      <option value={1}>Tuesday</option>
+                      <option value={2}>Wednesday</option>
+                      <option value={3}>Thursday</option>
+                      <option value={4}>Friday</option>
+                      <option value={5}>Saturday</option>
+                      <option value={6}>Sunday</option>
+                    </select>
+                  </label>
+                )}
+              </>
+            )}
+            <label className="flex items-center gap-1.5 self-end pb-1 text-[11px] text-zinc-400">
+              <input
+                type="checkbox"
+                checked={draft.dampening}
+                onChange={(e) => setDraft({ ...draft, dampening: e.target.checked })}
+              />
+              Dampening
+            </label>
+          </div>
+          <label className="block">
+            <span className="mb-0.5 block text-[10px] uppercase tracking-wider text-zinc-500">Script</span>
+            <textarea
+              className={`w-full ${agentInputCls} font-mono`}
+              rows={4}
+              value={draft.script}
+              onChange={(e) => setDraft({ ...draft, script: e.target.value })}
+            />
+          </label>
+          <p className="text-[10px] text-zinc-600">
+            Runs at the schedule; exit zero is silence (no model call). A non-zero exit wakes the
+            agent with the output. Saving is the approval - the script runs verbatim.
+          </p>
+          {/* (the request-error line moved below the draft block: delete
+              and pause/resume failures run with draft === null) */}
+          <div className="flex justify-end gap-2">
+            <button
+              className="rounded px-2 py-0.5 text-[10px] text-zinc-400 hover:bg-zinc-800"
+              onClick={() => { setDraft(null); setEditId(null) }}
+            >
+              Cancel
+            </button>
+            <button
+              className="rounded bg-blue-600 px-2 py-0.5 text-[10px] text-white hover:bg-blue-500 disabled:opacity-50"
+              disabled={busy}
+              onClick={() => void saveDraft()}
+            >
+              {editId ? 'Save sentinel' : 'Add sentinel'}
+            </button>
+          </div>
+        </div>
+      )}
+      {err && <p className="text-xs text-red-400">{err}</p>}
+    </div>
+  )
+}
+
 function InstructionsEditor({ agent }: { agent: ScheduledAgent }) {
   const [draft, setDraft] = useState('')
   const refreshAgents = useAgent((s) => s.refreshAgents)
@@ -8153,6 +8661,7 @@ export function AgentForm({
           Enabled
         </label>
       </div>
+      {agent && <SentinelsEditor agent={agent} />}
       {agent && <InstructionsEditor agent={agent} />}
       {err && <p className="text-xs text-red-400">{err}</p>}
       <div className="flex justify-end gap-2   pt-2.5">
@@ -8330,6 +8839,7 @@ export function AgentsDialog({
                           gone. #1264: the effort pick rides the label;
                           empty effort shows nothing extra (inherits). */}
                       {a.schedule_text} · <span title={a.model || 'default (inherit active model)'}>{rowModelLabel(a)}</span>
+                      {(a.sentinels?.length ?? 0) > 0 ? ` · ${a.sentinels.length} watching` : ''}
                       {a.effort ? ` · ${a.effort === 'off' ? 'Off' : a.effort.charAt(0).toUpperCase() + a.effort.slice(1)}` : ''}
                       {a.next_fire_at && a.enabled ? ` · next ${relTime(a.next_fire_at)}` : ''}
                     </span>
@@ -8938,7 +9448,11 @@ export function RunHubMirror() {
         return
       }
       if (ev.type === 'title') {
-        if (ev.title) st.setTitle(conversationId, ev.title)
+        // #1466 review: a manually renamed conversation rejects queued
+        // automatic title events - the ownership map wins over the live one.
+        if (ev.title && !st.manualTitleByConv[String(conversationId)]) {
+          st.setTitle(conversationId, ev.title)
+        }
         return
       }
       // #1182 review round 11: every live frame that feeds the run
@@ -13283,7 +13797,10 @@ export function Composer({
       if (!pendingQueueAutosendRef.current[bufKey]) setQueueEcho(bufKey, [])
     } else if (ev.type === 'title') {
       const convId = Number(bufKey)
-      if (ev.title && Number.isInteger(convId) && convId > 0) {
+      // #1466 review: same ownership rejection as the mirrored-run handler
+      // above - an automatic title event never replaces a manual rename.
+      if (ev.title && Number.isInteger(convId) && convId > 0
+          && !useAgent.getState().manualTitleByConv[String(convId)]) {
         useAgent.getState().setTitle(convId, ev.title)
       }
     } else if (ev.type === 'user_injected') {

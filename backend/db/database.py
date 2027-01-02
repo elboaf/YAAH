@@ -336,6 +336,34 @@ CREATE TABLE IF NOT EXISTS handoff_briefs (
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- #1359: the sentinel - a zero-token watch script row. The tick runs
+-- ONLY the script; a non-zero exit wakes the target agent through the
+-- existing fire path with the truncated output as the fire payload.
+CREATE TABLE IF NOT EXISTS sentinels (
+    id TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    schedule_type TEXT NOT NULL DEFAULT 'interval',
+    schedule_spec TEXT NOT NULL DEFAULT '{}',
+    script TEXT NOT NULL DEFAULT '',
+    timeout_seconds INTEGER NOT NULL DEFAULT 60,
+    target_conversation_id INTEGER REFERENCES conversations(id) ON DELETE CASCADE,
+    state TEXT NOT NULL DEFAULT 'armed' CHECK (state IN ('armed', 'paused')),
+    dampening INTEGER NOT NULL DEFAULT 0,
+    last_payload_hash TEXT NOT NULL DEFAULT '',
+    suppressed_count INTEGER NOT NULL DEFAULT 0,
+    last_run_at TEXT,
+    last_state TEXT NOT NULL DEFAULT '',      -- 'silent' | 'signal' | 'error'
+    last_output TEXT NOT NULL DEFAULT '',     -- truncated; last tick's stdout
+    error_count INTEGER NOT NULL DEFAULT 0,
+    next_fire_at TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_sentinels_agent
+    ON sentinels(agent_id);
+
 -- #1362: the write journal - an append-only witness ledger of tool
 -- file writes (write_file / edit_file / create_file / move_file /
 -- delete_file). Hashes only, never content; no conversation FK on
@@ -573,6 +601,15 @@ async def get_db() -> aiosqlite.Connection:
         # chat (issue #41). Existing rows are normal chats by default.
         await db.execute(
             "ALTER TABLE conversations ADD COLUMN chat_type TEXT NOT NULL DEFAULT 'chat'"
+        )
+    if "manual_title" not in conv_cols:
+        # #1466 review: explicit manual-title ownership. 1 = the title was
+        # user-set (sidebar rename or the agent-name sync); the auto-title
+        # path never overwrites it. 0 = text-inferred ownership only (the
+        # legacy guard). NULL and 0 behave the same; the column is NOT NULL
+        # DEFAULT 0 so every row is well-defined.
+        await db.execute(
+            "ALTER TABLE conversations ADD COLUMN manual_title INTEGER NOT NULL DEFAULT 0"
         )
     if "model" not in conv_cols or "effort" not in conv_cols:
         # #51/#76: per-chat model + reasoning effort, mirroring the agents
@@ -1312,6 +1349,35 @@ async def delete_workspace(workspace_id: int) -> dict:
         return {"relocated": relocated}
 
 
+async def set_workspace_label(workspace_id: int, label: str | None) -> dict:
+    """Set a workspace's custom display label (#1472).
+
+    An empty or None label resets to the path's basename (re-derives it).
+    Local workspaces only: raises ValueError for the Default row (NULL path).
+    Raises KeyError for an unknown id.
+    """
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT id, path, label FROM workspaces WHERE id = ?", (workspace_id,)
+        )
+        row = await cur.fetchone()
+        if row is None:
+            raise KeyError(workspace_id)
+        ws = dict(row)
+        if ws["path"] is None:
+            raise ValueError("the Default workspace cannot be renamed")
+        if label is None or not label.strip():
+            new_label = basename(ws["path"])
+        else:
+            new_label = label.strip()
+        await db.execute(
+            "UPDATE workspaces SET label = ? WHERE id = ?",
+            (new_label, workspace_id),
+        )
+        await db.commit()
+        return {"id": workspace_id, "label": new_label}
+
+
 
 # ---- Conversation CRUD ----
 
@@ -1366,7 +1432,7 @@ async def create_conversation(
 # read (get_conversation) - do not widen this list again.
 _CONVERSATION_LIST_COLUMNS = (
     "id, title, workspace, created_at, updated_at, chat_type, model, effort,"
-    " subagent_model, session_goal, session_todos"
+    " subagent_model, session_goal, session_todos, manual_title"
 )
 
 
@@ -1399,7 +1465,7 @@ async def get_conversation(conversation_id: int) -> dict | None:
 # - do not widen this list again.
 _CONVERSATION_META_COLUMNS = (
     "id, title, workspace, created_at, updated_at, chat_type, model, effort,"
-    " subagent_model, session_goal, session_todos, context_tokens,"
+    " subagent_model, session_goal, session_todos, manual_title, context_tokens,"
     " context_model, cost_spent, completion_tokens_total,"
     " last_settled_state, last_settled_status, last_settled_gen,"
     " last_settled_boundary, tokens_spent, token_ceiling, tokens_estimated,"
@@ -1646,7 +1712,13 @@ async def assert_no_active_remote_edit_lease(db, conversation_id: int) -> None:
         )
 
 
-async def update_conversation(conversation_id: int, *, touch_updated_at: bool = True, **fields):
+async def update_conversation(
+    conversation_id: int,
+    *,
+    touch_updated_at: bool = True,
+    manual_title: bool = False,
+    **fields,
+):
     """Update allowed conversation fields (title, workspace,
     system_prompt_override, model, effort, subagent_model). #132: a bare
     model write is qualified with the active provider â€” '' stays ''
@@ -1657,6 +1729,10 @@ async def update_conversation(conversation_id: int, *, touch_updated_at: bool = 
     touch_updated_at: whether to bump updated_at (default True). Pass
     False when the write is cosmetic (title, skill tail, freeze) and
     should not re-sort the sidebar list.
+
+    manual_title (#1466 review): True stamps the row's manual-title
+    ownership flag (a user-set name the auto-title path never overwrites);
+    False (default) clears it on any title write.
     """
     allowed = {
         "title",
@@ -1713,6 +1789,13 @@ async def update_conversation(conversation_id: int, *, touch_updated_at: bool = 
     # same as no selection (the full-index fallback renders).
     if "memory_shelf" in updates and not updates["memory_shelf"].strip():
         updates["memory_shelf"] = None
+    # #1466 review (manual-title ownership): every title write stamps the
+    # ownership flag. The sidebar's cosmetic PATCH and the agent-name sync
+    # pass manual_title=True (a user-set name); any other title write (the
+    # auto-title path, fixtures) clears it - a mechanical title must never
+    # keep manual ownership alive.
+    if "title" in updates:
+        updates["manual_title"] = 1 if manual_title else 0
     if not updates:
         return False
     if updates.get("model"):
@@ -1731,20 +1814,32 @@ async def update_conversation(conversation_id: int, *, touch_updated_at: bool = 
         )
     sets = ", ".join(f"{k} = ?" for k in updates)
 
+    # #1466 review (title race): a title-only write from the auto-title
+    # path (manual_title=False) is conditional on the ownership flag -
+    # check AND write in one BEGIN IMMEDIATE transaction (the #1378
+    # round-4 pattern). A manual rename that landed while the model call
+    # was in flight stamps manual_title=1 and the write below skips the
+    # row instead of overwriting the user's name.
+    conditional_title = "title" in updates and not manual_title
+
     async def _write():
         async with open_db() as db:
             await db.execute("BEGIN IMMEDIATE")
             await assert_no_active_remote_edit_lease(db, conversation_id)
+            where = "WHERE id = ?"
+            params = list(updates.values()) + [conversation_id]
+            if conditional_title:
+                where += " AND COALESCE(manual_title, 0) = 0"
             if touch_updated_at:
                 await db.execute(
                     f"UPDATE conversations SET {sets},"
-                    " updated_at = datetime('now') WHERE id = ?",
-                    (*updates.values(), conversation_id),
+                    f" updated_at = datetime('now') {where}",
+                    params,
                 )
             else:
                 await db.execute(
-                    f"UPDATE conversations SET {sets} WHERE id = ?",
-                    (*updates.values(), conversation_id),
+                    f"UPDATE conversations SET {sets} {where}",
+                    params,
                 )
             await db.commit()
         return True
@@ -3273,6 +3368,112 @@ async def list_agents_for_conversation(conversation_id: int) -> list[str]:
             (conversation_id,),
         )
         return [row["id"] for row in await cur.fetchall()]
+
+
+
+SENTINEL_FIELDS = (
+    "agent_id", "name", "schedule_type", "schedule_spec", "script",
+    "timeout_seconds", "target_conversation_id", "state", "dampening",
+    "last_payload_hash", "suppressed_count", "last_run_at", "last_state",
+    "last_output", "error_count", "next_fire_at",
+)
+
+
+async def list_sentinels(agent_id: str) -> list[dict]:
+    """All sentinel rows of one agent (#1359), oldest first."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT * FROM sentinels WHERE agent_id = ? ORDER BY created_at", (agent_id,)
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+
+async def list_sentinels_all() -> list[dict]:
+    """Every sentinel row (#1359), oldest first - the boot roll-forward's read."""
+    async with open_db() as db:
+        cur = await db.execute("SELECT * FROM sentinels ORDER BY created_at")
+        return [dict(r) for r in await cur.fetchall()]
+
+
+async def get_sentinel(sentinel_id: str) -> dict | None:
+    async with open_db() as db:
+        cur = await db.execute("SELECT * FROM sentinels WHERE id = ?", (sentinel_id,))
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+
+async def create_sentinel(fields: dict) -> dict:
+    """Insert one sentinel row; returns it as a dict. `id` is required."""
+    allowed = {"id", *SENTINEL_FIELDS}
+    cols = [k for k in fields if k in allowed]
+    sets = ", ".join(cols)
+    marks = ", ".join("?" for _ in cols)
+    async with open_db() as db:
+        await db.execute(
+            f"INSERT INTO sentinels ({sets}) VALUES ({marks})",
+            tuple(fields[k] for k in cols),
+        )
+        await db.commit()
+        cur = await db.execute("SELECT * FROM sentinels WHERE id = ?", (fields["id"],))
+        row = await cur.fetchone()
+        return dict(row)
+
+
+async def update_sentinel(sentinel_id: str, fields: dict) -> dict | None:
+    """Merge-update allowed sentinel columns; bumps updated_at."""
+    fields = {k: v for k, v in fields.items() if k in SENTINEL_FIELDS}
+    if not fields:
+        return await get_sentinel(sentinel_id)
+    sets = ", ".join(f"{k} = ?" for k in fields)
+    async with open_db() as db:
+        await db.execute(
+            f"UPDATE sentinels SET {sets}, updated_at = datetime('now') WHERE id = ?",
+            (*fields.values(), sentinel_id),
+        )
+        await db.commit()
+        cur = await db.execute("SELECT * FROM sentinels WHERE id = ?", (sentinel_id,))
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+
+async def update_sentinel_cas(
+    sentinel_id: str, expected: dict, fields: dict
+) -> dict | None:
+    """#1359 review: merge-update a sentinel ONLY while the watched columns
+    still hold `expected` values (a compare-and-set on the row's revision).
+
+    Two callers: the tick's slot advance (expected next_fire_at == the slot
+    the tick read, so a concurrent schedule edit's fresh slot is never
+    overwritten) and the verdict write (expected script == the script that
+    ran, so a run finishing after an edit cannot stamp verdict fields onto
+    the new definition). Returns the fresh row when the write landed, None
+    when it did not."""
+    fields = {k: v for k, v in fields.items() if k in SENTINEL_FIELDS}
+    if not fields:
+        return await get_sentinel(sentinel_id)
+    sets = ", ".join(f"{k} = ?" for k in fields)
+    wheres = " AND ".join(f"{k} IS ?" for k in expected)
+    async with open_db() as db:
+        cur = await db.execute(
+            f"UPDATE sentinels SET {sets}, updated_at = datetime('now')"
+            f" WHERE id = ? AND {wheres}",
+            (*fields.values(), sentinel_id, *expected.values()),
+        )
+        if cur.rowcount == 0:
+            return None
+        await db.commit()
+        cur = await db.execute(
+            "SELECT * FROM sentinels WHERE id = ?", (sentinel_id,)
+        )
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+
+async def delete_sentinel(sentinel_id: str) -> bool:
+    async with open_db() as db:
+        cur = await db.execute("DELETE FROM sentinels WHERE id = ?", (sentinel_id,))
+        await db.commit()
+        return cur.rowcount > 0
 
 
 async def compare_and_set_next_fire(
