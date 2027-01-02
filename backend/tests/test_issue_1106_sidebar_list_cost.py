@@ -48,7 +48,7 @@ async def test_list_conversations_narrow_columns():
     expected = {
         "id", "title", "workspace", "created_at", "updated_at",
         "chat_type", "model", "effort", "subagent_model",
-        "session_goal", "session_todos",
+        "session_goal", "session_todos", "manual_title",
     }
     for row in rows:
         assert set(row.keys()) == expected

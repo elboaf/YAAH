@@ -581,6 +581,15 @@ async def get_db() -> aiosqlite.Connection:
         await db.execute(
             "ALTER TABLE conversations ADD COLUMN chat_type TEXT NOT NULL DEFAULT 'chat'"
         )
+    if "manual_title" not in conv_cols:
+        # #1466 review: explicit manual-title ownership. 1 = the title was
+        # user-set (sidebar rename or the agent-name sync); the auto-title
+        # path never overwrites it. 0 = text-inferred ownership only (the
+        # legacy guard). NULL and 0 behave the same; the column is NOT NULL
+        # DEFAULT 0 so every row is well-defined.
+        await db.execute(
+            "ALTER TABLE conversations ADD COLUMN manual_title INTEGER NOT NULL DEFAULT 0"
+        )
     if "model" not in conv_cols or "effort" not in conv_cols:
         # #51/#76: per-chat model + reasoning effort, mirroring the agents
         # columns. NOT NULL DEFAULT '' = follow the global default â€” the
@@ -1402,7 +1411,7 @@ async def create_conversation(
 # read (get_conversation) - do not widen this list again.
 _CONVERSATION_LIST_COLUMNS = (
     "id, title, workspace, created_at, updated_at, chat_type, model, effort,"
-    " subagent_model, session_goal, session_todos"
+    " subagent_model, session_goal, session_todos, manual_title"
 )
 
 
@@ -1435,7 +1444,7 @@ async def get_conversation(conversation_id: int) -> dict | None:
 # - do not widen this list again.
 _CONVERSATION_META_COLUMNS = (
     "id, title, workspace, created_at, updated_at, chat_type, model, effort,"
-    " subagent_model, session_goal, session_todos, context_tokens,"
+    " subagent_model, session_goal, session_todos, manual_title, context_tokens,"
     " context_model, cost_spent, completion_tokens_total,"
     " last_settled_state, last_settled_status, last_settled_gen,"
     " last_settled_boundary, tokens_spent, token_ceiling, tokens_estimated"
@@ -1607,7 +1616,13 @@ async def assert_no_active_remote_edit_lease(db, conversation_id: int) -> None:
         )
 
 
-async def update_conversation(conversation_id: int, *, touch_updated_at: bool = True, **fields):
+async def update_conversation(
+    conversation_id: int,
+    *,
+    touch_updated_at: bool = True,
+    manual_title: bool = False,
+    **fields,
+):
     """Update allowed conversation fields (title, workspace,
     system_prompt_override, model, effort, subagent_model). #132: a bare
     model write is qualified with the active provider â€” '' stays ''
@@ -1618,6 +1633,10 @@ async def update_conversation(conversation_id: int, *, touch_updated_at: bool = 
     touch_updated_at: whether to bump updated_at (default True). Pass
     False when the write is cosmetic (title, skill tail, freeze) and
     should not re-sort the sidebar list.
+
+    manual_title (#1466 review): True stamps the row's manual-title
+    ownership flag (a user-set name the auto-title path never overwrites);
+    False (default) clears it on any title write.
     """
     allowed = {
         "title",
@@ -1672,6 +1691,13 @@ async def update_conversation(conversation_id: int, *, touch_updated_at: bool = 
     # same as no selection (the full-index fallback renders).
     if "memory_shelf" in updates and not updates["memory_shelf"].strip():
         updates["memory_shelf"] = None
+    # #1466 review (manual-title ownership): every title write stamps the
+    # ownership flag. The sidebar's cosmetic PATCH and the agent-name sync
+    # pass manual_title=True (a user-set name); any other title write (the
+    # auto-title path, fixtures) clears it - a mechanical title must never
+    # keep manual ownership alive.
+    if "title" in updates:
+        updates["manual_title"] = 1 if manual_title else 0
     if not updates:
         return False
     if updates.get("model"):
@@ -1690,20 +1716,32 @@ async def update_conversation(conversation_id: int, *, touch_updated_at: bool = 
         )
     sets = ", ".join(f"{k} = ?" for k in updates)
 
+    # #1466 review (title race): a title-only write from the auto-title
+    # path (manual_title=False) is conditional on the ownership flag -
+    # check AND write in one BEGIN IMMEDIATE transaction (the #1378
+    # round-4 pattern). A manual rename that landed while the model call
+    # was in flight stamps manual_title=1 and the write below skips the
+    # row instead of overwriting the user's name.
+    conditional_title = "title" in updates and not manual_title
+
     async def _write():
         async with open_db() as db:
             await db.execute("BEGIN IMMEDIATE")
             await assert_no_active_remote_edit_lease(db, conversation_id)
+            where = "WHERE id = ?"
+            params = list(updates.values()) + [conversation_id]
+            if conditional_title:
+                where += " AND COALESCE(manual_title, 0) = 0"
             if touch_updated_at:
                 await db.execute(
                     f"UPDATE conversations SET {sets},"
-                    " updated_at = datetime('now') WHERE id = ?",
-                    (*updates.values(), conversation_id),
+                    f" updated_at = datetime('now') {where}",
+                    params,
                 )
             else:
                 await db.execute(
-                    f"UPDATE conversations SET {sets} WHERE id = ?",
-                    (*updates.values(), conversation_id),
+                    f"UPDATE conversations SET {sets} {where}",
+                    params,
                 )
             await db.commit()
         return True

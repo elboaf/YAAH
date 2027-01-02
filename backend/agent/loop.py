@@ -539,7 +539,14 @@ async def _generate_conversation_title(
     first_user_text = _strip_provider_markup(first_user_text)
     # An empty sanitized current means the stored title is entirely provider
     # markup (issue #255) — not a manual rename, so the model title may
-    # replace it.
+    # replace it. #1466 review: explicit ownership first — a stamped
+    # manual_title (any text, including "New chat" or the first-message
+    # slice) is never touched; the text-inferred guard below only covers
+    # rows written before the ownership column existed. The write itself
+    # is ALSO conditional under the lock (update_conversation's
+    # manual_title guard), so a rename landing mid-model-call survives.
+    if (conv or {}).get("manual_title"):
+        return None
     if (
         current
         and current != "New chat"

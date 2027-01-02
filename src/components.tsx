@@ -5934,7 +5934,16 @@ export function ConversationList({
 
   const refresh = useCallback(() => {
     listConversations().then((rows) => {
-      setConvs(rows)
+      // #1466 review (stale list response): a manual rename stamps
+      // manualTitleByConv; a list response that raced the rename keeps the
+      // user-set title instead of restoring the pre-rename row.
+      const manual = useAgent.getState().manualTitleByConv
+      const merged = Object.keys(manual).length
+        ? rows.map((r) =>
+            manual[String(r.id)] != null ? { ...r, title: manual[String(r.id)] } : r,
+          )
+        : rows
+      setConvs(merged)
       // Feed the send-target workspace cache (#460): a conversation drain
       // resolves the conversation's OWN workspace from these rows instead of
       // the active workspace at drain time.
@@ -6471,6 +6480,35 @@ export function ConversationList({
           ? undefined
           : () => setMoveTarget({ id: c.id, title: c.title, workspace: c.workspace ?? null })
       }
+      onRename={
+        isAgent
+          ? undefined
+          : (title) => {
+              // #1466: optimistic rename - the row shows the new name
+              // instantly (conv list + the live-title override, so a
+              // streaming chat's title events cannot clobber it), then the
+              // cosmetic PATCH persists it (the backend skips the
+              // updated_at bump for a title-only write, so the sidebar
+              // does not re-sort). A failed write rolls back via refresh().
+              setConvs((rows) =>
+                rows.map((r) => (r.id === c.id ? { ...r, title } : r)),
+              )
+              // #1466 review: setManualTitle (not setTitle) records the
+              // ownership so queued automatic title events cannot clobber
+              // the optimistic write; a failed write drops the ownership
+              // record (the rollback refresh then shows the true state).
+              useAgent.getState().setManualTitle(c.id, title)
+              updateConversation(c.id, { title }).catch(() => {
+                useAgent.setState((s) => {
+                  const next = { ...s.manualTitleByConv }
+                  delete next[String(c.id)]
+                  return { manualTitleByConv: next }
+                })
+                setNotice({ title: 'Rename failed', message: 'The chat kept its old name.' })
+                void refresh()
+              })
+            }
+      }
       onRunOnce={isAgent ? () => runAgentOnce(c) : undefined}
       onStopRun={isAgent ? () => stopAgentAndPause(c) : undefined}
       stopping={stoppingConvs.has(c.id)}
@@ -6888,6 +6926,7 @@ export function ConversationRow({
   onSys,
   onDelete,
   onMove,
+  onRename,
 }: {
   conv: { id: number; title: string; updated_at: string }
   active: boolean
@@ -6935,6 +6974,9 @@ export function ConversationRow({
   /** Offered for normal chats only: a scheduled agent's pinned chat is
    *  welded to the agent's workspace row, so it is not movable. */
   onMove?: () => void
+  /** #1466: offered for normal chats only - start the inline title edit (the
+   *  … menu's "Rename" item); the argument is the committed new name. */
+  onRename?: (title: string) => void
 }) {
   const liveTitle = useAgent((s) => s.titleByConv[String(conv.id)])
   // Issue #127: the open menu must close on any pointerdown outside it (the
@@ -6942,6 +6984,18 @@ export function ConversationRow({
   // level listener, added only while open, cleaned up on close/unmount.
   const menuRef = useRef<HTMLDivElement>(null)
   const toggleRef = useRef<HTMLButtonElement>(null)
+  // #1466: inline title edit (the deliberate inline pattern for the sidebar -
+  // every other sidebar edit goes through a dialog). The input is
+  // uncontrolled: editing starts from the displayed title, and only the
+  // committed value leaves (Enter/blur commit, Esc cancels).
+  // #1466 review: the title the row DISPLAYED when the edit STARTED, held in
+  // a ref so it never recomputes. The uncontrolled input seeds its
+  // defaultValue from this snapshot and commitRename's unchanged-check reads
+  // the same ref, so a live title update re-rendering the row mid-edit cannot
+  // turn an untouched blur into an unintended rename that restores the older
+  // title (a render-time snapshot would move under the edit).
+  const titleAtEditStartRef = useRef(stripProviderMarkup(liveTitle ?? conv.title) || 'New chat')
+  const [renaming, setRenaming] = useState(false)
   useEffect(() => {
     if (!menuOpen) return
     const onPointerDown = (e: PointerEvent) => {
@@ -6954,6 +7008,18 @@ export function ConversationRow({
     document.addEventListener('pointerdown', onPointerDown)
     return () => document.removeEventListener('pointerdown', onPointerDown)
   }, [menuOpen, setMenuOpen])
+
+  // #1466: commit the inline rename. Empty/unchanged input is a cancel (the
+  // old title stays - no silent empty string). The parent (Sidebar) owns the
+  // optimistic row update + the API write; this only ends the edit and
+  // forwards a real new name.
+  const commitRename = (raw: string) => {
+    const value = raw.trim()
+    setRenaming(false)
+    if (!value || value === titleAtEditStartRef.current) return
+    onRename?.(value)
+  }
+
   return (
     <div className="lg-row group relative flex items-center">
       <button
@@ -7020,6 +7086,35 @@ export function ConversationRow({
             <PersonIcon />
           </span>
         )}
+        {renaming ? (
+          // #1466: the title slot becomes an inline input. autoFocus + the
+          // row button's onClick stopPropagation keep the edit self-contained:
+          // clicks/keys inside the input never reach the row's open handler.
+          <input
+            autoFocus
+            defaultValue={titleAtEditStartRef.current}
+            maxLength={120}
+            aria-label="Rename conversation"
+            className="min-w-0 flex-1 rounded border border-zinc-600 bg-zinc-900 px-1 text-xs text-zinc-100 outline-none focus:border-zinc-500"
+            onClick={(e) => e.stopPropagation()}
+            onPointerDown={(e) => e.stopPropagation()}
+            onKeyDown={(e) => {
+              // #1466 review: an IME confirmation can arrive as Enter while
+              // composition is still active - committing then would eat the
+              // user's in-flight characters. isComposing Enter is ignored;
+              // the composition end follows with its own (non-Enter) events.
+              if (e.nativeEvent.isComposing) return
+              if (e.key === 'Enter') {
+                e.preventDefault()
+                commitRename((e.currentTarget as HTMLInputElement).value)
+              } else if (e.key === 'Escape') {
+                e.preventDefault()
+                setRenaming(false)
+              }
+            }}
+            onBlur={(e) => commitRename(e.currentTarget.value)}
+          />
+        ) : (
         <span
           className={`min-w-0 flex-1 truncate ${isAgent && agentEnabled === false ? 'italic text-zinc-500' : ''}`}
         >
@@ -7032,6 +7127,7 @@ export function ConversationRow({
             </span>
           )}
         </span>
+        )}
         <span
           className={`ml-1.5 shrink-0 font-mono text-[9px] ${active ? 'text-blue-200' : 'text-zinc-600'}`}
         >
@@ -7181,6 +7277,21 @@ export function ConversationRow({
                 }}
               >
                 Move to workspace…
+              </button>
+            )}
+            {onRename && (
+              <button
+                className="block w-full px-3 py-1.5 text-left text-xs text-zinc-300 hover:bg-zinc-700"
+                onClick={() => {
+                  setMenuOpen(false)
+                  // Snapshot the DISPLAYED title at edit start (the ref is
+                  // otherwise frozen from mount); this is the value the
+                  // unchanged-check compares against for the whole edit.
+                  titleAtEditStartRef.current = stripProviderMarkup(liveTitle ?? conv.title) || 'New chat'
+                  setRenaming(true)
+                }}
+              >
+                Rename
               </button>
             )}
             {onAgentSettings && (
@@ -9302,7 +9413,11 @@ export function RunHubMirror() {
         return
       }
       if (ev.type === 'title') {
-        if (ev.title) st.setTitle(conversationId, ev.title)
+        // #1466 review: a manually renamed conversation rejects queued
+        // automatic title events - the ownership map wins over the live one.
+        if (ev.title && !st.manualTitleByConv[String(conversationId)]) {
+          st.setTitle(conversationId, ev.title)
+        }
         return
       }
       // #1182 review round 11: every live frame that feeds the run
@@ -13647,7 +13762,10 @@ export function Composer({
       if (!pendingQueueAutosendRef.current[bufKey]) setQueueEcho(bufKey, [])
     } else if (ev.type === 'title') {
       const convId = Number(bufKey)
-      if (ev.title && Number.isInteger(convId) && convId > 0) {
+      // #1466 review: same ownership rejection as the mirrored-run handler
+      // above - an automatic title event never replaces a manual rename.
+      if (ev.title && Number.isInteger(convId) && convId > 0
+          && !useAgent.getState().manualTitleByConv[String(convId)]) {
         useAgent.getState().setTitle(convId, ev.title)
       }
     } else if (ev.type === 'user_injected') {

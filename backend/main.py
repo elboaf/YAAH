@@ -1447,8 +1447,17 @@ async def api_update_conversation(conversation_id: int, body: ConversationUpdate
         val = getattr(body, name)
         if val is not None:
             fields[name] = val
+    # #1466: a title write is cosmetic - it must not bump updated_at and
+    # re-sort the sidebar. A cosmetic-only PATCH (just a title) passes
+    # touch_updated_at=False; anything else keeps the old touch behavior.
+    # #1466 review: the PATCH is the user-set rename path - stamp the
+    # manual-title ownership flag so the auto-title generator never
+    # overwrites it (any other title write clears the flag).
+    touch = not (fields and set(fields) == {"title"})
     try:
-        ok = await update_conversation(conversation_id, **fields)
+        ok = await update_conversation(
+            conversation_id, touch_updated_at=touch, manual_title="title" in fields, **fields
+        )
     except RemoteProtocolError as error:
         raise _remote_protocol_error(error)
     return {"ok": ok}
@@ -3571,7 +3580,11 @@ async def api_agents_update(agent_id: str, request: Request):
     record = await db_update_agent(agent_id, fields)
     if record["name"] != existing["name"] and existing.get("conversation_id"):
         # Keep the pinned chat's title in sync with the agent name.
-        await update_conversation(existing["conversation_id"], title=record["name"])
+        # #1466 review: the agent name is user-set too - stamp ownership so
+        # the sync'd title survives any later auto-title pass.
+        await update_conversation(
+            existing["conversation_id"], title=record["name"], manual_title=True
+        )
     # #1378 review (race round): settlement raced this PATCH -- the row's
     # epoch moved between the entry read and this write. Settlement's roll
     # may have landed BEFORE the write above (the stale write would then
