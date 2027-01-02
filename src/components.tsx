@@ -6601,15 +6601,17 @@ export function ConversationList({
         // expanded rendering.
         const liveRows = isExpanded ? [] : [...wsAgents, ...chats].filter((c) => isLive(String(c.id), c.id))
         return (
-          <div key={ws.path ?? 'default'} className="mb-3">
-            {/* Workspace section: bold header, hairline top rule, chat count,
-                remove menu. The name IS the toggle: click expands the group
+          <div key={ws.path ?? 'default'} className={`mb-2.5 rounded-lg border p-1 ${
+              isActiveWs ? 'border-[#3a3a3a]' : 'border-[#2e2e2e]'
+            } bg-[#202020]`}>
+            {/* Workspace section (#1474 V3 "Well"): the group wrapper is a
+                contained well card; the header row carries no hover plate
+                (the card is the plate). The name IS the toggle: click expands the group
                 and starts a new chat there; click again collapses. The active
                 workspace (the open conversation's workspace) carries the
                 state marker — it survives collapse so a hidden active chat
                 stays findable. */}
-            <div className="  pt-2 first:border-t-0 first:pt-0">
-            <div className="group flex items-center gap-0.5 rounded px-1 py-1 hover:bg-zinc-800/60">
+            <div className="group flex items-center gap-0.5 rounded px-1.5 pt-1 pb-1.5">
               <button
                 ref={(el) => {
                   if (el && ws.id !== -1 && !ws.owner_id) wsHeaderRefs.current.set(ws.id, el)
@@ -6618,8 +6620,8 @@ export function ConversationList({
                 onPointerDown={(e) => {
                   if (ws.id !== -1 && !ws.owner_id) beginWorkspaceDrag(e, ws.id)
                 }}
-                className={`min-w-0 flex-1 truncate text-left font-mono text-[11px] font-semibold uppercase tracking-wider ${
-                  isActiveWs ? 'text-zinc-100' : 'text-zinc-400'
+                className={`min-w-0 flex-1 truncate text-left font-mono text-[10px] font-semibold uppercase tracking-[0.1em] ${
+                  isActiveWs ? 'text-zinc-200' : 'text-zinc-400'
                 } hover:text-zinc-200 ${isDragging ? 'opacity-60' : ''} ${
                   isDropTarget ? 'ring-1 ring-blue-500' : ''
                 } ${ws.id !== -1 && !ws.owner_id ? 'cursor-grab active:cursor-grabbing' : ''}`}
@@ -6684,7 +6686,7 @@ export function ConversationList({
                   </span>
                 )}
                 <span
-                  className="ml-1.5 shrink-0 font-mono text-[10px] tracking-normal text-zinc-600"
+                  className="ml-1.5 shrink-0 font-mono text-[9px] max-lg:text-[12px] tracking-normal text-zinc-500"
                   title={`${items.length} conversation${items.length === 1 ? '' : 's'} in this workspace`}
                 >
                   {items.length}
@@ -6760,7 +6762,6 @@ export function ConversationList({
               // chats under the header, exactly as they render expanded.
               liveRows.map((c) => renderRow(c, c.chat_type === 'agent'))
             ) : null}
-            </div>
           </div>
         )
       })}
