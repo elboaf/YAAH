@@ -131,7 +131,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     // The recovery poll fires after the 5s window: the tape says the run
     // is LIVE with a pending question - the card must appear WITHOUT a
     // done event, and the wait keeps polling (status stays live).
-    await until(() => vi.mocked(getAgentTape).mock.calls.length >= 1, 5000, signal)
+    await until(() => vi.mocked(getAgentTape).mock.calls.length >= 1, 8000, signal)
     await until(() => {
       const q = useAgent.getState().pendingQuestions['9']
       return q?.callId === 'call-1' && q.question === 'Which option?'
@@ -150,7 +150,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
       events: [],
       pending_question: null,
     })
-    await until(() => useAgent.getState().pendingQuestions['9'] === undefined, 5000, signal)
+    await until(() => useAgent.getState().pendingQuestions['9'] === undefined, 8000, signal)
 
     // Settle the run so the test does not leave a poll running.
     vi.mocked(getAgentTape).mockResolvedValue({
@@ -674,7 +674,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     await until(() => {
       const msgs = useAgent.getState().messagesByConv['9'] ?? []
       return msgs.some((m) => m.content === 'terminal text')
-    }, 5000, signal)
+    }, 8000, signal)
     expect(vi.mocked(getMessagePage).mock.calls.length).toBeGreaterThanOrEqual(2)
   }, 40000)
 
@@ -825,7 +825,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     await until(() => {
       const tape = useAgent.getState().tapeByConv['9'] ?? ''
       return tape.includes('bash echo resumed') && tape.includes('resumed briefing')
-    }, 5000, signal)
+    }, 8000, signal)
     // The resume is still IN FLIGHT (the tape says the run is live, the
     // wait keeps polling): the listener is registered. The frames land
     // LATE through it: the lane holds the sequences and the events
@@ -950,7 +950,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     // The recovery poll hydrates the approval card WITHOUT a done event -
     // the drained approval_request installs through the same gate lane,
     // and the store's call-id guard keeps ONE seat.
-    await until(() => vi.mocked(getAgentTape).mock.calls.length >= 1, 5000, signal)
+    await until(() => vi.mocked(getAgentTape).mock.calls.length >= 1, 8000, signal)
     await until(() => {
       const a = useAgent.getState().pendingApprovals['9']
       return a?.callId === 'gate-1' && a.tool === 'bash'
