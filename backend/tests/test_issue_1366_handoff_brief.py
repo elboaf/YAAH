@@ -752,12 +752,14 @@ async def test_pressure_arm_incremental_rows_cross_threshold(monkeypatch,
     # The write must be a MID-RUN event: before the big row lands, the
     # trigger line cannot be crossed (snapshot 10k < 71,544), so any
     # write recorded before this point would prove nothing about the
-    # incremental-row path. An empty list here is what makes the
-    # final `assert written` evidence of the next boundary's read.
+    # incremental-row path. The spy records the step at which each write
+    # fires so the final assertions can prove the write landed at the
+    # NEXT boundary (step 1), never at the stamp's own boundary (step 0).
     real_write = tools.write_handoff_brief
 
     async def spy(workspace, goal, sections, conversation_id=None):
-        written.append(dict(sections))
+        written.append((dict(sections), loop.handoff_current_step(
+            conversation_id or conv.id)))
         return await real_write(
             workspace, goal, sections, conversation_id=conversation_id)
 
@@ -778,6 +780,13 @@ async def test_pressure_arm_incremental_rows_cross_threshold(monkeypatch,
         f = json.loads(line)
         frames.append(f)
         if not added and f.get("type") == "tool_result":
+            # Order proof part 1: the trigger line cannot be crossed
+            # before the big row lands (snapshot 10k < 71,544), so
+            # nothing may have been written at this point.
+            assert not written, (
+                "the pressure arm fired BEFORE the big row landed - "
+                "the isolation the test exists for is broken"
+            )
             added = True
             await add_message(conv, "user", "x" * 240_000)
     assert frames[-1]["type"] == "done", frames[-3:]
@@ -793,6 +802,15 @@ async def test_pressure_arm_incremental_rows_cross_threshold(monkeypatch,
     assert written, (
         "the pressure arm never fired on incremental rows - the "
         "calculated boundary (snapshot + added rows) was not read"
+    )
+    # Order proof part 2: the write fired at the NEXT boundary - step
+    # 1, the first step top after the big row landed. Step 0 (the
+    # stamp's own boundary) could not have crossed the line (10k <
+    # 71,544), so a write stamped at step 0 would prove nothing.
+    _write_steps = [step for _s, step in written]
+    assert 1 in _write_steps, (
+        f"the pressure write fired at step {_write_steps}, not at the "
+        "next boundary (step 1) after the incremental row landed"
     )
 
 
