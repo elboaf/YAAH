@@ -594,12 +594,43 @@ async def test_sentinel_api_rejects_bad_inputs():
         r = client.post(f"/api/agents/{agent['id']}/sentinels", json=bad)
         assert r.status_code == 422
 
-def _set_completion_clock(monkeypatch, entry: datetime, jump: timedelta):
-    """Clock-controlled completion time (the owed demand's shape): the
-    scheduler's seam answers entry + jump - simulating a script that ran
-    for `jump`."""
-    completion = entry + jump
-    monkeypatch.setattr(sched, "_now_fn", lambda: completion)
+class _FakeClock:
+    """A controllable clock: `step` advances it. The scheduler's entry
+    stamp and completion seam both read through it, so a test can pin
+    the moment the tick entered AND the moment the script completed."""
+
+    def __init__(self, start: datetime):
+        self.t = start
+
+    def now(self) -> datetime:
+        return self.t
+
+    def step(self, delta: timedelta) -> None:
+        self.t += delta
+
+
+class _ClockDatetime(datetime):
+    """datetime subclass whose now() reads the fake clock - parsing,
+    arithmetic, and formatting stay real; only the clock reads move."""
+
+    @classmethod
+    def now(cls, tz=None):
+        return cls._clock.now()
+
+    _clock = None  # set by _set_clock via subclass factory
+
+
+def _set_clock(monkeypatch, entry: datetime, jump: timedelta):
+    """Clock-control the scheduler end to end (the owed demand's shape):
+    the entry stamp is captured at `entry`, the clock steps INSIDE the
+    script (to entry + jump), and completion reads entry + jump. The OLD
+    entry-stamped slot calculation returns an already-overdue slot under
+    this clock, so the regression tests fail if it regresses."""
+    clock = _FakeClock(entry)
+    FakeDateTime = type('FakeDateTime', (_ClockDatetime,), {'_clock': clock})
+    monkeypatch.setattr(sched, "_now_fn", clock.now)
+    monkeypatch.setattr(sched, "datetime", FakeDateTime)
+    return clock
 
 
 @pytest.mark.asyncio
@@ -611,13 +642,16 @@ async def test_long_run_slot_advances_from_completion(monkeypatch):
     # Truncated to whole seconds: the slot write stores seconds, so an    # untruncated entry would shave sub-second crumbs off the margin.    entry = (datetime.now() - timedelta(minutes=10)).replace(microsecond=0)
 
     async def slow_script(scoped):
-        # The run takes 6 minutes under a 5-minute interval: from the
-        # entry stamp (10 min ago) the slot would land already overdue.
+        # The run takes 6 minutes under a 5-minute interval. The clock
+        # steps INSIDE the run: the entry stamp was captured at `entry`,
+        # so the OLD entry-stamped calculation would land the slot 1
+        # minute in the PAST - these assertions fail on that shape.
+        clock.step(timedelta(minutes=6))
         return {"exit_code": 0, "output": "quiet", "timed_out": False,
                 "truncated": False}
 
+    clock = _set_clock(monkeypatch, entry, timedelta(minutes=6))
     monkeypatch.setattr(sched, "_run_sentinel_script", slow_script)
-    _set_completion_clock(monkeypatch, entry, timedelta(minutes=6))
     await sched._run_one_sentinel(agent, sent)
     row = await get_sentinel(sent["id"])
     slot = datetime.fromisoformat(row["next_fire_at"])
@@ -641,11 +675,15 @@ async def test_a_run_longer_than_its_interval_runs_the_script_once(monkeypatch):
 
     async def slow_script(scoped):
         invocations.append(1)
+        # The clock steps INSIDE the run: the entry stamp is pinned, the
+        # completion lands 6 minutes later. An entry-stamped slot would
+        # be already overdue and the next tick would re-run the script.
+        clock.step(timedelta(minutes=6))
         return {"exit_code": 0, "output": "quiet", "timed_out": False,
                 "truncated": False}
 
+    clock = _set_clock(monkeypatch, entry, timedelta(minutes=6))
     monkeypatch.setattr(sched, "_run_sentinel_script", slow_script)
-    _set_completion_clock(monkeypatch, entry, timedelta(minutes=6))
     if True:
         # Tick 1 dispatches the 6-minute run (silent -> no wake). The run
         # completes with the clock jumped to entry + 6 min.
