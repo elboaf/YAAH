@@ -43,6 +43,7 @@ const base = {
   last_status: '',
   running: false,
   instructions: [],
+  sentinels: [],
   chat_title: '',
 } as ScheduledAgent
 

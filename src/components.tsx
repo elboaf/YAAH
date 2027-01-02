@@ -42,6 +42,11 @@ import {
   addAgent,
   updateAgent,
   updateAgentModelEffort,
+  addSentinel,
+  updateSentinel,
+  deleteSentinel,
+  type AgentSentinel,
+  type AgentSentinelBody,
   deleteAgent,
   runAgentNow,
   getAgentTape,
@@ -7742,6 +7747,319 @@ function InstructionRow({ agentId, ins }: { agentId: string; ins: AgentInstructi
 }
 
 /** Standing instructions block: shown for a saved agent. */
+// #1359: the sentinel section of the agent editor - a list of zero-token
+// watch scripts. The trust pin is the save itself: the owner types and
+// approves the exact script text in the form (the issue's approval ruling);
+// editing the script requires a re-save, which re-arms a paused sentinel
+// and resets its error count.
+function SentinelsEditor({ agent }: { agent: ScheduledAgent }) {
+  const refreshAgents = useAgent((s) => s.refreshAgents)
+  const [rows, setRows] = useState<AgentSentinel[]>(agent?.sentinels ?? [])
+  // #1359 review: a store refresh (the scheduler pausing a sentinel
+  // mid-edit, another window's CRUD) updates the agent prop - keep the
+  // displayed rows in step WITHOUT touching the separate edit draft.
+  useEffect(() => {
+    if (agent?.sentinels) setRows(agent.sentinels)
+  }, [agent?.sentinels])
+  const [draft, setDraft] = useState<AgentSentinelBody | null>(null)
+  const [editId, setEditId] = useState<string | null>(null)
+  const [err, setErr] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  const emptyDraft = (): AgentSentinelBody => ({
+    name: '',
+    schedule_type: 'interval',
+    schedule_spec: { minutes: 60 },
+    script: '',
+    timeout_seconds: 60,
+    state: 'armed',
+    dampening: false,
+  })
+
+  const saveDraft = async () => {
+    if (!draft) return
+    if (!draft.name.trim() || !draft.script.trim()) {
+      setErr('name and script are required')
+      return
+    }
+    setBusy(true)
+    setErr(null)
+    try {
+      if (editId) {
+        await updateSentinel(agent.id, editId, draft)
+      } else {
+        await addSentinel(agent.id, draft)
+      }
+      setDraft(null)
+      setEditId(null)
+      await refreshAgents()
+      const fresh = await listAgents()
+      const mine = fresh.agents.find((a) => a.id === agent.id)
+      setRows(mine?.sentinels ?? [])
+    } catch (e) {
+      setErr(String((e as { message?: string }).message ?? e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const startEdit = (s: AgentSentinel) => {
+    setEditId(s.id)
+    setDraft({
+      name: s.name,
+      schedule_type: s.schedule_type,
+      schedule_spec: s.schedule_spec,
+      script: s.script,
+      timeout_seconds: s.timeout_seconds,
+      state: s.state === 'paused' ? 'paused' : 'armed',
+      dampening: s.dampening,
+    })
+    setErr(null)
+  }
+
+  const remove = async (s: AgentSentinel) => {
+    setBusy(true)
+    try {
+      await deleteSentinel(agent.id, s.id)
+      await refreshAgents()
+      const fresh = await listAgents()
+      const mine = fresh.agents.find((a) => a.id === agent.id)
+      setRows(mine?.sentinels ?? [])
+    } catch (e) {
+      setErr(String((e as { message?: string }).message ?? e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const togglePause = async (s: AgentSentinel) => {
+    setBusy(true)
+    try {
+      await updateSentinel(agent.id, s.id, {
+        name: s.name,
+        schedule_type: s.schedule_type,
+        schedule_spec: s.schedule_spec,
+        script: s.script,
+        timeout_seconds: s.timeout_seconds,
+        state: s.state === 'paused' ? 'armed' : 'paused',
+        dampening: s.dampening,
+      })
+      await refreshAgents()
+      const fresh = await listAgents()
+      const mine = fresh.agents.find((a) => a.id === agent.id)
+      setRows(mine?.sentinels ?? [])
+    } catch (e) {
+      setErr(String((e as { message?: string }).message ?? e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="space-y-1.5">
+      <div className="flex items-center justify-between">
+        <span className="text-[10px] uppercase tracking-wider text-zinc-500">Sentinels</span>
+        {draft === null && (
+          <button
+            className="rounded px-1.5 py-0.5 text-[10px] text-zinc-300 hover:bg-zinc-800"
+            onClick={() => { setDraft(emptyDraft()); setEditId(null); setErr(null) }}
+          >
+            + Add
+          </button>
+        )}
+      </div>
+      {rows.length === 0 && draft === null && (
+        <p className="text-[10px] text-zinc-600">
+          No sentinels - add one to wake this agent only on a signal.
+        </p>
+      )}
+      {rows.map((s) => (
+        <div key={s.id} className="rounded bg-zinc-900/60 p-2">
+          <div className="flex items-center gap-2">
+            <span
+              className={`font-mono text-[10px] uppercase ${
+                s.state === 'paused' ? 'text-zinc-500'
+                  : s.last_state === 'signal' ? 'text-amber-400'
+                  : s.last_state === 'error' ? 'text-red-400'
+                  : 'text-emerald-400'
+              }`}
+            >
+              {s.state === 'paused' ? 'paused' : s.last_state || 'armed'}
+            </span>
+            <span className="truncate font-mono text-xs text-zinc-200">{s.name}</span>
+            <span className="flex-1 truncate font-mono text-[10px] text-zinc-600">
+              {s.schedule_text}
+              {s.next_fire_at && s.state === 'armed' ? ` · next ${relTime(s.next_fire_at)}` : ''}
+              {s.last_run_at ? ` · last ran ${relTime(s.last_run_at)}` : ''}
+              {s.error_count > 0 ? ` · ${s.error_count} error${s.error_count === 1 ? '' : 's'}` : ''}
+              {s.suppressed_count > 0 ? ` · ${s.suppressed_count} suppressed` : ''}
+            </span>
+            <button
+              className="rounded px-1.5 py-0.5 text-[10px] text-zinc-400 hover:bg-zinc-800 disabled:opacity-50"
+              disabled={busy}
+              onClick={() => void togglePause(s)}
+              title={s.state === 'paused' ? 'Re-arm this sentinel' : 'Pause this sentinel'}
+            >
+              {s.state === 'paused' ? 'resume' : 'pause'}
+            </button>
+            <button
+              className="rounded px-1.5 py-0.5 text-[10px] text-zinc-400 hover:bg-zinc-800 disabled:opacity-50"
+              disabled={busy}
+              onClick={() => startEdit(s)}
+            >
+              edit
+            </button>
+            <button
+              className="rounded px-1.5 py-0.5 text-[10px] text-red-400 hover:bg-zinc-800 disabled:opacity-50"
+              disabled={busy}
+              onClick={() => void remove(s)}
+            >
+              delete
+            </button>
+          </div>
+          {s.state === 'paused' && s.error_count >= 3 && (
+            <p className="mt-1 text-[10px] text-amber-400">
+              paused after 3 errors - fix the script and re-arm
+            </p>
+          )}
+        </div>
+      ))}
+      {draft !== null && (
+        <div className="space-y-1.5 rounded bg-zinc-900/60 p-2">
+          <div className="flex gap-2">
+            <label className="min-w-0 flex-1">
+              <span className="mb-0.5 block text-[10px] uppercase tracking-wider text-zinc-500">Name</span>
+              <input
+                className={`w-full ${agentInputCls}`}
+                value={draft.name}
+                onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+              />
+            </label>
+            <label className="w-24 shrink-0">
+              <span className="mb-0.5 block text-[10px] uppercase tracking-wider text-zinc-500">Timeout (s)</span>
+              <input
+                className={`w-full ${agentInputCls}`}
+                inputMode="numeric"
+                value={String(draft.timeout_seconds)}
+                onChange={(e) => setDraft({ ...draft, timeout_seconds: parseInt(e.target.value, 10) || 60 })}
+              />
+            </label>
+          </div>
+          <div className="flex gap-2">
+            <label className="w-32 shrink-0">
+              <span className="mb-0.5 block text-[10px] uppercase tracking-wider text-zinc-500">Schedule</span>
+              <select
+                className={`w-full ${agentInputCls}`}
+                value={draft.schedule_type}
+                onChange={(e) => {
+                  const t = e.target.value as AgentScheduleType
+                  setDraft({
+                    ...draft,
+                    schedule_type: t,
+                    schedule_spec: t === 'interval' ? { minutes: 60 } : t === 'daily' ? { time: '09:00' } : { weekday: 0, time: '09:00' },
+                  })
+                }}
+              >
+                <option value="interval">interval</option>
+                <option value="daily">daily</option>
+                <option value="weekly">weekly</option>
+              </select>
+            </label>
+            {draft.schedule_type === 'interval' ? (
+              <label className="w-28 shrink-0">
+                <span className="mb-0.5 block text-[10px] uppercase tracking-wider text-zinc-500">Minutes</span>
+                <input
+                  className={`w-full ${agentInputCls}`}
+                  inputMode="numeric"
+                  value={String(draft.schedule_spec.minutes ?? 60)}
+                  onChange={(e) => setDraft({
+                    ...draft,
+                    schedule_spec: { ...draft.schedule_spec, minutes: parseInt(e.target.value, 10) || 60 },
+                  })}
+                />
+              </label>
+            ) : (
+              <>
+                <label className="w-28 shrink-0">
+                  <span className="mb-0.5 block text-[10px] uppercase tracking-wider text-zinc-500">Time</span>
+                  <input
+                    className={`w-full ${agentInputCls}`}
+                    value={String(draft.schedule_spec.time ?? '09:00')}
+                    onChange={(e) => setDraft({
+                      ...draft,
+                      schedule_spec: { ...draft.schedule_spec, time: e.target.value },
+                    })}
+                  />
+                </label>
+                {draft.schedule_type === 'weekly' && (
+                  <label className="w-28 shrink-0">
+                    <span className="mb-0.5 block text-[10px] uppercase tracking-wider text-zinc-500">Weekday</span>
+                    <select
+                      className={`w-full ${agentInputCls}`}
+                      value={String(draft.schedule_spec.weekday ?? 0)}
+                      onChange={(e) => setDraft({
+                        ...draft,
+                        schedule_spec: { ...draft.schedule_spec, weekday: parseInt(e.target.value, 10) || 0 },
+                      })}
+                    >
+                      <option value={0}>Monday</option>
+                      <option value={1}>Tuesday</option>
+                      <option value={2}>Wednesday</option>
+                      <option value={3}>Thursday</option>
+                      <option value={4}>Friday</option>
+                      <option value={5}>Saturday</option>
+                      <option value={6}>Sunday</option>
+                    </select>
+                  </label>
+                )}
+              </>
+            )}
+            <label className="flex items-center gap-1.5 self-end pb-1 text-[11px] text-zinc-400">
+              <input
+                type="checkbox"
+                checked={draft.dampening}
+                onChange={(e) => setDraft({ ...draft, dampening: e.target.checked })}
+              />
+              Dampening
+            </label>
+          </div>
+          <label className="block">
+            <span className="mb-0.5 block text-[10px] uppercase tracking-wider text-zinc-500">Script</span>
+            <textarea
+              className={`w-full ${agentInputCls} font-mono`}
+              rows={4}
+              value={draft.script}
+              onChange={(e) => setDraft({ ...draft, script: e.target.value })}
+            />
+          </label>
+          <p className="text-[10px] text-zinc-600">
+            Runs at the schedule; exit zero is silence (no model call). A non-zero exit wakes the
+            agent with the output. Saving is the approval - the script runs verbatim.
+          </p>
+          {/* (the request-error line moved below the draft block: delete
+              and pause/resume failures run with draft === null) */}
+          <div className="flex justify-end gap-2">
+            <button
+              className="rounded px-2 py-0.5 text-[10px] text-zinc-400 hover:bg-zinc-800"
+              onClick={() => { setDraft(null); setEditId(null) }}
+            >
+              Cancel
+            </button>
+            <button
+              className="rounded bg-blue-600 px-2 py-0.5 text-[10px] text-white hover:bg-blue-500 disabled:opacity-50"
+              disabled={busy}
+              onClick={() => void saveDraft()}
+            >
+              {editId ? 'Save sentinel' : 'Add sentinel'}
+            </button>
+          </div>
+        </div>
+      )}
+      {err && <p className="text-xs text-red-400">{err}</p>}
+    </div>
+  )
+}
+
 function InstructionsEditor({ agent }: { agent: ScheduledAgent }) {
   const [draft, setDraft] = useState('')
   const refreshAgents = useAgent((s) => s.refreshAgents)
@@ -8118,6 +8436,7 @@ export function AgentForm({
           Enabled
         </label>
       </div>
+      {agent && <SentinelsEditor agent={agent} />}
       {agent && <InstructionsEditor agent={agent} />}
       {err && <p className="text-xs text-red-400">{err}</p>}
       <div className="flex justify-end gap-2   pt-2.5">
@@ -8295,6 +8614,7 @@ export function AgentsDialog({
                           gone. #1264: the effort pick rides the label;
                           empty effort shows nothing extra (inherits). */}
                       {a.schedule_text} · <span title={a.model || 'default (inherit active model)'}>{rowModelLabel(a)}</span>
+                      {(a.sentinels?.length ?? 0) > 0 ? ` · ${a.sentinels.length} watching` : ''}
                       {a.effort ? ` · ${a.effort === 'off' ? 'Off' : a.effort.charAt(0).toUpperCase() + a.effort.slice(1)}` : ''}
                       {a.next_fire_at && a.enabled ? ` · next ${relTime(a.next_fire_at)}` : ''}
                     </span>

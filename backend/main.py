@@ -697,6 +697,11 @@ async def remote_auth_guard(request, call_next):
             # instruction routes (/api/agents/{id}/instructions[/{iid}])
             # match on parts[3] - the old parts[2] test missed all three.
             or (len(parts) >= 4 and parts[3] == "instructions")
+            # #1359 review (security): a paired browser may not create,
+            # replace, or delete sentinels - a saved sentinel stores a
+            # shell script the scheduler runs unattended. GET and run
+            # stay open, as ADR-0032 allows.
+            or (len(parts) >= 4 and parts[3] == "sentinels")
         )
     ):
         return JSONResponse(
@@ -2767,6 +2772,11 @@ from backend.agent import scheduler as scheduler_mod
 from backend.db.database import (
     add_instruction,
     create_agent as db_create_agent,
+    create_sentinel as _db_create_sentinel,
+    delete_sentinel as _db_delete_sentinel,
+    get_sentinel as _db_get_sentinel,
+    list_sentinels,
+    update_sentinel as _db_update_sentinel,
     create_conversation,
     delete_agent as db_delete_agent,
     delete_conversation,
@@ -2815,8 +2825,154 @@ async def _agent_view(agent: dict) -> dict:
         ),
         "running": agent_is_running(agent.get("conversation_id") or 0),
         "instructions": instructions,
+        # #1359: the sentinel list rides the view - the sidebar chip counts
+        # it and the editor section renders it, one poll, no extra round trip.
+        "sentinels": [
+            _sentinel_view(s) for s in await list_sentinels(agent["id"])
+        ],
         "chat_title": (conv or {}).get("title") or agent["name"],
     }
+
+
+def _sentinel_view(sentinel: dict) -> dict:
+    """#1359: one sentinel row as the editor/UI sees it (SQLite ints ->
+    JSON booleans; the schedule is described the same way the agent's is)."""
+    return {
+        **sentinel,
+        "schedule_spec": scheduler_mod.parse_schedule_spec(sentinel["schedule_spec"]),
+        "schedule_text": scheduler_mod.describe_schedule(
+            sentinel["schedule_type"], sentinel["schedule_spec"]
+        ),
+        "state": str(sentinel.get("state") or "armed"),
+        "dampening": bool(sentinel.get("dampening")),
+        "enabled": bool(sentinel.get("state") == "armed"),
+        "last_state": str(sentinel.get("last_state") or ""),
+        "error_count": int(sentinel.get("error_count") or 0),
+        "suppressed_count": int(sentinel.get("suppressed_count") or 0),
+        "timeout_seconds": int(sentinel.get("timeout_seconds") or 60),
+    }
+
+
+class SentinelBody(BaseModel):
+    """#1359: one sentinel row's editor payload. The script text is stored
+    as saved and runs verbatim - the owner's save IS the trust pin (the
+    issue's approval ruling); no separate approval-card flow."""
+    model_config = {"extra": "forbid"}
+
+    name: str
+    schedule_type: str = "interval"          # interval | daily | weekly
+    schedule_spec: dict = {}                 # the agent schedule's grammar, reused
+    script: str
+    timeout_seconds: int = 60
+    state: str = "armed"                     # armed | paused
+    dampening: bool = False
+
+
+@app.post("/api/agents/{agent_id}/sentinels")
+async def api_sentinel_add(agent_id: str, body: SentinelBody):
+    """Create one sentinel for an agent. The trust pin is this save: the
+    owner typed and approved the exact script text in the editor."""
+    existing = await db_get_agent(agent_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="agent not found")
+    if not body.name.strip():
+        raise HTTPException(status_code=400, detail="name is required")
+    if not body.script.strip():
+        raise HTTPException(status_code=400, detail="script is required")
+    if body.timeout_seconds <= 0 or body.timeout_seconds > scheduler_mod.SENTINEL_MAX_TIMEOUT:
+        raise HTTPException(
+            status_code=400,
+            detail=f"timeout_seconds must be 1..{scheduler_mod.SENTINEL_MAX_TIMEOUT}",
+        )
+    if body.state not in ("armed", "paused"):
+        raise HTTPException(status_code=400, detail="state must be armed or paused")
+    stype, spec = scheduler_mod.normalize_schedule(
+        body.schedule_type, body.schedule_spec or {}
+    )
+    record = await _db_create_sentinel({
+        "id": _new_agent_id(),
+        "agent_id": agent_id,
+        "name": body.name.strip(),
+        "schedule_type": stype,
+        "schedule_spec": spec,
+        "script": body.script,
+        "timeout_seconds": int(body.timeout_seconds),
+        "state": body.state,
+        "dampening": int(bool(body.dampening)),
+        # Never immediate: the first tick lands at the next clock slot.
+        "next_fire_at": scheduler_mod.compute_next_fire(
+            stype, spec
+        ).isoformat(timespec="seconds"),
+    })
+    return _sentinel_view(record)
+
+
+@app.patch("/api/agents/{agent_id}/sentinels/{sentinel_id}")
+async def api_sentinel_update(agent_id: str, sentinel_id: str, body: SentinelBody):
+    """Replace one sentinel's definition (the editor edits the whole row).
+
+    A script-text change re-arms a paused sentinel and resets the error
+    count (AC 5/6: the stored text changes only through the form; the
+    re-save is the re-approval)."""
+    existing = await db_get_agent(agent_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="agent not found")
+    sentinel = await _db_get_sentinel(sentinel_id)
+    if sentinel is None or sentinel.get("agent_id") != agent_id:
+        raise HTTPException(status_code=404, detail="sentinel not found")
+    if not body.name.strip():
+        raise HTTPException(status_code=400, detail="name is required")
+    if not body.script.strip():
+        raise HTTPException(status_code=400, detail="script is required")
+    if body.timeout_seconds <= 0 or body.timeout_seconds > scheduler_mod.SENTINEL_MAX_TIMEOUT:
+        raise HTTPException(
+            status_code=400,
+            detail=f"timeout_seconds must be 1..{scheduler_mod.SENTINEL_MAX_TIMEOUT}",
+        )
+    if body.state not in ("armed", "paused"):
+        raise HTTPException(status_code=400, detail="state must be armed or paused")
+    stype, spec = scheduler_mod.normalize_schedule(
+        body.schedule_type, body.schedule_spec or {}
+    )
+    script_changed = body.script != sentinel.get("script")
+    fields = {
+        "name": body.name.strip(),
+        "schedule_type": stype,
+        "schedule_spec": spec,
+        "script": body.script,
+        "timeout_seconds": int(body.timeout_seconds),
+        "state": body.state,
+        "dampening": int(bool(body.dampening)),
+        "next_fire_at": scheduler_mod.compute_next_fire(
+            stype, spec
+        ).isoformat(timespec="seconds"),
+    }
+    if script_changed:
+        # Re-approval resets the error ledger and clears the dampening hash
+        # (a new script's payloads start fresh) - and re-arms a sentinel
+        # the editor preserved as paused: the corrected script IS the
+        # re-approval (#1359 review, AC 5).
+        fields.update(error_count=0, last_payload_hash="", state="armed")
+    elif sentinel.get("state") == "paused" and body.state == "armed":
+        # Resume after an automatic pause: the error ledger restarts too,
+        # or the next single timeout re-pauses after one error.
+        fields.update(error_count=0)
+    record = await _db_update_sentinel(sentinel_id, fields)
+    return _sentinel_view(record)
+
+
+@app.delete("/api/agents/{agent_id}/sentinels/{sentinel_id}")
+async def api_sentinel_delete(agent_id: str, sentinel_id: str):
+    """Delete one sentinel - it stops; the tick checks existence each tick."""
+    sentinel = await _db_get_sentinel(sentinel_id)
+    if sentinel is None or sentinel.get("agent_id") != agent_id:
+        raise HTTPException(status_code=404, detail="sentinel not found")
+    await _db_delete_sentinel(sentinel_id)
+    return {"ok": True}
+
+
+# (a stray route decorator once sat here, shadowing the real instructions
+# handler - removed in the #1359 review round)
 
 
 class AgentBody(BaseModel):
