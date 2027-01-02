@@ -629,4 +629,131 @@ describe('ConversationList state-word wiring (#1375)', () => {
     // The history fallback never ran: the tape was readable and terminal.
     expect(vi.mocked(getMessagePage)).not.toHaveBeenCalledWith(31, expect.any(Number))
   })
+  // #1375 review round 3 (CodeRabbit): the two owed demands from the
+  // 05:49Z re-check replies.
+  it('an older failure followed by a newer successful run shows NO error word (round 3)', async () => {
+    // The tape is EMPTY (no terminal outcome - buffer gone after a
+    // restart). The history carries an older 'turn failed' marker AND
+    // a later assistant row from the successful re-run. The fallback
+    // must use the latest run's outcome: the assistant row after the
+    // marker proves the newer run succeeded, so no error word.
+    vi.mocked(getAgentTape).mockResolvedValue({
+      running: false,
+      offset: 0,
+      events: [],
+      pending_question: null,
+      pending_gate: null,
+    } as never)
+    vi.mocked(getMessagePage).mockResolvedValue([
+      { id: 1, role: 'user', content: 'hello', images: [] },
+      { id: 2, role: 'assistant', content: 'partial answer', images: [] },
+      { id: 3, role: 'system', content: 'turn failed: model server unreachable', images: [] },
+      { id: 4, role: 'user', content: 'try again', images: [] },
+      { id: 5, role: 'assistant', content: 'full answer after re-run', images: [] },
+    ] as never)
+    await mountList()
+    await new Promise((r) => setTimeout(r, 50))
+    expect(screen.queryByTestId('row-state-errored')).toBeNull()
+  })
+
+  it('an older failure with NO newer assistant row still shows the error word (round 3)', async () => {
+    // The tape is EMPTY (no terminal outcome). The history carries a
+    // 'turn failed' marker and NO assistant row after it. The failure
+    // is the newest event - the error word must show.
+    vi.mocked(getAgentTape).mockResolvedValue({
+      running: false,
+      offset: 0,
+      events: [],
+      pending_question: null,
+      pending_gate: null,
+    } as never)
+    vi.mocked(getMessagePage).mockResolvedValue([
+      { id: 1, role: 'user', content: 'hello', images: [] },
+      { id: 2, role: 'assistant', content: 'partial answer', images: [] },
+      { id: 3, role: 'system', content: 'turn failed: model server unreachable', images: [] },
+    ] as never)
+    await mountList()
+    await waitFor(() => {
+      const line = screen.getByTestId('row-state-errored')
+      expect(line.textContent).toContain('errored:')
+      expect(line.textContent).toContain('model server unreachable')
+    })
+  })
+
+  it('an unreadable tape falls through to the history fallback (round 3)', async () => {
+    // The tape read throws (unreadable). The fallback must still run
+    // and recover the error from the history marker.
+    vi.mocked(getAgentTape).mockRejectedValue(new Error('tape unreadable'))
+    vi.mocked(getMessagePage).mockResolvedValue([
+      { id: 1, role: 'user', content: 'hello', images: [] },
+      { id: 2, role: 'system', content: 'turn failed: model server unreachable', images: [] },
+    ] as never)
+    await mountList()
+    await waitFor(() => {
+      const line = screen.getByTestId('row-state-errored')
+      expect(line.textContent).toContain('errored:')
+      expect(line.textContent).toContain('model server unreachable')
+    })
+  })
+
+  it('a conversation-scoped clear does not retire another chat\u2019s pending question (round 3)', async () => {
+    // Two chats are parked: chat 31 and chat 7. The probe retires
+    // chat 31's question (its tape carries no pending_question).
+    // Chat 7's question must SURVIVE - the clear is scoped to the
+    // probed chat only.
+    listConversations.mockResolvedValue([convRow(31, 'chat 31'), convRow(7, 'chat 7')])
+    listWorkspaces.mockResolvedValue([wsRow])
+    vi.mocked(getAgentTape).mockImplementation(async (id: number) => {
+      if (id === 31) {
+        return {
+          running: false,
+          offset: 0,
+          events: [],
+          pending_question: null,
+          pending_gate: null,
+        } as never
+      }
+      // chat 7: still parked on ask_user
+      return {
+        running: true,
+        offset: 0,
+        events: [],
+        pending_question: {
+          call_id: 'q7',
+          args: { question: 'Chat 7 question?', options: [] },
+        },
+        pending_gate: null,
+      } as never
+    })
+    render(<ConversationList addingDevice={false} setAddingDevice={() => {}} />)
+    await screen.findByText('chat 31')
+    await act(async () => {})
+    // Chat 7's question must be restored by the probe.
+    await screen.findByText('chat 7')
+    await waitFor(() => {
+      expect(useAgent.getState().pendingQuestions['7']).toBeDefined()
+    })
+    // Chat 31 was seeded with a stale card AFTER the probe ran.
+    act(() => {
+      useAgent.setState({
+        pendingQuestions: {
+          '31': { callId: 'q31-stale', question: 'Stale?', options: [], convKey: '31' },
+          '7': useAgent.getState().pendingQuestions['7'],
+        },
+      })
+    })
+    // Re-trigger the probe (epoch bump). Chat 31's tape carries no
+    // pending_question -> its card is retired. Chat 7's card must
+    // SURVIVE (the clear is conversation-scoped).
+    const { noteHubEpochBump } = await import('./runHubEpoch')
+    act(() => {
+      noteHubEpochBump()
+    })
+    await waitFor(() => {
+      expect(useAgent.getState().pendingQuestions['31']).toBeUndefined()
+    })
+    // Chat 7's question survived the scoped clear.
+    expect(useAgent.getState().pendingQuestions['7']).toBeDefined()
+    expect(useAgent.getState().pendingQuestions['7'].callId).toBe('q7')
+  })
 })

@@ -6259,17 +6259,37 @@ export function ConversationList({
         try {
           const rows = await getMessagePage(c.id, TRANSCRIPT_PAGE)
           if (!alive) return
+          // #1375 review round 3 (CodeRabbit): the history fallback
+          // must use the LATEST run's outcome. Scan from the end for
+          // the newest 'turn failed' marker, then check: is there any
+          // ASSISTANT row AFTER it? A failed run never writes an
+          // assistant row after its marker (the marker is the last
+          // thing the error handler writes). A successful run writes
+          // assistant rows and no marker. So an assistant row after
+          // the newest marker proves a newer run succeeded - the old
+          // failure must not resurrect.
+          let markerIdx = -1
           for (let i = rows.length - 1; i >= 0; i--) {
             const r = rows[i]
             if (r.role !== 'system') continue
             if (!/^turn failed:/.test(r.content)) continue
-            const reason = firstLine(r.content.replace(/^turn failed:\s*/, ''))
-            useAgent.setState((s) => ({
-              statusByConv: { ...s.statusByConv, [key]: 'error' },
-              finishedByConv: { ...s.finishedByConv, [key]: 'error' },
-              errorByConv: { ...s.errorByConv, [key]: reason },
-            }))
+            markerIdx = i
             break
+          }
+          if (markerIdx >= 0) {
+            // Any assistant row after the marker = newer run succeeded.
+            const newerRun = rows.slice(markerIdx + 1).some(
+              (r) => r.role === 'assistant',
+            )
+            if (!newerRun) {
+              const r = rows[markerIdx]
+              const reason = firstLine(r.content.replace(/^turn failed:\s*/, ''))
+              useAgent.setState((s) => ({
+                statusByConv: { ...s.statusByConv, [key]: 'error' },
+                finishedByConv: { ...s.finishedByConv, [key]: 'error' },
+                errorByConv: { ...s.errorByConv, [key]: reason },
+              }))
+            }
           }
         } catch {
           // history unreadable - the chat carries no recovered word
@@ -6316,7 +6336,7 @@ export function ConversationList({
         if ('pending_question' in tape || 'pending_gate' in tape) {
           const stRetire = useAgent.getState()
           if (!tape.pending_question && stRetire.pendingQuestions[key]) {
-            stRetire.setPendingQuestion(null)
+            stRetire.setPendingQuestion((q) => (q && q.convKey === key ? null : q))
           }
           if (!tape.pending_gate && (stRetire.pendingApprovals[key] || stRetire.pendingPlanApprovals[key])) {
             stRetire.syncTapeGate({ op: 'clear', convKey: key })
