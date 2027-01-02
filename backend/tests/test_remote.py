@@ -1901,3 +1901,49 @@ async def test_exec_drops_caller_supplied_notification_owner(monkeypatch):
     # The caller-named owner never reached the executor: the spawn is
     # owner-less, so the watcher can never deliver into chat 731.
     assert seen["conversation_id"] is None
+@pytest.mark.asyncio
+async def test_exec_marker_rides_write_tools_only(monkeypatch):
+    # #1362 CI fix: the _no_journal marker must ride ONLY the write
+    # executors that accept it. A marker on any other tool would land in
+    # **args as an unexpected kwarg (TypeError -> error dict); test_remote's
+    # fake executors broke on it when the marker was unconditional.
+    _set_host("hunter2")
+    from backend.main import _JOURNALED_WRITERS
+    seen = {}
+
+    async def fake_bash(workspace, command, timeout_seconds=60):
+        seen["args"] = dict(command=command)
+        return {"exit_code": 0, "output": "hi"}
+
+    from backend.agent import tools as tools_mod
+    monkeypatch.setitem(tools_mod.EXECUTORS, "bash", fake_bash)
+    async with await _client() as c:
+        res = await c.post(
+            "/api/remote/exec",
+            json={"name": "bash", "args": {"command": "echo hi"}},
+            headers={"X-Yaah-Remote": "1", "X-Yaah-Passphrase": "hunter2"},
+        )
+    assert res.status_code == 200
+    assert res.json() == {"exit_code": 0, "output": "hi"}
+    assert seen["args"] == {"command": "echo hi"}  # no _no_journal on bash
+    assert "bash" not in _JOURNALED_WRITERS
+
+
+def test_journaled_writers_match_write_executor_signatures():
+    # The set names exactly the executors whose signatures carry
+    # _no_journal - a signature change without a set update would
+    # TypeError into an error dict at the remote boundary.
+    import inspect
+    from backend.main import _JOURNALED_WRITERS
+    from backend.agent import tools as tools_mod
+    assert _JOURNALED_WRITERS == {"write_file", "edit_file", "create_file",
+                                  "delete_file", "move_file"}
+    for name in _JOURNALED_WRITERS:
+        sig = inspect.signature(getattr(tools_mod, name))
+        assert "_no_journal" in sig.parameters, f"{name} lost the marker"
+    for name, fn in (("bash", tools_mod.run_bash),
+                     ("powershell", tools_mod.run_powershell),
+                     ("read_file", tools_mod.read_file),
+                     ("search_files", tools_mod.search_files)):
+        sig = inspect.signature(fn)
+        assert "_no_journal" not in sig.parameters, f"{name} gained the marker"

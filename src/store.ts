@@ -115,7 +115,11 @@ export interface ChatMessage {
            /** #1334: a watch-notice row carries {"watch_notice": {...}}
             *  and renders as a labeled chip (same family as peer notes). */
            watch_notice?: { target_conv_id?: number | null;
-                           target_name?: string; end_state?: string } } | null
+                           target_name?: string; end_state?: string };
+           /** #1366: a handoff-brief receipt row carries
+            *  {"handoff_brief": {...}} and renders as a labeled chip. */
+           handoff_brief?: { conversation_id?: number | null;
+                            goal?: string } } | null
   /** #1386: attribution flag of the persisted `say` line - true when the
    *  line is the heuristic fallback, not a model briefing. Round-tripped by
    *  the remote transcript edit (the local path re-reads it from history). */
@@ -465,6 +469,11 @@ interface AgentState {
    */
   titleByConv: Record<string, string>
   setTitle: (convId: number, title: string) => void
+  /** #1466 review: conversations whose title the user set manually. The
+   *  live-title event handlers skip these ids so a queued automatic title
+   *  event cannot clobber the optimistic rename in the sidebar. */
+  manualTitleByConv: Record<string, string>
+  setManualTitle: (convId: number, title: string) => void
   /** #844 (follow-up): the durable session objective per conversation, keyed
    *  by conversation id. Set from the conversation row's `session_goal` when
    *  the chat loads, or from the first user message on a fresh turn (before
@@ -780,6 +789,84 @@ export type TapeGateAction =
   | { op: 'set-plan'; callId: string; plan: string; convKey: string; tapeSeq?: number; epoch?: string }
   | { op: 'clear'; convKey: string }
 
+// ---------------------------------------------------------------------------
+// #1375: the blocked row - one derived state word per sidebar chat row.
+// Pure helpers only: the derivation reads state the client already holds
+// (the pending-card maps, the status/finished lanes, the error lane) and
+// never writes, never fetches, never calls a model.
+// ---------------------------------------------------------------------------
+
+/** Trim a reason line to the issue's ~80-char cap: cut at the last word
+ *  boundary that fits, ellipsis when cut. Whitespace collapses first. */
+export function trimReason(text: string, cap = 80): string {
+  const t = text.replace(/\s+/g, ' ').trim()
+  if (t.length <= cap) return t
+  const cut = t.slice(0, cap + 1)
+  const lastSpace = cut.lastIndexOf(' ')
+  const body = (lastSpace > cap * 0.5 ? cut.slice(0, lastSpace) : cut.slice(0, cap)).trimEnd()
+  return body + '\u2026'
+}
+
+/** The first line of a multi-line error, trimmed. The reason line quotes
+ *  trimmed EXISTING text - never generated, never paraphrased. */
+export function firstLine(text: string): string {
+  const line = text.split(/\r?\n/).find((l) => l.trim().length > 0) ?? ''
+  return trimReason(line)
+}
+
+/** The one derived state word for a sidebar chat row (#1375). Precedence
+ *  mirrors the #25 status slot: waiting (any user-blocking gate) > errored
+ *  (the newest run ended in error, nothing newer started) > running.
+ *  'done' is intentionally quiet: finished rows carry no word. 'never'
+ *  covers a chat that never had a run: no word, no noise. */
+export type RowStateWord =
+  | { kind: 'waiting'; reason: string; callId: string | null; answerable: boolean }
+  | { kind: 'errored'; reason: string }
+  | { kind: 'running'; reason: string }
+  | { kind: 'done' }
+  | { kind: 'never' }
+
+export function rowStateWord(input: {
+  question?: { question: string; callId: string } | null
+  approvalTool?: string | null
+  planPending?: boolean
+  activityLabel?: string | null
+  running: boolean
+  finishedError: boolean
+  errorText: string | null
+  hasRun: boolean
+}): RowStateWord {
+  // Waiting: the newest pending card is an ask_user or an approval gate.
+  // The reason is trimmed existing text - the question text, or the
+  // approval's action name. An ask_round (empty question) is still
+  // waiting, but its reason lives in the card rows, not the line.
+  if (input.question) {
+    return {
+      kind: 'waiting',
+      reason: trimReason(input.question.question),
+      callId: input.question.callId,
+      // Inline answer only for a plain ask_user with question text; an
+      // ask_round and any approval gate open the chat instead.
+      answerable: input.question.question.trim().length > 0,
+    }
+  }
+  if (input.approvalTool) {
+    return { kind: 'waiting', reason: trimReason(input.approvalTool), callId: null, answerable: false }
+  }
+  if (input.planPending) {
+    return { kind: 'waiting', reason: 'plan approval', callId: null, answerable: false }
+  }
+  // Errored: the newest run ended in error and no newer run started.
+  if (input.finishedError) {
+    return { kind: 'errored', reason: input.errorText ? firstLine(input.errorText) : '' }
+  }
+  if (input.running) {
+    return { kind: 'running', reason: input.activityLabel ? trimReason(input.activityLabel) : '' }
+  }
+  if (!input.hasRun) return { kind: 'never' }
+  return { kind: 'done' }
+}
+
 export function tapeQuestionAction(
   ev: {
     type?: string
@@ -1054,6 +1141,25 @@ export const useAgent = create<AgentState>((set, get) => ({
       const idNum = Number(key)
       const isChatKey = Number.isFinite(idNum) || key.startsWith('remote:')
       const onScreen = Number.isFinite(idNum) ? s.conversationId === idNum : key === s.activeRemoteKey
+      // #1375 review round 1: a confirmed run start retires this chat's
+      // earlier finish signal - the newest run owns the row, so a
+      // re-fire of a background chat must not keep reporting the OLD
+      // run's error word while the new run is live. Only a real start
+      // (into a running status) clears it; an end never does.
+      const starting = status === 'thinking' || status === 'running-tool'
+      const staleFinish = isChatKey && starting && (
+        s.finishedByConv[key] !== undefined || s.errorByConv[key] != null
+      )
+      if (staleFinish) {
+        const finishedByConv = { ...s.finishedByConv }
+        delete finishedByConv[key]
+        const errorByConv = { ...s.errorByConv, [key]: null }
+        return {
+          statusByConv: { ...s.statusByConv, [key]: status },
+          ...(s.finishedByConv[key] !== undefined ? { finishedByConv } : {}),
+          errorByConv,
+        }
+      }
       if (wasRunning && ended && isChatKey && !onScreen) {
         return {
           statusByConv: { ...s.statusByConv, [key]: status },
@@ -1232,6 +1338,14 @@ export const useAgent = create<AgentState>((set, get) => ({
   titleByConv: {},
   setTitle: (convId, title) =>
     set((s) => ({ titleByConv: { ...s.titleByConv, [String(convId)]: title } })),
+  manualTitleByConv: {},
+  setManualTitle: (convId, title) =>
+    set((s) => ({
+      titleByConv: { ...s.titleByConv, [String(convId)]: title },
+      // #1466 review: the ownership set makes the row reject queued
+      // automatic title events even when the backend write race was won.
+      manualTitleByConv: { ...s.manualTitleByConv, [String(convId)]: title },
+    })),
   objectiveByConv: {},
   objectiveSummaryByConv: {},
   objectiveSummaryOfByConv: {},

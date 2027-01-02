@@ -46,6 +46,13 @@ from backend.agent.tools import (
 
 log = logging.getLogger(__name__)
 
+# #1383: memoised own-task shelf selections for sub-agents whose spawn
+# prompt differs from the parent's task text. Keyed (memory workspace,
+# task prompt); value is the selection list or None (selector failed -
+# the inherited shelf renders). Process-lifetime: a sub's own-task
+# selection is a per-task judgment, not durable state.
+_SUB_SHELF_CACHE: dict = {}
+
 # ------------------------------------------------------------------ registry
 
 AGENTS_DIR = Path(
@@ -183,6 +190,13 @@ _ALWAYS_EXCLUDED = {
     # its chat title are the attribution; a sub would need its own story).
     "read_board",
     "post_board",
+    # #1366: no sub-agent briefs - the body's v1 cut. One brief per chat,
+    # written by the parent chat itself; a sub's work state belongs in the
+    # parent's brief, not in a brief of its own.
+    "write_handoff_brief",
+    "read_handoff_brief",
+    # #1366 review: the rescue listing rides the same v1 cut.
+    "list_handoff_briefs",
 }
 
 _EXPLORE_TOOLS = {
@@ -503,6 +517,7 @@ def _sub_agent_system_prompt(
     workspace: str,
     workspace_notes: str = "",
     memory_workspace: str | None = None,
+    shelf_selection: list | None = None,
 ) -> str:
     """System prompt for a sub-agent run: its definition body plus the
     same environment grounding the parent gets (env line, workspace
@@ -510,7 +525,10 @@ def _sub_agent_system_prompt(
     memory_workspace (#346): the parent turn's canonical memory key —
     the pre-rebind workspace root — so the injected index reads the
     same store the sub's memory tool calls resolve to. None falls back
-    to `workspace` (direct renders, tests)."""
+    to `workspace` (direct renders, tests).
+    shelf_selection (#1383): the parent conversation's cached shelf
+    selection — a sub-agent INHERITS the parent's shelf, not the store.
+    None (default) renders the full index, today's behavior."""
     from backend.agent import remote as remote_mod
     from backend.agent.loop import (
         _agents_notes,
@@ -598,6 +616,28 @@ def _sub_agent_system_prompt(
             memory_block = memory_mod.index_for_prompt(
                 memory_workspace or workspace
             )
+            # #1383: inherit the parent's shelf when the parent handed
+            # one down. The selection is matched against the CURRENT
+            # index lines (a slug deleted since the cache renders
+            # skipped silently); any failure falls back to the full
+            # index — the sub's block never fails to build.
+            if memory_block and shelf_selection:
+                from backend.agent import memory_shelf
+
+                lines = memory_shelf.parse_index_lines(memory_block)
+                # Review round: the tier-2 remainder needs the store's real
+                # trimmed count (the hardcoded 0 hid entries the index cap
+                # trimmed - the sub reported an incomplete remainder and
+                # dropped the trimmed annotation the parent's render carries).
+                try:
+                    _trimmed = memory_shelf.trimmed_count(
+                        memory_workspace or workspace
+                    )
+                except Exception:  # noqa: BLE001
+                    _trimmed = 0
+                memory_block = memory_shelf.render_shelf(
+                    memory_block, lines, shelf_selection, _trimmed
+                )
         except Exception:  # noqa: BLE001 — optional context never breaks a turn
             memory_block = ""
         if memory_block:
@@ -917,6 +957,15 @@ async def run_sub_agent(
     # per-conversation token counter (the dial's meter), so a child's
     # calls are visible on the spent line like any billed call.
     token_ceiling: int | None = None,
+    # #1383: the parent conversation's cached shelf selection, handed
+    # down by spawn_batch. A sub-agent inherits the parent's shelf;
+    # None (default) renders the full index.
+    shelf_selection: list | None = None,
+    # #1383: the parent run's task text (the conversation's opening
+    # user message / the fire prompt). A spawn whose prompt differs from
+    # it gets one selector call of its own; None disables the own-task
+    # check (inherit-only, today's direct-call behavior).
+    parent_task_text: str = "",
 ) -> dict:
     """Run one sub-agent to completion. Returns the tool-result dict for
     the parent: final message, status, and a transcript snapshot.
@@ -978,6 +1027,40 @@ async def run_sub_agent(
         result = await execute(name, args, run_workspace)
         return result
 
+    # #1383: the sub's own-task selector input. The inherited selection
+    # is the default shelf; a spawn whose prompt differs from the parent's
+    # task (the parent hands its opening text down for comparison) gets
+    # one selector call of its own, capped the same way. Any failure
+    # falls back to the inherited selection, then the full index.
+    _shelf_sel = shelf_selection
+    if parent_task_text and prompt != parent_task_text:
+        try:
+            from backend.agent import memory_shelf
+
+            _key = (sub_memory_workspace or run_workspace, prompt)
+            _own = _SUB_SHELF_CACHE.get(_key)
+            if _own is None:
+                # The sub's conversation_id is the PARENT's chat (#303):
+                # writing the sub's own-task selection there would clobber
+                # the parent's cache. One selector call per (workspace,
+                # task), memoised for the process; failure falls back to
+                # the inherited selection.
+                # Review round: the own-task selector runs on the sub's
+                # resolved model scope (#1383 spec: the selector is the
+                # run's own configured model); its usage bills to the
+                # parent conversation like any sub spend (#303/#1245).
+                _own_state = await memory_shelf.select_for(
+                    sub_memory_workspace or run_workspace, prompt,
+                    model=sub_model,
+                    conversation_id=conversation_id,
+                )
+                _own = (_own_state or {}).get("selections") or None
+                _SUB_SHELF_CACHE[_key] = _own
+            if _own:
+                _shelf_sel = _own
+        except Exception:  # noqa: BLE001 — a failed own-task call never breaks a spawn
+            pass
+
     messages = [
         {
             "role": "system",
@@ -985,6 +1068,7 @@ async def run_sub_agent(
                 defn, workspace,
                 workspace_notes=workspace_notes,
                 memory_workspace=memory_workspace,
+                shelf_selection=_shelf_sel,
             ),
         },
         {"role": "user", "content": prompt},
@@ -1403,6 +1487,11 @@ async def spawn_batch(
     # dispatcher sets them per spawn; the parent's ceiling does not
     # silently include children. Threaded to every sub of the batch.
     token_ceiling: int | None = None,
+    # #1383: the parent conversation's cached shelf selection and the
+    # parent's task text, threaded to every sub of the batch (inherit
+    # the parent's shelf; own-task spawns get one selector call each).
+    shelf_selection: list | None = None,
+    parent_task_text: str = "",
 ) -> dict[str, dict]:
     """Run every spawn_agent call in one parent turn in parallel (capped
     by MAX_CONCURRENT via a semaphore). Returns {call_id: result}.
@@ -1501,6 +1590,11 @@ async def spawn_batch(
                 # #1342: the child's own dial (unset unless the
                 # dispatcher sets it per spawn).
                 token_ceiling=token_ceiling,
+                # #1383: inherit the parent's shelf; a spawn whose
+                # prompt differs from the parent's task text gets one
+                # selector call of its own.
+                shelf_selection=shelf_selection,
+                parent_task_text=parent_task_text,
             )
             if on_event:
                 on_event(

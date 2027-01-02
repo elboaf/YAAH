@@ -172,6 +172,7 @@ describe('composer rail lockstep (#685): picks move the default', () => {
         last_finished_at: '',
         last_status: '',
         instructions: [],
+        sentinels: [],
         chat_title: 'nightly agent',
       }],
     })

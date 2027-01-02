@@ -12,6 +12,7 @@
 
 import { BASE } from './api'
 import { IS_LAN_PAGE, getLanToken } from './lanSession'
+import { noteHubEpochBump } from './runHubEpoch'
 
 export interface RunHubFrame {
   type: string
@@ -294,6 +295,13 @@ function connect() {
   socket.onopen = () => {
     connecting = false
     reconnectDelay = 1000
+    // #1375 review round 2 (CodeRabbit): bump the reconnect epoch on
+    // EVERY successful (re)open, subscription or not. The epoch's only
+    // consumer (runHubEpoch's hook, used by the sidebar's parked-chat
+    // restore) fires its tape probe from the bump - if it waited for a
+    // 'subscribed' ack, a reconnect with no active subscription would
+    // send no subscribe frame and never re-probe the parked rows.
+    noteHubEpochBump()
     // Re-subscribe everything this client wants after a (re)connect.
     for (const convId of wanted) {
       sendFrame({ type: 'subscribe', conversation_id: convId })

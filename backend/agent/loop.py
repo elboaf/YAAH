@@ -37,6 +37,7 @@ from backend.agent import compaction as _compaction_mod
 from backend.agent import compaction_engine as _compaction_engine
 
 from backend.agent import file_changes
+from backend.agent import journal as journal_mod
 from backend.agent import incidents as incidents_mod
 from backend.agent import goal as goal_mod
 from backend.agent import loop_guard as _loop_guard
@@ -50,6 +51,7 @@ from backend.agent.tools import (
     USER_TEXT_TOOLS,
     MEMORY_TOOLS,
     _BOARD_TOOL_NAMES,
+    _HANDOFF_TOOL_NAMES,
     _PEER_TOOL_NAMES,
     _WATCH_TOOL_NAMES,
     execute_tool,
@@ -195,6 +197,7 @@ async def _emit_file_changes(
         # memo paths that overlap are a "possible collision" (false
         # positives are still useful signal - the registry that would make
         # this exact is #1362's write journal).
+        collisions: list[dict] = []
         try:
             mine = {row.get("path") for row in changed if row.get("path")}
             others = {
@@ -203,6 +206,30 @@ async def _emit_file_changes(
                 if cid != _conversation_id and paths and ws == workspace
             }
             _live_run_files[_conversation_id] = (workspace, mine)
+            # #1362: the journal is the real registry - a transcript
+            # marker fires when another conversation wrote one of this
+            # run's changed paths and its run is still in flight (the
+            # live-writer memo). The dead-writer case carries only the
+            # witness line (already in the tool result), no marker.
+            try:
+                journal_hits = journal_mod.live_writer_conversations(
+                    workspace, mine
+                )
+                for cid in sorted(journal_hits - {_conversation_id}):
+                    # #1362: name the colliding chat - the title when its
+                    # row still exists, the opaque id as the fallback.
+                    title = None
+                    try:
+                        meta = await get_conversation_meta(cid)
+                        if meta and meta.get("title"):
+                            title = str(meta["title"])
+                    except Exception:  # noqa: BLE001
+                        pass
+                    collisions.append(
+                        {"conversation_id": cid, "title": title}
+                    )
+            except Exception:  # noqa: BLE001
+                pass
             for cid, (_ws, paths) in others.items():
                 overlap = sorted(mine & paths)
                 if overlap:
@@ -217,6 +244,8 @@ async def _emit_file_changes(
                     )
         except Exception:  # noqa: BLE001
             pass
+        if collisions and summary is not None:
+            summary["collisions"] = collisions
         return summary
     except Exception:
         # File accounting must never turn an otherwise successful run into an
@@ -442,6 +471,25 @@ def _spend_park_message(spent: int, ceiling: int) -> str:
 
 SPEND_PARK_CALL_ID = "spend-park"
 
+# #1366: the handoff brief's pressure trigger. The per-chat setting lives
+# on the conversation row (handoff_brief_enabled, default OFF - no brief
+# is ever written without an owner command unless the owner turned this
+# on). The threshold is a fraction of the EFFECTIVE context window (the
+# window minus the output reserve and safety margin - the same budget the
+# fold gates on). The cadence cap bounds rewrites of a long run.
+HANDOFF_PRESSURE_THRESHOLD = 0.75
+HANDOFF_PRESSURE_STEP_CAP = 50
+
+# The live step counter of each running turn (conversation id -> step),
+# stamped at the top of every step iteration. The brief's last_step reads
+# it (a write outside any run stamps 0 - the timestamp carries staleness).
+_run_step_counter: dict[int, int] = {}
+
+
+def handoff_current_step(conversation_id: int) -> int:
+    """This conversation's live step count (0 outside a run)."""
+    return int(_run_step_counter.get(int(conversation_id), 0))
+
 # #1342: the 80% park threshold - fixed in v1 (the issue's open question 1
 # proposal: one config knob only if the owner asks).
 SPEND_PARK_AT_RATIO = 0.8
@@ -511,7 +559,14 @@ async def _generate_conversation_title(
     first_user_text = _strip_provider_markup(first_user_text)
     # An empty sanitized current means the stored title is entirely provider
     # markup (issue #255) — not a manual rename, so the model title may
-    # replace it.
+    # replace it. #1466 review: explicit ownership first — a stamped
+    # manual_title (any text, including "New chat" or the first-message
+    # slice) is never touched; the text-inferred guard below only covers
+    # rows written before the ownership column existed. The write itself
+    # is ALSO conditional under the lock (update_conversation's
+    # manual_title guard), so a rename landing mid-model-call survives.
+    if (conv or {}).get("manual_title"):
+        return None
     if (
         current
         and current != "New chat"
@@ -891,6 +946,197 @@ async def _agents_notes_async(workspace: str) -> str:
             f"{text}"
         )
     return _agents_notes(workspace)
+
+
+# ---- #1383: the memory shelf ------------------------------------------------
+# A render-time relevance selection between the memory store and the prompt.
+# The selector call, cache, and two-tier render live in memory_shelf.py; the
+# helpers below are the loop's wiring: the conversation's cached selection,
+# the refresh rule (one selector call at most once per 10 new user messages,
+# never mid-run), and the render seam the injection site calls.
+
+_SHELF_RENDER_CACHE: dict = {}
+
+
+def _shelf_render(workspace: str, state: dict | None) -> str:
+    """The memory block for this turn: the cached shelf's two-tier render,
+    or today's full-index render when no selection is cached (or the
+    selector failed). Never raises - the prompt block must never fail to
+    build (the same never-raises contract index_for_prompt follows)."""
+    from backend.agent import memory_shelf
+
+    try:
+        # The enabled-gated seam: _memory_notes suppresses the block
+        # entirely when memory.enabled is off (ADR-0037 / #169), and the
+        # test suite monkeypatches it - the shelf rides the same seam.
+        full = _memory_notes(workspace)
+    except Exception:  # noqa: BLE001
+        return ""
+    lines = memory_shelf.parse_index_lines(full)
+    selections = (state or {}).get("selections") or []
+    if not selections:
+        return full
+    # The tier-2 line's trimmed count is a property of the store's render
+    # size, not the conversation: cache it per (workspace, entry count).
+    key = (workspace, len(lines))
+    trimmed = _SHELF_RENDER_CACHE.get(key)
+    if trimmed is None:
+        try:
+            trimmed = memory_shelf.trimmed_count(workspace)
+        except Exception:  # noqa: BLE001
+            trimmed = 0
+        _SHELF_RENDER_CACHE[key] = trimmed
+    return memory_shelf.render_shelf(full, lines, selections, trimmed)
+
+
+async def _shelf_selection_now(conversation_id: int) -> list | None:
+    """The parent conversation's CURRENT cached shelf selection for a
+    spawn: the selection list when a shelf is cached, else None (the sub
+    renders the full index - today's behavior). Re-read at the spawn site:
+    this turn's refresh may have landed after the turn-start row read.
+    Never raises."""
+    from backend.agent import memory_shelf
+    from backend.db import database
+
+    try:
+        conv = await database.get_conversation(conversation_id)
+        state = memory_shelf.cache_state(conv)
+        raw_ws = (conv or {}).get("workspace")
+    except Exception:  # noqa: BLE001
+        return None
+    if not state:
+        return None
+    # Review round: the spawn lane reads the SAME persisted cache the turn
+    # boundary consults - a refresh failure or cache-write failure can
+    # leave an old-workspace selection on the row. Validate the stamp
+    # here too (same normalization as _shelf_block): a stamp that
+    # disagrees with the conversation's canonical workspace never reaches
+    # a sub-agent (the sub renders the full index instead).
+    conv_ws = None if not raw_ws else str(raw_ws)
+    if (state.get("workspace") or None) != conv_ws:
+        return None
+    return state.get("selections") or None
+
+
+async def _shelf_opening_text(conversation_id: int) -> str:
+    """The conversation's opening user message - the selector's task
+    input for interactive turns (#1383: "the conversation's first user
+    message (or the fire prompt)"). Falls back to the current turn's text
+    when the row is gone (a fresh conversation's first turn). Empty on
+    any read failure."""
+    from backend.db import database
+
+    try:
+        async with database.open_db() as db:
+            cur = await db.execute(
+                "SELECT content FROM messages"
+                " WHERE conversation_id = ? AND role = 'user'"
+                " ORDER BY id ASC LIMIT 1",
+                (conversation_id,),
+            )
+            row = await cur.fetchone()
+            return str(row[0] or "") if row else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+async def _shelf_user_turns(conversation_id: int) -> int:
+    """The conversation's persisted user-message count - the refresh
+    rule's turn clock. 0 on any read failure (the caller treats that as
+    "refresh due", the safe direction: one selector call, never a loop)."""
+    from backend.db import database
+
+    try:
+        async with database.open_db() as db:
+            cur = await db.execute(
+                "SELECT COUNT(*) FROM messages"
+                " WHERE conversation_id = ? AND role = 'user'",
+                (conversation_id,),
+            )
+            row = await cur.fetchone()
+            return int(row[0] or 0)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+async def _shelf_block(
+    conversation_id: int,
+    workspace: str,
+    task_text: str,
+    *,
+    scheduled: bool = False,
+    model_override: str = "",
+    effort_override: str | None = None,
+) -> str:
+    """The persistent-memory block for one turn, shelf-aware.
+
+    Refresh rule (settled in #1383): the selector runs at most once per
+    SHELF_REFRESH_TURNS new user messages, evaluated at the turn boundary
+    only - never mid-run. The selector's task input is the conversation's
+    opening user message for interactive turns, the fire prompt for a
+    scheduled fire (`task_text` - a scheduled fire's user_text IS its
+    prompt). Any selector failure falls back to today's full-index render,
+    and the render itself never raises. Best-effort end to end: a DB
+    failure in the cache path degrades to the full index, never a broken
+    turn."""
+    from backend.agent import memory_shelf
+    from backend.db import database
+
+    state = None
+    conv_ws = None
+    try:
+        conv = await database.get_conversation(conversation_id)
+        raw_ws = (conv or {}).get("workspace")
+        # Review round: the stamp is the canonical workspace identity -
+        # Default (NULL at rest) normalizes to None and is carried as an
+        # explicit False stamp (refresh writes it, cache_state rejects a
+        # key-less legacy row), so a move to/from Default can never
+        # compare equal to a missing stamp.
+        conv_ws = None if not raw_ws else str(raw_ws)
+        state = memory_shelf.cache_state(conv)
+    except Exception:  # noqa: BLE001
+        state = None
+    # Review round: the cached selection is stamped with the workspace it
+    # was made for. A conversation moved to another workspace (the PATCH
+    # API) must not reuse the old workspace's relevance reasons - a
+    # mismatched stamp rejects the cache (refresh is due, and a failed
+    # refresh renders the full index).
+    if state is not None and (state.get("workspace") or None) != conv_ws:
+        state = None
+    try:
+        turns = await _shelf_user_turns(conversation_id)
+    except Exception:  # noqa: BLE001
+        turns = 0
+    if memory_shelf.should_refresh(state, turns):
+        # The selector's task input: the fire prompt for a scheduled fire,
+        # the conversation's opening user message for interactive turns.
+        opening = (
+            task_text if scheduled
+            else (await _shelf_opening_text(conversation_id) or task_text or "")
+        )
+        fresh = None
+        try:
+            fresh = await memory_shelf.refresh(
+                conversation_id, workspace, opening,
+                refreshed_turns=turns,
+                model=model_override,
+                effort=effort_override,
+                workspace_stamp=conv_ws if conv_ws else False,
+            )
+        except Exception:  # noqa: BLE001
+            fresh = None
+        if fresh is not None:
+            state = fresh
+        else:
+            # Review round: the spec's failure fallback - a failed refresh
+            # (selector failure, small store, no provider) renders the
+            # FULL INDEX for this turn, not the stale cached shelf. The
+            # persisted cache stays on the row for a later retry; the
+            # fallback IS the retry policy (no retry storm, the next turn
+            # boundary re-evaluates).
+            state = None
+    return _shelf_render(workspace, state)
+
 
 
 def _memory_notes(workspace: str) -> str:
@@ -1321,6 +1567,12 @@ def _default_system_prompt(workspace: str = "",
             "send_note (deliver a short text note to one peer chat)",
             "watch_run (subscribe to one chat's run end: one labeled "
             "notice when its run finishes, errors or cancels)",
+            "write_handoff_brief (write this chat's handoff brief: a "
+            "durable six-section baton pass, overwritten on every write)",
+            "read_handoff_brief (read this chat's brief, or a peer's "
+            "brief in this workspace - read-only)",
+            "list_handoff_briefs (list this workspace's briefs, newest "
+            "first, each with its goal preview and step count)",
         ]
 
     # 1-3. Fixed core: identity + env + tools + guidelines + ask-user.
@@ -4337,14 +4589,18 @@ async def _execute_with_progress(
         # conversation_id=None and post_board would refuse everything).
         tool_kwargs["conversation_id"] = conversation_id
         tool_kwargs["scheduled"] = scheduled
-    if name in _PEER_TOOL_NAMES or name in _WATCH_TOOL_NAMES:
+    if (name in _PEER_TOOL_NAMES or name in _WATCH_TOOL_NAMES
+            or name in _HANDOFF_TOOL_NAMES):
         # #1333: the peer-note channel and #1334's watch tools are
         # conversation-scoped too - the sender/subscriber IS the calling
         # conversation, and the executor's scheduled guard needs the
         # run's posture. Without both, every real dispatch injected
         # conversation_id=None (send_note / watch_run refused everything
         # with "needs a calling conversation") and the scheduled posture
-        # never reached the guard.
+        # never reached the guard. #1366 review: the handoff pair rides
+        # the same injection - without it every manual write returned
+        # "no conversation context" and an own-chat read returned "no
+        # conversation to read a brief for".
         tool_kwargs["conversation_id"] = conversation_id
         tool_kwargs["scheduled"] = scheduled
     if name in MEMORY_TOOLS:
@@ -5579,6 +5835,10 @@ async def run_agent(
             _running_convs.discard(conversation_id)
             # #1354: the collision memo lives only while the run lives.
             _live_run_files.pop(conversation_id, None)
+            # #1362: same lifecycle for the journal's live-writer memo -
+            # a finished writer must not keep marking the transcript as
+            # "live writer" (the dead-writer case is the marker's absence).
+            journal_mod.discard_live_writer(conversation_id)
             # #1420 (PR #1437 review round, bounded tombstone): the claim
             # release is the third event that can end a purge's suppression
             # window. The claim set stays the run's own lifecycle (the tape
@@ -6040,6 +6300,14 @@ async def _run_agent_claimed(
         if static_mode and _skill_tail_ws_valid(conv, workspace or "")
         else ""
     )
+    # #1383 review round: the shelf is evaluated at the turn boundary on
+    # EVERY turn - including frozen replays. The frozen head is byte-stable
+    # by contract (prefix cache), so on a frozen turn the fresh shelf block
+    # rides a TAIL message instead of the head (same tail-message class as
+    # the workspace-map fragment / objective tail below): the refresh rule
+    # keeps firing, and the head never mutates. Bound here, appended after
+    # history at the tail slot.
+    _frozen_shelf_tail = ""
     if frozen_turn:
         system_prompt = frozen_prompt
         # The frozen bytes already carry the project notes; nothing fresh to
@@ -6047,12 +6315,56 @@ async def _run_agent_claimed(
         # sub-agents the parent's notes (#346 regression: UnboundLocalError
         # on every spawn_agent call of a frozen-head turn).
         notes = ""
+        # Review round: the shelf NEVER rides the frozen head. A head
+        # frozen by this PR's first turn carries a shelf selection frozen
+        # with it - replaying those bytes later turns would serve a stale
+        # selection (and a head frozen before the PR carries the full
+        # index). A stale head (any "# Persistent memory" heading inside
+        # the bytes) refreezes clean this turn - the next turn freezes a
+        # head without the shelf. Either way the CURRENT shelf rides the
+        # tail message below, so every frozen turn still gets it.
+        _shelf_in_head = "# Persistent memory" in (frozen_prompt or "")
+        # Review round: the heal is tail-only. The head stays FROZEN
+        # (frozen_turn stays True): rebuilding it this turn would refreeze
+        # the CURRENT shelf into the head bytes, and a changed selection
+        # would heal-and-refreeze every later turn - the shelf riding
+        # BOTH the head and the tail. Instead the stale bytes are cleared
+        # from the row so the NEXT turn freezes clean, and THIS turn's
+        # head replays the stale bytes with the CURRENT shelf riding the
+        # tail (one stale replay is the price of never mutating the
+        # frozen head). The frozen branch below is skipped: frozen_turn
+        # never flips, so the head path cannot re-append the shelf.
+        if frozen_prompt and _shelf_in_head:
+            try:
+                await update_conversation(
+                    conversation_id,
+                    touch_updated_at=False,
+                    frozen_system_prompt="",
+                    frozen_system_prompt_ws="",
+                )
+            except Exception as e:  # noqa: BLE001 - healing must not break
+                log.warning("frozen_shelf_heal_failed: %s", e)
+            # Review round (thread 5117663420): the heal REBUILDS the head
+            # on the healing turn instead of replaying the stale bytes once.
+            # The stale head (a frozen shelf selection, or a pre-PR full
+            # index) must not reach the model this turn: the fresh default
+            # head carries no memory block (the shelf rides the tail on
+            # every turn below), frozen_turn flips so the freeze-write
+            # persists the clean head THIS turn, and the next turn replays
+            # byte-stable shelf-free bytes. Same shape as the invoked-skill
+            # heal below - one stale replay is not the price; the rebuild is.
+            frozen_prompt = None
+            frozen_turn = False
+            system_prompt = (
+                conv.get("system_prompt_override")
+                or _default_system_prompt(workspace, scheduled=scheduled)
+            )
         # Self-heal for rows frozen by the pre-guard bug: an invoked-skill
         # turn could persist its "# Invoked skills" block permanently into
         # the head (reached via the frozen-replay freeze-write). Those bytes
         # make every later turn replay turn-of-freeze skills as permanent
         # instructions — detect and clear so the next turn refreezes clean.
-        if "# Invoked skills" in frozen_prompt:
+        if frozen_prompt and "# Invoked skills" in frozen_prompt:
             try:
                 await update_conversation(
                     conversation_id,
@@ -6068,6 +6380,21 @@ async def _run_agent_claimed(
                 conv.get("system_prompt_override")
                 or _default_system_prompt(workspace, scheduled=scheduled)
             )
+
+    # #1383 review round: the shelf rides the TAIL on EVERY turn
+    # (frozen replays and freeze turns alike): the head stays
+    # byte-stable and shelf-free, so a changed selection can never
+    # ride into the head bytes. Appended after history at the tail
+    # slot below.
+    try:
+        _frozen_shelf_tail = await _shelf_block(
+            conversation_id, workspace, turn_user_text or "",
+            scheduled=scheduled,
+            model_override=model_override,
+            effort_override=effort_override,
+        )
+    except Exception:  # noqa: BLE001 - the shelf never breaks a turn
+        _frozen_shelf_tail = ""
 
     # Explicitly invoked skills (/s name or a chip): their instruction
     # bodies are appended to the system prompt for THIS turn only — never
@@ -6114,12 +6441,6 @@ async def _run_agent_claimed(
         notes = await _agents_notes_async(workspace)
         if notes:
             system_prompt = f"{system_prompt}\n\n---\n\n{notes}"
-
-        # Persistent per-project memory: the saved-memory index travels with
-        # the workspace across conversations, so read it fresh each turn too.
-        memory_notes = _memory_notes(workspace)
-        if memory_notes:
-            system_prompt = f"{system_prompt}\n\n---\n\n{memory_notes}"
 
         # Plan mode tells the model what it cannot do, so it plans instead of
         # hitting blocked-tool errors all turn.
@@ -6184,6 +6505,36 @@ async def _run_agent_claimed(
     except Exception:  # noqa: BLE001 - a failed read disarms the dial
         pass
     _spend_ceiling = _spend_box["ceiling"]
+
+    # ---- #1366: the handoff brief's pressure arm ----------------------------
+    # Default OFF: with no setting on this chat row, NOTHING below runs -
+    # no reads, no writes, byte-identical behavior (the issue's criterion
+    # 5). The step counter is reset per run so the cadence cap is per run.
+    _hb_enabled = False
+    try:
+        _hb_meta = await get_conversation_meta(conversation_id) or {}
+        _hb_enabled = bool(int(_hb_meta.get("handoff_brief_enabled") or 0))
+    except Exception:  # noqa: BLE001 - a failed read disarms the trigger
+        pass
+    # #1366 review: the automatic write rides the SAME posture decision the
+    # tool surface uses (get_schemas' local-interactive rule, execute_tool's
+    # posture guard): a scheduled fire never sees the pressure arm even when
+    # its chat row carries the setting - removing the schemas does not stop
+    # an automatic write that ignores them. The remote derivation mirrors
+    # get_schemas exactly (namespaced workspace -> its own device; else the
+    # legacy singleton).
+    _hb_host = (
+        remote_mod.remote_for_workspace(workspace)
+        if remote_mod.parse_ns(workspace) is not None
+        else remote_mod.get_remote()
+    )
+    _hb_remote_target = (_hb_host is not None
+                         or remote_mod.parse_ns(workspace) is not None
+                         or remote_mod.get_remote() is not None)
+    _hb_local_interactive = not scheduled and not _hb_remote_target
+    _hb_fired = False
+    _hb_last_step_at_fire = -HANDOFF_PRESSURE_STEP_CAP
+    _run_step_counter[conversation_id] = 0
 
     async def _spend_record(usage: dict | None, completion: int | None = None) -> None:
         """One settled model call's spend into the counter + live box.
@@ -6589,6 +6940,18 @@ async def _run_agent_claimed(
     # tail block and a mid-turn fold's rebuild dropped it for the rest of
     # the turn.
     _fold_tails_from = len(messages)
+    # #1383 review round: the frozen turn's fresh shelf block - after
+    # history, inside the tail region (rebuilt fresh every turn, never
+    # persisted into the head). Empty on non-frozen turns (the head path
+    # already carried it there).
+    if _frozen_shelf_tail:
+        messages.append({
+            "role": "user",
+            "content": (
+                "# Persistent memory (current shelf)\n\n"
+                + _frozen_shelf_tail
+            ),
+        })
     map_fragment = await _workspace_map_fragment(workspace)
     if map_fragment:
         messages.append({"role": "user", "content": map_fragment})
@@ -6893,6 +7256,9 @@ async def _run_agent_claimed(
                 yield _ndjson({"type": "stopped", "reason": "cancelled by user"})
                 return
 
+            # #1366: the live step counter for this run's brief stamps.
+            _run_step_counter[conversation_id] = int(_step)
+
             # #1342: the spend dial's boundary checks run at the TOP of
             # every step - a step boundary is the settled moment (never
             # mid-call). At 100% the next model call is refused and the
@@ -6955,6 +7321,12 @@ async def _run_agent_claimed(
             # (the system head and the live tail messages are kept; only the
             # conversation part is replaced) - a crash between the two writes
             # leaves a valid state (the next turn replays from the database).
+            # #1366 review: the pressure arm reads this boundary's
+            # measurement, and the block below runs ONLY with history -
+            # initialize it for EVERY boundary so a fresh-context run with
+            # the setting ON skips the trigger instead of raising
+            # UnboundLocalError inside the step loop.
+            _hb_measured: int | None = None
             if include_history:
                 try:
                     # #1208 review: a committed fold still waiting for its
@@ -7050,6 +7422,14 @@ async def _run_agent_claimed(
                                 conversation_id, _compaction_model
                             )
                         )
+                    # #1366 review: the pressure arm's reading of this
+                    # boundary is the CALCULATED measurement - after the
+                    # estimate fallback and the incremental-row slice,
+                    # never the pre-fold snapshot. A usage-less turn used
+                    # to skip the trigger entirely (the snapshot was
+                    # None), and rows added since the last call were
+                    # excluded from the reading.
+                    _hb_measured = _measured
                     if _measured is not None:
                         # #1212: lifecycle events stream live (the drain
                         # helper yields them as the engine emits them).
@@ -7175,6 +7555,109 @@ async def _run_agent_claimed(
                 except Exception as e:  # noqa: BLE001 - the check must not break the turn
                     log.warning("mid_turn_fold_check_failed: %s", e)
 
+            # #1366: the pressure brief. At the TOP of the step (a step
+            # boundary - never mid-call, the steering discipline), when
+            # the chat's setting is ON and the measured context crosses
+            # HANDOFF_PRESSURE_THRESHOLD of the effective window, write
+            # ONE brief and CONTINUE (write-and-continue is the settled
+            # default, owner ruling Q2 - the run never parks here). The
+            # cadence cap bounds rewrites of a long run; one fire per run
+            # bounds the whole turn. A failed write is logged and dropped:
+            # the trigger never breaks the turn.
+            if (_hb_enabled and _hb_local_interactive and not _hb_fired
+                    and _step - _hb_last_step_at_fire >= HANDOFF_PRESSURE_STEP_CAP
+                    and _hb_measured is not None):
+                try:
+                    from backend.agent import context_window as _cwm_hb
+                    from backend.agent import tools as _tools_hb
+
+                    _hb_bare, _hb_base, _hb_key = _cwm_hb.split_model_route(
+                        _compaction_model, dict(load_config())
+                    )
+                    _hb_win = await _cwm_hb.get_context_window(
+                        _hb_bare, dict(load_config()),
+                        api_base=_hb_base, api_key=_hb_key,
+                    )
+                    _hb_eff = _compaction_mod.effective_context_window(
+                        _hb_win or 0,
+                        _compaction_mod.DEFAULT_OUTPUT_RESERVE_TOKENS,
+                        _compaction_mod.DEFAULT_OUTPUT_SAFETY_MARGIN_TOKENS,
+                    )
+                    if _hb_eff > 0 and _hb_measured >= _hb_eff * HANDOFF_PRESSURE_THRESHOLD:
+                        _hb_fired = True
+                        _hb_last_step_at_fire = int(_step)
+                        # #1366 review: never clobber a stored brief with
+                        # placeholders - a manual brief's Settled/Done/Traps
+                        # survive the pressure write. Existing sections win;
+                        # pressure text only fills what is missing.
+                        _hb_prev = await _tools_hb.get_stored_brief_sections(
+                            conversation_id
+                        )
+                        # #1366 review round 5 (owed demand): an AMBIGUOUS
+                        # stored body (False - the brief exists but does
+                        # not parse) is PRESERVED, never overwritten with
+                        # placeholders: the stored text is the owner's,
+                        # and a lossy reconstruction of an unreadable
+                        # brief destroys it. The pressure write is skipped
+                        # for that chat this tick (the brief stays as it
+                        # is; a later deliberate write owns it). None (no
+                        # brief yet) and dict (parsed) proceed as before.
+                        _hb_preserve = _hb_prev is False
+                        _hb_prev = {} if _hb_prev is False else (_hb_prev or {})
+                        _hb_fallback = {
+                            "goal": "see the transcript",
+                            "settled": "none recorded",
+                            "done": "none recorded",
+                            "open": (
+                                "This chat hit the context-pressure "
+                                "threshold; the run continued. Read the "
+                                "transcript for the live state."
+                            ),
+                            "traps": "none recorded",
+                            "resume": (
+                                "Continue from the transcript; this "
+                                "brief was written by the pressure "
+                                "trigger, not by a deliberate handoff."
+                            ),
+                        }
+                        _hb_sections = {
+                            sec: str(_hb_prev.get(sec) or "").strip()
+                            or _hb_fallback[sec]
+                            for sec in ("goal", "settled", "done", "open",
+                                        "traps", "resume")
+                        }
+                        if _hb_preserve:
+                            # #1366 review round 5 (owed demand): the
+                            # stored brief's body is ambiguous (exists but
+                            # does not parse). PRESERVE it - the pressure
+                            # write is skipped for this tick; the stored
+                            # text stays the owner's, never replaced by a
+                            # lossy placeholder reconstruction. A later
+                            # deliberate write owns the brief.
+                            log.info(
+                                "handoff_pressure_brief_skipped conv=%s: "
+                                "stored brief body is ambiguous - "
+                                "preserving it, no placeholder overwrite",
+                                conversation_id,
+                            )
+                            _hb_fired = False
+                        else:
+                            _hb_res = await _tools_hb.write_handoff_brief(
+                                workspace,
+                                goal=str((conv or {}).get("session_goal") or "")
+                                or "auto pressure brief (context threshold crossed)",
+                                sections=_hb_sections,
+                                conversation_id=conversation_id,
+                            )
+                            if _hb_res.get("error"):
+                                log.warning(
+                                    "handoff_pressure_brief_failed conv=%s: %s",
+                                    conversation_id, _hb_res["error"],
+                                )
+                                _hb_fired = False
+                except Exception as e:  # noqa: BLE001 - never break the turn
+                    log.warning("handoff_pressure_check_failed conv=%s: %s",
+                                conversation_id, e)
 
             # #1208 review: overflow settlements below are automatic
             # give-ups, not user Stops (a real Stop raises ModelCancelled
@@ -9987,7 +10470,17 @@ async def _run_agent_claimed(
                 await _record_parent_tool(
                     name, args, result, turn_workspace, duration_ms=duration_ms
                 )
+                # #1362: the witness layer rides the tool result - the
+                # executor attached it; the model sees it inside the
+                # same result its write already returns, as one extra
+                # line the model-facing serialization carries.
+                _witness = (
+                    result.pop("witness", None)
+                    if isinstance(result, dict) else None
+                )
                 result_str = _clip_result_str(result)
+                if _witness:
+                    result_str = f"{result_str}\n{_witness}"
                 # A tool that attached an image (view_image) becomes a
                 # multimodal parts list for the live LLM call.
                 image_rel = result.get("image") if isinstance(result, dict) else None
@@ -10197,6 +10690,14 @@ async def _run_agent_claimed(
                         # parent's ceiling does NOT silently include
                         # children (the child's spend still counts into
                         # the shared per-conversation token counter).
+                        # #1383: the parent's cached shelf selection and
+                        # task text - subs inherit the parent's shelf; a
+                        # spawn whose prompt differs gets one selector
+                        # call of its own.
+                        shelf_selection=await _shelf_selection_now(
+                            conversation_id
+                        ),
+                        parent_task_text=turn_user_text or "",
                     )
                 )
 
@@ -10623,3 +11124,7 @@ async def _run_agent_claimed(
             # cancellation during persistence still releases it.
             _cancel_events.pop(conversation_id, None)
             _steer_flags.pop(conversation_id, None)
+            # #1366: the run's live step counter goes with it - a later
+            # run re-arms its own (the brief's last_step outside a run
+            # stamps 0 by contract).
+            _run_step_counter.pop(conversation_id, None)

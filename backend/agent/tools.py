@@ -19,6 +19,7 @@ import time
 from pathlib import Path
 
 from backend.agent import todo as todo_mod
+from backend.agent import journal as journal_mod
 from backend.agent.shell import resolve_git_bash
 
 
@@ -570,7 +571,10 @@ HELP_DOCS: dict = {
         "Overwrites the entire file - read it first if you need to "
         "preserve content you haven't seen. Creates parent "
         "directories. Relative paths resolve against the workspace; "
-        "absolute paths are used as-is."
+        "absolute paths are used as-is. The result may carry one "
+        "witness line when another chat wrote this file recently and "
+        "its changes are still uncommitted - read it before trusting "
+        "the file is yours alone."
     ),
     "edit_file": (
         "Replaces the FIRST exact occurrence of old_text; it must be "
@@ -815,9 +819,9 @@ _SEND_NOTE_SCHEMA = {
             "the note. Target by the peer's NAME as list_peers shows it "
             "(a unique name resolves; an ambiguous or unknown name is "
             "refused with the candidate list), or by conversation id as "
-            "a precision fallback. Optional workspace: a RELATED "
-            "workspace of this one only (the link must exist in BOTH "
-            "directions); the note reaches an existing idle agent chat "
+            "a precision fallback. Optional workspace: ANY other real "
+            "workspace (the Default pseudo-workspace cannot be targeted); "
+            "the note reaches an existing idle agent chat "
             "there, or creates an ordinary chat when nothing fits. Cap: "
             "4,000 characters and 5 notes per minute per sender - a "
             "refusal is returned in the tool result; nothing queues "
@@ -841,8 +845,12 @@ _SEND_NOTE_SCHEMA = {
                 "workspace": {
                     "type": "string",
                     "description": (
-                        "Optional: a RELATED workspace to reach across "
-                        "into. Omit for the sender's own workspace."
+                        "Optional: another real workspace to reach "
+                        "across into (any workspace may note any "
+                        "workspace the app knows - the sidebar registry "
+                        "or a workspace an existing chat lives in; an "
+                        "unknown path is refused). Omit for the sender's "
+                        "own workspace."
                     ),
                 },
             },
@@ -902,6 +910,151 @@ _WATCH_RUN_SCHEMA = {
 }
 WATCH_TOOLS = ("watch_run",)
 _WATCH_TOOL_NAMES = set(WATCH_TOOLS)
+
+# #1366: the handoff brief. Two tools - write_handoff_brief (this chat's
+# own six-section brief, one row, overwritten) and read_handoff_brief
+# (this chat's brief, or a peer's brief in THIS workspace). Same v1 scope
+# decision as the peer pair and the watch: interactive local parent chats
+# only (get_schemas strips both for scheduled fires and remote sessions;
+# sub-agents stay excluded via subagents._ALWAYS_EXCLUDED - the body's
+# "no sub-agent briefs" cut).
+_WRITE_HANDOFF_BRIEF_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "write_handoff_brief",
+        "description": (
+            "Write this chat's handoff brief: a durable baton pass for "
+            "whoever comes next (a resumed run, a fresh chat in this "
+            "workspace, a scheduled agent). One brief per chat, overwritten "
+            "on every write - newest wins. All six sections are required; "
+            "a section with nothing to say must say 'none'. The brief is a "
+            "map, not the territory: no transcript copying. A transcript "
+            "receipt line ('wrote handoff brief') marks the write."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "goal": {
+                    "type": "string",
+                    "description": (
+                        "What this chat was asked to do, in the owner's "
+                        "words where possible (one or two sentences)."
+                    ),
+                },
+                "sections": {
+                    "type": "object",
+                    "description": (
+                        "The six fixed sections. Each must be non-empty or "
+                        "explicitly 'none'."
+                    ),
+                    "properties": {
+                        "goal": {
+                            "type": "string",
+                            "description": (
+                                "The goal, in the owner's words where "
+                                "possible (may repeat the goal argument)."
+                            ),
+                        },
+                        "settled": {
+                            "type": "string",
+                            "description": (
+                                "Decisions and rulings that shape the work, "
+                                "with pointers (issue numbers, ADR numbers, "
+                                "file paths)."
+                            ),
+                        },
+                        "done": {
+                            "type": "string",
+                            "description": (
+                                "What landed, with verifiable evidence "
+                                "lines (commit, merged PR, file written)."
+                            ),
+                        },
+                        "open": {
+                            "type": "string",
+                            "description": (
+                                "What remains, in priority order."
+                            ),
+                        },
+                        "traps": {
+                            "type": "string",
+                            "description": (
+                                "Things that bit this run: environment "
+                                "quirks, commands that must run a certain "
+                                "way, files that must not be touched."
+                            ),
+                        },
+                        "resume": {
+                            "type": "string",
+                            "description": (
+                                "The exact next actions, ordered. Written "
+                                "so a stranger can execute them without "
+                                "asking questions."
+                            ),
+                        },
+                    },
+                    "required": [
+                        "goal", "settled", "done", "open", "traps", "resume",
+                    ],
+                },
+            },
+            "required": ["goal", "sections"],
+        },
+    },
+}
+_READ_HANDOFF_BRIEF_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "read_handoff_brief",
+        "description": (
+            "Read handoff briefs (read-only). No arguments: this chat's own "
+            "brief. With target_conversation_id: that chat's brief - same "
+            "workspace only. Before acting on a brief, compare its timestamp "
+            "and last step against the current state and report staleness: "
+            "Settled is constraints; Resume is instructions."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "target_conversation_id": {
+                    "type": "integer",
+                    "description": (
+                        "Optional: another chat's conversation id (as the "
+                        "list shows it). Omit for this chat's own brief."
+                    ),
+                },
+            },
+        },
+    },
+}
+_LIST_HANDOFF_BRIEFS_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "list_handoff_briefs",
+        "description": (
+            "List the handoff briefs of this workspace (read-only), "
+            "newest first: conversation id, title, goal preview, "
+            "updated_at and last step per entry. The rescue chat's "
+            "first move: pick a target, then read its brief with "
+            "read_handoff_brief."
+        ),
+        "parameters": {"type": "object", "properties": {}},
+    },
+}
+HANDOFF_TOOLS = (
+    "write_handoff_brief", "read_handoff_brief",
+    "list_handoff_briefs",
+)
+_HANDOFF_TOOL_NAMES = set(HANDOFF_TOOLS)
+# #1366 review: the listing is workspace-scoped - it carries NO
+# conversation identity (its schema has no conversation parameter).
+# The dispatch injection set below covers only the read/write pair;
+# injecting conversation_id into the listing executor failed argument
+# binding on EVERY dispatched call.
+_HANDOFF_CONTEXT_TOOLS = frozenset({
+    "write_handoff_brief", "read_handoff_brief",
+})
+_HANDOFF_SECTIONS = ("goal", "settled", "done", "open", "traps", "resume")
 
 # #1462: the shared agent board. Two schemas - read_board (free read of the
 # newest entries on this workspace's board) and post_board (one entry per
@@ -1705,10 +1858,19 @@ async def _run_capturing(
 
 
 async def _create_bash_process(
-    command: str, cwd: Path, env: dict, *, windows: bool | None = None
+    command: str, cwd: Path, env: dict, *, windows: bool | None = None,
+    creationflags: int | None = None,
 ):
-    """Start the command in Git Bash on Windows when its wrapper is available."""
+    """Start the command in Git Bash on Windows when its wrapper is available.
+
+    creationflags (#1359 review): extra Windows process flags (e.g.
+    BELOW_NORMAL_PRIORITY_CLASS for a sentinel watch). OR-ed into the
+    no-window flag on both spawn branches - a second creationflags keyword
+    would collide. POSIX ignores it (subprocess accepts but drops it)."""
     windows = os.name == "nt" if windows is None else windows
+    flags = dict(_NO_WINDOW)
+    if creationflags:
+        flags["creationflags"] = flags.get("creationflags", 0) | int(creationflags)
     if windows:
         bash = resolve_git_bash(env)
         if bash:
@@ -1719,7 +1881,7 @@ async def _create_bash_process(
                     env=env,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.STDOUT,
-                    **_NO_WINDOW, **_NEW_SESSION,
+                    **flags, **_NEW_SESSION,
                 )
             except OSError:
                 # Only startup failure may fall back. Never rerun a failed
@@ -1731,7 +1893,7 @@ async def _create_bash_process(
         env=env,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
-        **_NO_WINDOW, **_NEW_SESSION,
+        **flags, **_NEW_SESSION,
     )
 
 
@@ -1847,8 +2009,46 @@ async def read_file(
         return {"error": str(e)}
 
 
-async def write_file(workspace: str, path: str, content: str) -> dict:
-    """Write content to a file (create parent dirs); full overwrite."""
+# #1362: the journal wrappers. Every journal interaction on the write
+# path goes through one of these - a journal failure (table gone, disk
+# gone, corrupt store) degrades the witness layer to nothing and NEVER
+# fails the tool write itself (issue acceptance criterion 7).
+async def _journal_begin(workspace: str, conversation_id, path: str):
+    try:
+        return await journal_mod.begin_witness(workspace, conversation_id, path)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+async def _journal_settle(pending, workspace: str):
+    try:
+        return await journal_mod.settle_witness(pending, workspace)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+async def _journal_record(
+    workspace: str, conversation_id, p: Path, kind: str
+) -> None:
+    try:
+        await journal_mod.record_write(
+            workspace, conversation_id,
+            journal_mod._rel_key(workspace, p), kind, p,
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
+async def write_file(workspace: str, path: str, content: str,
+                       conversation_id: int | None = None,
+                       _no_journal: bool = False) -> dict:
+    """Write content to a file (create parent dirs); full overwrite.
+
+    `_no_journal` is the remote-exec marker (backend/main.py's
+    api_remote_exec): a write executed on a peer's behalf never
+    journals on this host. It is never a tool argument - the dispatch
+    funnel drops unknown keys from model-supplied arguments.
+    """
     p = resolve_path(workspace, path)
     if p.exists():
         special = _reject_special(p)
@@ -1856,18 +2056,38 @@ async def write_file(workspace: str, path: str, content: str) -> dict:
             return special
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
+        # #1362: the witness check runs AFTER this write lands and BEFORE
+        # the journal append - no await may sit between the write and
+        # the record (a pre-write check would let another conversation's
+        # write slip in between validation and mutation). The check
+        # still consults the prior writer's state: the journal row is
+        # appended after, so the newest row at check time is theirs.
+        # The hash-match silence settles against that entry: identical
+        # content changes nothing on top of the prior writer's state.
         p.write_text(content, encoding="utf-8")
-        return {
+        out = {
             "path": path,
             "bytes_written": p.stat().st_size,
             "lines_written": len(content.splitlines()),
         }
+        pending = None if _no_journal else await _journal_begin(
+            workspace, conversation_id, path)
+        witness = await _journal_settle(pending, workspace)
+        if witness:
+            out["witness"] = witness
+        if not _no_journal:
+            await _journal_record(workspace, conversation_id, p, "write")
+        return out
     except Exception as e:  # noqa: BLE001
         return {"error": str(e)}
 
 
-async def edit_file(workspace: str, path: str, old_text: str, new_text: str) -> dict:
-    """Exact-match single replacement; fails loudly on ambiguity or no match."""
+async def edit_file(workspace: str, path: str, old_text: str, new_text: str,
+                     conversation_id: int | None = None,
+                     _no_journal: bool = False) -> dict:
+    """Exact-match single replacement; fails loudly on ambiguity or no match.
+
+    `_no_journal`: the remote-exec marker (see write_file)."""
     p = resolve_path(workspace, path)
     if not p.exists():
         return {"error": f"File not found: {path}"}
@@ -1875,6 +2095,14 @@ async def edit_file(workspace: str, path: str, old_text: str, new_text: str) -> 
     if special is not None:
         return special
     try:
+        # #1362: the witness check runs BEFORE the snapshot read. The
+        # check itself is the only await ahead of the mutation: everything
+        # after it - the read, the match checks, the write - is synchronous,
+        # so no concurrent asyncio task can slip a different snapshot in
+        # between validation and mutation (a check-after-read window let a
+        # concurrent edit land, then this call wrote its stale text back).
+        pending = None if _no_journal else await _journal_begin(
+            workspace, conversation_id, path)
         text = p.read_text(encoding="utf-8")
         count = text.count(old_text)
         if count == 0:
@@ -1882,7 +2110,13 @@ async def edit_file(workspace: str, path: str, old_text: str, new_text: str) -> 
         if count > 1:
             return {"error": f"old_text matches {count} locations; must be unique", "path": path}
         p.write_text(text.replace(old_text, new_text, 1), encoding="utf-8")
-        return {"path": path, "replaced": 1}
+        out = {"path": path, "replaced": 1}
+        witness = await _journal_settle(pending, workspace)
+        if witness:
+            out["witness"] = witness
+        if not _no_journal:
+            await _journal_record(workspace, conversation_id, p, "edit")
+        return out
     except Exception as e:  # noqa: BLE001
         return {"error": str(e)}
 
@@ -1897,48 +2131,109 @@ IGNORED_DIRS = {
 }
 
 
-async def create_file(workspace: str, path: str, content: str) -> dict:
-    """Create a new file; refuses to clobber an existing one."""
+async def create_file(workspace: str, path: str, content: str,
+                       conversation_id: int | None = None,
+                       _no_journal: bool = False) -> dict:
+    """Create a new file; refuses to clobber an existing one.
+
+    `_no_journal`: the remote-exec marker (see write_file)."""
     p = resolve_path(workspace, path)
-    if p.exists():
-        return {"error": f"File already exists: {path}. Use write_file to overwrite."}
     try:
+        # #1362: the witness check runs BEFORE the existence check - the
+        # check is the only await ahead of the mutation, and the exists()
+        # check, the mkdir, and the write are synchronous after it, so a
+        # concurrent create landing during the check cannot pass this
+        # call's check and clobber its write (or vice versa).
+        pending = None if _no_journal else await _journal_begin(
+            workspace, conversation_id, path)
+        if p.exists():
+            return {"error": f"File already exists: {path}. Use write_file to overwrite."}
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(content, encoding="utf-8")
-        return {"path": path, "bytes_written": p.stat().st_size}
+        out = {"path": path, "bytes_written": p.stat().st_size}
+        witness = await _journal_settle(pending, workspace)
+        if witness:
+            out["witness"] = witness
+        if not _no_journal:
+            await _journal_record(workspace, conversation_id, p, "write")
+        return out
     except Exception as e:  # noqa: BLE001
         return {"error": str(e)}
 
 
-async def delete_file(workspace: str, path: str) -> dict:
-    """Delete a file or an empty directory inside the workspace."""
+async def delete_file(workspace: str, path: str,
+                       conversation_id: int | None = None,
+                       _no_journal: bool = False) -> dict:
+    """Delete a file or an empty directory inside the workspace.
+
+    `_no_journal`: the remote-exec marker (see write_file)."""
     p = resolve_path(workspace, path)
     if p == workspace_root(workspace):
         return {"error": "Refusing to delete the workspace root"}
-    if not p.exists():
-        return {"error": f"Not found: {path}"}
     try:
+        # #1362: the witness check runs on the path being REMOVED - the
+        # journal row the prior conversation left is the story this
+        # deletion erases, so its witness line rides the result. The
+        # check is the only await ahead of the mutation: the existence
+        # check and the unlink/rmdir are synchronous after it, so nothing
+        # a concurrent call writes can slip between validation and removal.
+        pending = None if _no_journal else await _journal_begin(
+            workspace, conversation_id, path)
+        if not p.exists():
+            return {"error": f"Not found: {path}"}
         if p.is_dir():
             p.rmdir()  # only empty dirs; non-empty needs explicit bash rm -rf
-            return {"path": path, "deleted": "directory (empty)"}
-        p.unlink()
-        return {"path": path, "deleted": True}
+            out = {"path": path, "deleted": "directory (empty)"}
+        else:
+            p.unlink()
+            out = {"path": path, "deleted": True}
+        witness = await _journal_settle(pending, workspace)
+        if witness:
+            out["witness"] = witness
+        if not _no_journal:
+            await _journal_record(workspace, conversation_id, p, "delete")
+        return out
     except OSError as e:
         return {"error": str(e)}
 
 
-async def move_file(workspace: str, src: str, dst: str) -> dict:
-    """Move/rename within the workspace."""
+async def move_file(workspace: str, src: str, dst: str,
+                     conversation_id: int | None = None,
+                     _no_journal: bool = False) -> dict:
+    """Move/rename within the workspace.
+
+    `_no_journal`: the remote-exec marker (see write_file)."""
     s = resolve_path(workspace, src)
     d = resolve_path(workspace, dst)
-    if not s.exists():
-        return {"error": f"Source not found: {src}"}
-    if d.exists():
-        return {"error": f"Destination already exists: {dst}"}
     try:
+        # #1362: a move journals BOTH endpoints - the source path's last
+        # entry records the move away, and the destination's prior writer
+        # is who the witness names. Both witness checks run FIRST, and
+        # every existence check, the mkdir, and the rename are
+        # synchronous after the last one - no await can separate the
+        # checks from the rename, so a concurrent call cannot land a
+        # destination between the check and the move.
+        pending_dst = None if _no_journal else await _journal_begin(
+            workspace, conversation_id, dst)
+        pending_src = None if _no_journal else await _journal_begin(
+            workspace, conversation_id, src)
+        if not s.exists():
+            return {"error": f"Source not found: {src}"}
+        if d.exists():
+            return {"error": f"Destination already exists: {dst}"}
         d.parent.mkdir(parents=True, exist_ok=True)
         s.rename(d)
-        return {"src": src, "dst": dst, "moved": True}
+        out = {"src": src, "dst": dst, "moved": True}
+        witness = await _journal_settle(pending_dst, workspace)
+        if witness:
+            out["witness"] = witness
+        witness_src = await _journal_settle(pending_src, workspace)
+        if witness_src:
+            out["witness"] = f"{out['witness']}; {witness_src}" if out.get("witness") else witness_src
+        if not _no_journal:
+            await _journal_record(workspace, conversation_id, d, "move")
+            await _journal_record(workspace, conversation_id, s, "move")
+        return out
     except OSError as e:
         return {"error": str(e)}
 
@@ -1950,9 +2245,10 @@ async def move_file(workspace: str, src: str, dst: str) -> dict:
 # (detached.deliver_notices for an idle receiver) - v1 ships WITHOUT a
 # durable spine by design (the #1261 events table stays dead). Caps:
 # 4,000 characters per note, 5 notes per sender per minute (counted per
-# sender across ALL targets). Cross-workspace reach crosses the
-# related-workspaces gate ONLY, and only when the link exists in BOTH
-# directions (the owner's grill ruling 2026-12-30).
+# sender across ALL targets). #1473 (owner ruling): cross-workspace
+# reach has NO config prerequisite - any real (non-Default) sender
+# workspace may target any real workspace path (the related-workspaces
+# gate of 2026-12-30 is retired).
 PEER_NOTE_MAX_CHARS = 4000
 PEER_NOTE_BURST_MAX = 5
 PEER_NOTE_BURST_WINDOW_S = 60.0
@@ -2338,19 +2634,20 @@ async def send_note(
     Targeting is name-first (the owner's grill ruling): the target is the
     peer's NAME as list_peers shows it, resolved uniquely; a conversation
     id works as the precision fallback. An optional target workspace
-    crosses the related-workspaces gate (BOTH directions required) and
-    prefers an existing idle agent chat there, creating an ordinary chat
-    only when nothing fits.
+    reaches ANY other real workspace (#1473: the related-workspaces
+    gate is retired - any real sender workspace may target any real
+    workspace path) and prefers an existing idle agent chat there,
+    creating an ordinary chat only when nothing fits.
 
     Delivery: a running receiver gets one queue item carrying the note
     (drains at its next step boundary as a labeled peer-note row); an
     idle receiver gets the detached follow-up turn carrying the note.
-    Refusals (oversize, burst cap, unknown/ambiguous target, unlinked
-    workspace, missing sender context) come back as tool-result errors -
+    Refusals (oversize, burst cap, unknown/ambiguous target, Default
+    target, missing sender context) come back as tool-result errors -
     the sender's run survives every refusal and nothing queues silently.
     """
     from backend.db.database import (
-        list_conversations, normalize_workspace, get_related_workspaces,
+        list_conversations, normalize_workspace,
     )
 
     text = str(text or "")
@@ -2399,7 +2696,7 @@ async def send_note(
         return {
             "error": (
                 "cannot target the Default pseudo-workspace: it has no "
-                "related-workspace links and no chats of its own to name. "
+                "chats of its own to name. "
                 "Name a real workspace path, or omit the workspace "
                 "parameter to stay in the sender's own workspace."
             )
@@ -2408,50 +2705,19 @@ async def send_note(
         target_ws = sender_ws
 
     if target_ws != sender_ws:
-        # Cross-workspace reach: the related-workspaces config is the ONLY
-        # gate, and the link must exist in BOTH directions (the owner's
-        # grill ruling: no silent one-way trap where the reply path dies).
-        if sender_ws is None or target_ws is None:
+        # Cross-workspace reach (#1473, owner ruling): ANY real sender
+        # workspace may target ANY real workspace path - the
+        # related-workspaces gate is retired. The Default
+        # pseudo-workspace stays refused as both target (above) and
+        # sender (here: there is nothing to reach FROM).
+        if sender_ws is None:
             _peer_burst_release(int(conversation_id), _burst_stamp)
             return {
                 "error": (
                     f"cannot reach workspace '{workspace_target}': the "
-                    "Default pseudo-workspace has no related-workspace "
-                    "links. Name a real workspace path, or omit the "
-                    "workspace parameter to stay in the sender's own "
-                    "workspace."
-                )
-            }
-        # Review round 3 (CodeRabbit): a raised related-workspace read is
-        # a pre-delivery failure like any other - the reservation is
-        # released on the exception path too (the stamp was taken before
-        # the first await; stranding it on a raised read let five lookup
-        # failures lock out a valid note). The gate refusals below keep
-        # their own releases.
-        try:
-            fwd = await get_related_workspaces(sender_ws)
-            back = await get_related_workspaces(target_ws)
-        except Exception as e:  # noqa: BLE001
-            _peer_burst_release(int(conversation_id), _burst_stamp)
-            return {"error": f"peer lookup failed: {e}"}
-        if target_ws not in fwd:
-            _peer_burst_release(int(conversation_id), _burst_stamp)
-            return {
-                "error": (
-                    f"workspace '{target_ws}' is not related to the "
-                    "sender's workspace. Cross-workspace notes only cross "
-                    "configured related-workspace links."
-                )
-            }
-        if sender_ws not in back:
-            _peer_burst_release(int(conversation_id), _burst_stamp)
-            return {
-                "error": (
-                    f"workspace '{target_ws}' does not list the sender's "
-                    "workspace as related: the link must exist in BOTH "
-                    "directions for cross-workspace notes (a one-way link "
-                    "would strand the reply path). Add the reverse link, "
-                    "or deliver same-workspace instead."
+                    "Default pseudo-workspace cannot send cross-workspace "
+                    "notes (there is nothing to reach FROM). Name a real "
+                    "workspace path, or deliver same-workspace instead."
                 )
             }
         result = await _send_note_cross_workspace(
@@ -2473,19 +2739,69 @@ async def send_note(
     return result
 
 
+async def _known_target_workspace(
+    target_ws: str, by_id: dict,
+) -> tuple[set, str | None]:
+    """The known-workspace set for a cross-workspace target (#1486
+    review round): registry rows from list_workspaces() PLUS the
+    workspaces of existing conversations (a remote-namespace path is a
+    legitimate target but never gets a registry row). Returns
+    (known_paths, refusal) - refusal is None when target_ws is known,
+    and a caller-facing error string otherwise (a raised registry read
+    is a refusal too, never an exception: the caller's error branch
+    releases the burst reservation)."""
+    from backend.db.database import list_workspaces, normalize_workspace
+
+    known: set[str] = set()
+    try:
+        rows = await list_workspaces()
+    except Exception as e:  # noqa: BLE001 - a failed read refuses
+        return set(), (
+            f"cannot verify workspace '{target_ws}': the workspace "
+            f"registry could not be read ({e}). The note was not sent."
+        )
+    for r in rows:
+        ws = normalize_workspace(r.get("path"))
+        if ws is not None:
+            known.add(ws)
+    for conv in by_id.values():
+        ws = normalize_workspace(conv.get("workspace"))
+        if ws is not None:
+            known.add(ws)
+    if target_ws in known:
+        return known, None
+    listing = ", ".join(f"'{p}'" for p in sorted(known)) or "(none)"
+    return known, (
+        f"unknown workspace '{target_ws}': YAAH knows no workspace by "
+        f"that path and no chat lives there. Nothing was sent and no "
+        f"chat was created. Known workspaces: {listing}."
+    )
+
+
 async def _send_note_cross_workspace(
     target: str, text: str, sender_ws: str | None, target_ws: str,
     sender_id: int, sender_name: str, by_id: dict,
 ) -> dict:
-    """The cross-workspace branch (the gate already passed): prefer an
+    """The cross-workspace branch (#1473: any real sender workspace may
+    target any real workspace path - the related-workspaces gate is
+    retired): prefer an
     existing idle agent chat in the target workspace; create an ordinary
     chat there only when nothing fits (the owner's grill ruling 1). The
     receiving chat appears there as an ordinary chat - the labeled
     peer-note row in its transcript is the only trace (owner-opacity)."""
     from backend.db.database import (
-        list_agents, create_conversation,
+        list_agents, create_conversation, list_workspaces,
     )
     from backend.agent import loop as loop_mod
+
+    # #1486 review round (CodeRabbit): with the related-workspaces gate
+    # retired, normalize_workspace alone admits ANY mistyped path - and
+    # the no-fit fallback below would file a new chat under it, scoped
+    # to a directory the user never opened. Validate target_ws against
+    # the workspaces YAAH knows before selecting or creating a chat.
+    known, unknown_err = await _known_target_workspace(target_ws, by_id)
+    if unknown_err:
+        return {"error": unknown_err}
 
     # Prefer an existing idle agent chat there.
     candidates: list[dict] = []
@@ -2612,9 +2928,8 @@ def _resolve_and_deliver(
                 "error": (
                     f"conversation {target} is not in the sender's "
                     "workspace. Same-workspace notes stay in this "
-                    "workspace; name a related workspace explicitly to "
-                    "reach across (the link must exist in both "
-                    "directions)."
+                    "workspace; name the target workspace explicitly to "
+                    "reach across."
                 )
             }
         return _deliver_peer_note_sync(
@@ -5000,6 +5315,248 @@ EXECUTORS["post_board"] = post_board
 
 SCHEMAS = {s["function"]["name"]: s for s in TOOLS_SCHEMA}
 
+# ---- #1366: the handoff brief executors -------------------------------------
+
+_HANDOFF_HEADER = (
+    "Handoff brief. Settled is constraints; Resume is instructions; "
+    "verify against current state before acting."
+)
+
+
+def _handoff_current_step(conversation_id: int) -> int:
+    """The step stamp for a brief write: the live step counter of this
+    conversation's running turn when one is readable, else 0 (the brief's
+    updated_at timestamp is the primary staleness carrier; last_step is
+    the secondary). Never raises."""
+    from backend.agent import loop as loop_mod
+
+    getter = getattr(loop_mod, "handoff_current_step", None)
+    if getter is not None:
+        try:
+            return int(getter(conversation_id))
+        except Exception:  # noqa: BLE001
+            pass
+    return 0
+
+
+async def write_handoff_brief(
+    workspace: str, goal: str, sections: dict,
+    conversation_id: int | None = None,
+) -> dict:
+    """#1366: write (or overwrite) this chat's handoff brief. One row,
+    six fixed sections, each non-empty or explicitly 'none' (a missing
+    or blank section refuses the WHOLE write - a failed write leaves no
+    row and no broken state, the issue's criterion 6). The receipt line
+    is one system row tagged meta.handoff_brief: FTS5 indexes it through
+    the messages trigger, and the UI renders it as a labeled chip."""
+    from backend.db.database import upsert_handoff_brief, add_message
+
+    if conversation_id is None:
+        return {"error": "no conversation context for this call"}
+    goal = str(goal or "").strip()
+    if not goal:
+        return {"error": "goal is required"}
+    sections = sections if isinstance(sections, dict) else {}
+    cleaned = {}
+    missing = []
+    for sec in _HANDOFF_SECTIONS:
+        text = str(sections.get(sec) or "").strip()
+        if not text:
+            missing.append(sec)
+            continue
+        cleaned[sec] = text
+    if missing:
+        return {
+            "error": (
+                "handoff brief refused: section(s) missing or empty: "
+                + ", ".join(missing)
+                + ". Every section must be non-empty or explicitly 'none'."
+            )
+        }
+    lines = [_HANDOFF_HEADER, ""]
+    for sec in _HANDOFF_SECTIONS:
+        lines.append(f"== {sec.capitalize()} ==")
+        lines.append(cleaned[sec])
+        lines.append("")
+    body = "\n".join(lines).rstrip() + "\n"
+    # #1366 review: the brief row and its receipt commit in ONE
+    # transaction - a failed receipt leaves the PREVIOUS brief intact
+    # (no half-state where the brief is overwritten but the write
+    # reports an error). open_db rolls the whole transaction back on
+    # any exception; the caller owns the commit.
+    from backend.db.database import open_db
+
+    try:
+        async with open_db() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            await upsert_handoff_brief(
+                int(conversation_id), goal, body,
+                _handoff_current_step(int(conversation_id)),
+                db=db,
+            )
+            await add_message(
+                int(conversation_id), "system", "wrote handoff brief",
+                meta={"handoff_brief": {
+                    "conversation_id": int(conversation_id),
+                    "goal": goal[:200],
+                }},
+                db=db,
+            )
+            await db.commit()
+    except Exception as e:  # noqa: BLE001
+        return {"error": f"handoff brief write failed: {e}"}
+    return {"ok": True, "conversation_id": int(conversation_id)}
+
+
+async def get_stored_brief_sections(
+    conversation_id: int,
+) -> dict | None | bool:
+    """#1366 review (round 5 owed demand): the stored brief's six
+    sections, parsed back out of its body - the pressure arm's
+    preservation input. THREE answers, never two:
+
+    - None: the chat has NO brief yet - the caller fills placeholders.
+    - False: a brief EXISTS but its body does not parse (a duplicated
+      header, an out-of-order header, a hand-edited row) - AMBIGUOUS.
+      The caller must PRESERVE the stored text, never overwrite it with
+      placeholders: an ambiguous body is still the owner's text, and a
+      lossy reconstruction is worse than the unreadable original.
+    - dict: the parsed sections.
+
+    Never raises; the pressure arm's outer guard still catches anything
+    unforeseen."""
+    from backend.db.database import get_handoff_brief
+
+    brief = await get_handoff_brief(int(conversation_id))
+    if brief is None:
+        return None
+    body = str(brief.get("body") or "")
+    lines = body.splitlines()
+    # #1366 review (round 3): parse the writer's exact layout, or return
+    # None - never a lossy reconstruction. The writer emits the header
+    # line, a blank line, then per section: the canonical header, the
+    # content, a blank separator. A body that does not carry that layout
+    # (a hand-edited or externally written row, a missing or duplicated
+    # header, an out-of-order header) is AMBIGUOUS: the safe answer is
+    # None, so the pressure arm falls back to its placeholders and the
+    # stored text is never replaced by a truncated parse.
+    if not lines or lines[0] != _HANDOFF_HEADER:
+        # A stored brief whose body does not carry the writer's header
+        # line is ambiguous, not missing: False (preserve), not None.
+        return False
+    idx = {}
+    for sec in _HANDOFF_SECTIONS:
+        header = f"== {sec.capitalize()} =="
+        # a duplicated header (the same canonical line twice) is
+        # ambiguous too - which occurrence owns the content?
+        positions = [i for i, ln in enumerate(lines)
+                     if i > 0 and ln == header]
+        if len(positions) != 1:
+            # Duplicated or missing header: ambiguous -> False.
+            return False
+        idx[sec] = positions[0]
+    order = [idx[sec] for sec in _HANDOFF_SECTIONS]
+    if order != sorted(order):
+        # headers out of order: not the writer's layout -> False.
+        return False
+    parsed: dict[str, str] = {}
+    for i, sec in enumerate(_HANDOFF_SECTIONS):
+        sec_start = idx[sec] + 1
+        sec_end = (idx[_HANDOFF_SECTIONS[i + 1]]
+               if i + 1 < len(_HANDOFF_SECTIONS) else len(lines))
+        # the content runs to the next canonical header (or the end);
+        # interior lines are kept verbatim, only the trailing blank
+        # separator is trimmed
+        chunk = lines[sec_start:sec_end]
+        while chunk and not chunk[-1].strip():
+            chunk.pop()
+        parsed[sec] = "\n".join(chunk).strip("\n")
+    # A parsed body with no content is still a stored (empty) brief -
+    # the empty dict answers "nothing to preserve"; the caller's
+    # placeholders fill every section.
+    return parsed
+
+
+async def list_handoff_briefs(workspace: str) -> dict:
+    """#1366 review (pre-merge check + tools.py:1015): the rescue
+    chat's listing - every brief in THIS workspace, newest first,
+    wrapping the existing workspace-scoped list_handoff_briefs
+    helper. Read-only: conversation id, title, goal preview,
+    timestamps and last step per entry, so a rescue chat picks a
+    target before it reads.
+    """
+    from backend.db.database import list_handoff_briefs as _list_db
+
+    rows = await _list_db(workspace)
+    return {
+        "briefs": [
+            {
+                "conversation_id": r.get("conversation_id"),
+                "title": str(r.get("title") or ""),
+                "goal_preview": r.get("goal_preview"),
+                "last_step": r.get("last_step"),
+                "updated_at": r.get("updated_at"),
+            }
+            for r in rows
+        ],
+    }
+
+async def read_handoff_brief(
+    workspace: str, conversation_id: int | None = None,
+    target_conversation_id: int | None = None,
+) -> dict:
+    """#1366: read a handoff brief (read-only). No target = this chat's
+    own brief; a target = that chat's brief, same workspace only (a
+    cross-workspace read is refused - the workspace scoping contract).
+    The result carries updated_at + last_step so the reader can report
+    staleness before acting, as the brief's header instructs."""
+    from backend.db.database import (
+        get_handoff_brief, get_conversation_meta, normalize_workspace,
+    )
+
+    own_ws = normalize_workspace(workspace)
+    cid = int(target_conversation_id or conversation_id or 0)
+    if not cid:
+        return {"error": "no conversation to read a brief for"}
+    meta = await get_conversation_meta(cid)
+    if meta is None:
+        return {"error": f"conversation {cid} does not exist"}
+    if (meta.get("workspace") or None) != own_ws:
+        return {
+            "error": (
+                f"conversation {cid} is not in this workspace; briefs are "
+                "read within the workspace only"
+            )
+        }
+    brief = await get_handoff_brief(cid)
+    if brief is None:
+        return {
+            "conversation_id": cid,
+            "brief": None,
+            "info": "this chat has no handoff brief yet",
+        }
+    return {
+        "conversation_id": cid,
+        "title": str(meta.get("title") or ""),
+        "goal": brief.get("goal"),
+        "body": brief.get("body"),
+        "last_step": brief.get("last_step"),
+        "updated_at": brief.get("updated_at"),
+    }
+
+
+# #1366: the handoff brief. Registered on every host's EXECUTORS table
+# like the peer pair and the watch; the schemas are offered to local
+# interactive chats only (get_schemas' strip pass), and the posture guard
+# in execute_tool refuses a scheduled / remote call that still arrives.
+TOOLS_SCHEMA += [
+    _WRITE_HANDOFF_BRIEF_SCHEMA, _READ_HANDOFF_BRIEF_SCHEMA,
+    _LIST_HANDOFF_BRIEFS_SCHEMA,
+]
+EXECUTORS["write_handoff_brief"] = write_handoff_brief
+EXECUTORS["read_handoff_brief"] = read_handoff_brief
+EXECUTORS["list_handoff_briefs"] = list_handoff_briefs
+
 # ---- access-mode classification -------------------------------------------
 # Three risk classes drive the access-mode gate (see PLAN-access-modes.md):
 #   read     - observation only; free in every mode
@@ -5028,6 +5585,10 @@ _READ_TOOLS = {
     "search_conversation_history",
     # #1333: the peer list is a pure read of the conversation registry
     "list_peers",
+    # #1366: the brief read is a pure read of the store
+    "read_handoff_brief",
+    # #1366 review: the brief listing is a pure read of the store too
+    "list_handoff_briefs",
     # #1462: the board read is a pure read of the append-only log
     "read_board",
     # #855: reads the conversation's durable todo list — observation only
@@ -5059,6 +5620,9 @@ _MUTATING_TOOLS = {
     # the watch never executes anything - it delivers text; the
     # subscriber's own access mode gates any action a notice motivates)
     "watch_run",
+    # #1366: writes/overwrites this chat's handoff brief row (a state
+    # mutation, like memory_save)
+    "write_handoff_brief",
 }
 _SHELL_TOOLS = {
     "bash", "powershell",
@@ -5192,7 +5756,8 @@ async def execute_tool(
         # Settings; crucially, the error must NOT name the config key or
         # file (the old message taught agents to bypass the toggle).
         return {"info": _SANDBOX_DISABLED_MSG}
-    if name in _PEER_TOOL_NAMES or name in _WATCH_TOOL_NAMES:
+    if (name in _PEER_TOOL_NAMES or name in _WATCH_TOOL_NAMES
+            or name in _HANDOFF_TOOL_NAMES):
         # #1333/#1334: the executor's posture guard (the schema-side
         # braces in get_schemas). A scheduled fire or a remote session
         # that still calls the tools (schemas sent before a posture flip)
@@ -5208,9 +5773,9 @@ async def execute_tool(
         if scheduled or _remote_target:
             return {
                 "error": (
-                    "The peer-note and watch tools are offered to "
-                    "interactive local chats only; this run is "
-                    + ("scheduled" if scheduled else "remote")
+                    "The peer-note, watch and handoff-brief tools are "
+                    "offered to interactive local chats only; this run "
+                    "is " + ("scheduled" if scheduled else "remote")
                     + ". Route the message to the owner instead."
                 )
             }
@@ -5259,6 +5824,40 @@ async def execute_tool(
         # never names itself. The workspace stays positional (the
         # subscriber's own workspace; watches are same-workspace only, so
         # there is no target-workspace remap like the peer channel's).
+        arguments = {**arguments, "conversation_id": conversation_id}
+    if name in _HANDOFF_CONTEXT_TOOLS:
+        # #1366: the WRITER/READER is the calling conversation - the model
+        # never names itself for its OWN brief. The optional target on the
+        # read is a separate schema key (target_conversation_id), remapped
+        # here so it cannot collide with the injected own-conversation id.
+        arguments = dict(arguments)
+        if "target_conversation_id" in arguments:
+            # #1366 review: the conversion lives INSIDE the guarded
+            # block - int(None) / int("abc") raised TypeError /
+            # ValueError before the dispatch try, ending the turn on
+            # the serial path instead of returning an argument error.
+            _raw_target = arguments.pop("target_conversation_id")
+            try:
+                arguments["target_conversation_id"] = int(_raw_target)
+            except (TypeError, ValueError):
+                return _with_help_nudge(
+                    name, {
+                        "error": (
+                            "Bad arguments for " + name + ": "
+                            "target_conversation_id must be an "
+                            "integer conversation id, got "
+                            + repr(_raw_target)
+                        )
+                    }
+                )
+    if name in journal_mod.JOURNAL_TOOLS:
+        # #1362: the write journal is conversation-scoped like the peer
+        # pair - the writer IS the calling conversation, so the journal
+        # record and the witness line cannot be forged from tool
+        # arguments. Local writes only: a remote-forwarded call returns
+        # above, before this funnel, and v1 journals nothing on the
+        # remote side (the issue's stated boundary - the journal never
+        # lives in the remote tree).
         arguments = {**arguments, "conversation_id": conversation_id}
     if name in SCHEDULED_TOOLS:
         # #1441: the run's scheduled posture rides the same funnel as the
@@ -5391,6 +5990,12 @@ def get_schemas(workspace: str | None = None, scheduled: bool = False) -> list:
     if not local_interactive:
         schemas = [s for s in schemas
                    if s["function"]["name"] not in _WATCH_TOOL_NAMES]
+    # #1366: the handoff brief shares the same scope decision (the body's
+    # v1 cut: interactive parent chats only; sub-agents excluded via
+    # _ALWAYS_EXCLUDED, scheduled fires and remote sessions stripped here).
+    if not local_interactive:
+        schemas = [s for s in schemas
+                   if s["function"]["name"] not in _HANDOFF_TOOL_NAMES]
     # #1462: the board is LOCAL in-process state (this backend
     # database); a remote session never sees the two schemas -
     # its calls would answer from the wrong machine view.
