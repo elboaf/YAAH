@@ -44,6 +44,7 @@ const base = {
   running: false,
   pending_fires: 0,
   instructions: [],
+  sentinels: [],
   chat_title: '',
 } as ScheduledAgent
 

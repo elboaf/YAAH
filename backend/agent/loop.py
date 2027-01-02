@@ -51,6 +51,7 @@ from backend.agent.tools import (
     USER_TEXT_TOOLS,
     MEMORY_TOOLS,
     _BOARD_TOOL_NAMES,
+    _HANDOFF_TOOL_NAMES,
     _PEER_TOOL_NAMES,
     _WATCH_TOOL_NAMES,
     execute_tool,
@@ -470,6 +471,25 @@ def _spend_park_message(spent: int, ceiling: int) -> str:
 
 SPEND_PARK_CALL_ID = "spend-park"
 
+# #1366: the handoff brief's pressure trigger. The per-chat setting lives
+# on the conversation row (handoff_brief_enabled, default OFF - no brief
+# is ever written without an owner command unless the owner turned this
+# on). The threshold is a fraction of the EFFECTIVE context window (the
+# window minus the output reserve and safety margin - the same budget the
+# fold gates on). The cadence cap bounds rewrites of a long run.
+HANDOFF_PRESSURE_THRESHOLD = 0.75
+HANDOFF_PRESSURE_STEP_CAP = 50
+
+# The live step counter of each running turn (conversation id -> step),
+# stamped at the top of every step iteration. The brief's last_step reads
+# it (a write outside any run stamps 0 - the timestamp carries staleness).
+_run_step_counter: dict[int, int] = {}
+
+
+def handoff_current_step(conversation_id: int) -> int:
+    """This conversation's live step count (0 outside a run)."""
+    return int(_run_step_counter.get(int(conversation_id), 0))
+
 # #1342: the 80% park threshold - fixed in v1 (the issue's open question 1
 # proposal: one config knob only if the owner asks).
 SPEND_PARK_AT_RATIO = 0.8
@@ -539,7 +559,14 @@ async def _generate_conversation_title(
     first_user_text = _strip_provider_markup(first_user_text)
     # An empty sanitized current means the stored title is entirely provider
     # markup (issue #255) — not a manual rename, so the model title may
-    # replace it.
+    # replace it. #1466 review: explicit ownership first — a stamped
+    # manual_title (any text, including "New chat" or the first-message
+    # slice) is never touched; the text-inferred guard below only covers
+    # rows written before the ownership column existed. The write itself
+    # is ALSO conditional under the lock (update_conversation's
+    # manual_title guard), so a rename landing mid-model-call survives.
+    if (conv or {}).get("manual_title"):
+        return None
     if (
         current
         and current != "New chat"
@@ -1540,6 +1567,12 @@ def _default_system_prompt(workspace: str = "",
             "send_note (deliver a short text note to one peer chat)",
             "watch_run (subscribe to one chat's run end: one labeled "
             "notice when its run finishes, errors or cancels)",
+            "write_handoff_brief (write this chat's handoff brief: a "
+            "durable six-section baton pass, overwritten on every write)",
+            "read_handoff_brief (read this chat's brief, or a peer's "
+            "brief in this workspace - read-only)",
+            "list_handoff_briefs (list this workspace's briefs, newest "
+            "first, each with its goal preview and step count)",
         ]
 
     # 1-3. Fixed core: identity + env + tools + guidelines + ask-user.
@@ -4556,14 +4589,18 @@ async def _execute_with_progress(
         # conversation_id=None and post_board would refuse everything).
         tool_kwargs["conversation_id"] = conversation_id
         tool_kwargs["scheduled"] = scheduled
-    if name in _PEER_TOOL_NAMES or name in _WATCH_TOOL_NAMES:
+    if (name in _PEER_TOOL_NAMES or name in _WATCH_TOOL_NAMES
+            or name in _HANDOFF_TOOL_NAMES):
         # #1333: the peer-note channel and #1334's watch tools are
         # conversation-scoped too - the sender/subscriber IS the calling
         # conversation, and the executor's scheduled guard needs the
         # run's posture. Without both, every real dispatch injected
         # conversation_id=None (send_note / watch_run refused everything
         # with "needs a calling conversation") and the scheduled posture
-        # never reached the guard.
+        # never reached the guard. #1366 review: the handoff pair rides
+        # the same injection - without it every manual write returned
+        # "no conversation context" and an own-chat read returned "no
+        # conversation to read a brief for".
         tool_kwargs["conversation_id"] = conversation_id
         tool_kwargs["scheduled"] = scheduled
     if name in MEMORY_TOOLS:
@@ -6469,6 +6506,36 @@ async def _run_agent_claimed(
         pass
     _spend_ceiling = _spend_box["ceiling"]
 
+    # ---- #1366: the handoff brief's pressure arm ----------------------------
+    # Default OFF: with no setting on this chat row, NOTHING below runs -
+    # no reads, no writes, byte-identical behavior (the issue's criterion
+    # 5). The step counter is reset per run so the cadence cap is per run.
+    _hb_enabled = False
+    try:
+        _hb_meta = await get_conversation_meta(conversation_id) or {}
+        _hb_enabled = bool(int(_hb_meta.get("handoff_brief_enabled") or 0))
+    except Exception:  # noqa: BLE001 - a failed read disarms the trigger
+        pass
+    # #1366 review: the automatic write rides the SAME posture decision the
+    # tool surface uses (get_schemas' local-interactive rule, execute_tool's
+    # posture guard): a scheduled fire never sees the pressure arm even when
+    # its chat row carries the setting - removing the schemas does not stop
+    # an automatic write that ignores them. The remote derivation mirrors
+    # get_schemas exactly (namespaced workspace -> its own device; else the
+    # legacy singleton).
+    _hb_host = (
+        remote_mod.remote_for_workspace(workspace)
+        if remote_mod.parse_ns(workspace) is not None
+        else remote_mod.get_remote()
+    )
+    _hb_remote_target = (_hb_host is not None
+                         or remote_mod.parse_ns(workspace) is not None
+                         or remote_mod.get_remote() is not None)
+    _hb_local_interactive = not scheduled and not _hb_remote_target
+    _hb_fired = False
+    _hb_last_step_at_fire = -HANDOFF_PRESSURE_STEP_CAP
+    _run_step_counter[conversation_id] = 0
+
     async def _spend_record(usage: dict | None, completion: int | None = None) -> None:
         """One settled model call's spend into the counter + live box.
         Counts provider-reported prompt+completion when present; a
@@ -7189,6 +7256,9 @@ async def _run_agent_claimed(
                 yield _ndjson({"type": "stopped", "reason": "cancelled by user"})
                 return
 
+            # #1366: the live step counter for this run's brief stamps.
+            _run_step_counter[conversation_id] = int(_step)
+
             # #1342: the spend dial's boundary checks run at the TOP of
             # every step - a step boundary is the settled moment (never
             # mid-call). At 100% the next model call is refused and the
@@ -7251,6 +7321,12 @@ async def _run_agent_claimed(
             # (the system head and the live tail messages are kept; only the
             # conversation part is replaced) - a crash between the two writes
             # leaves a valid state (the next turn replays from the database).
+            # #1366 review: the pressure arm reads this boundary's
+            # measurement, and the block below runs ONLY with history -
+            # initialize it for EVERY boundary so a fresh-context run with
+            # the setting ON skips the trigger instead of raising
+            # UnboundLocalError inside the step loop.
+            _hb_measured: int | None = None
             if include_history:
                 try:
                     # #1208 review: a committed fold still waiting for its
@@ -7346,6 +7422,14 @@ async def _run_agent_claimed(
                                 conversation_id, _compaction_model
                             )
                         )
+                    # #1366 review: the pressure arm's reading of this
+                    # boundary is the CALCULATED measurement - after the
+                    # estimate fallback and the incremental-row slice,
+                    # never the pre-fold snapshot. A usage-less turn used
+                    # to skip the trigger entirely (the snapshot was
+                    # None), and rows added since the last call were
+                    # excluded from the reading.
+                    _hb_measured = _measured
                     if _measured is not None:
                         # #1212: lifecycle events stream live (the drain
                         # helper yields them as the engine emits them).
@@ -7471,6 +7555,109 @@ async def _run_agent_claimed(
                 except Exception as e:  # noqa: BLE001 - the check must not break the turn
                     log.warning("mid_turn_fold_check_failed: %s", e)
 
+            # #1366: the pressure brief. At the TOP of the step (a step
+            # boundary - never mid-call, the steering discipline), when
+            # the chat's setting is ON and the measured context crosses
+            # HANDOFF_PRESSURE_THRESHOLD of the effective window, write
+            # ONE brief and CONTINUE (write-and-continue is the settled
+            # default, owner ruling Q2 - the run never parks here). The
+            # cadence cap bounds rewrites of a long run; one fire per run
+            # bounds the whole turn. A failed write is logged and dropped:
+            # the trigger never breaks the turn.
+            if (_hb_enabled and _hb_local_interactive and not _hb_fired
+                    and _step - _hb_last_step_at_fire >= HANDOFF_PRESSURE_STEP_CAP
+                    and _hb_measured is not None):
+                try:
+                    from backend.agent import context_window as _cwm_hb
+                    from backend.agent import tools as _tools_hb
+
+                    _hb_bare, _hb_base, _hb_key = _cwm_hb.split_model_route(
+                        _compaction_model, dict(load_config())
+                    )
+                    _hb_win = await _cwm_hb.get_context_window(
+                        _hb_bare, dict(load_config()),
+                        api_base=_hb_base, api_key=_hb_key,
+                    )
+                    _hb_eff = _compaction_mod.effective_context_window(
+                        _hb_win or 0,
+                        _compaction_mod.DEFAULT_OUTPUT_RESERVE_TOKENS,
+                        _compaction_mod.DEFAULT_OUTPUT_SAFETY_MARGIN_TOKENS,
+                    )
+                    if _hb_eff > 0 and _hb_measured >= _hb_eff * HANDOFF_PRESSURE_THRESHOLD:
+                        _hb_fired = True
+                        _hb_last_step_at_fire = int(_step)
+                        # #1366 review: never clobber a stored brief with
+                        # placeholders - a manual brief's Settled/Done/Traps
+                        # survive the pressure write. Existing sections win;
+                        # pressure text only fills what is missing.
+                        _hb_prev = await _tools_hb.get_stored_brief_sections(
+                            conversation_id
+                        )
+                        # #1366 review round 5 (owed demand): an AMBIGUOUS
+                        # stored body (False - the brief exists but does
+                        # not parse) is PRESERVED, never overwritten with
+                        # placeholders: the stored text is the owner's,
+                        # and a lossy reconstruction of an unreadable
+                        # brief destroys it. The pressure write is skipped
+                        # for that chat this tick (the brief stays as it
+                        # is; a later deliberate write owns it). None (no
+                        # brief yet) and dict (parsed) proceed as before.
+                        _hb_preserve = _hb_prev is False
+                        _hb_prev = {} if _hb_prev is False else (_hb_prev or {})
+                        _hb_fallback = {
+                            "goal": "see the transcript",
+                            "settled": "none recorded",
+                            "done": "none recorded",
+                            "open": (
+                                "This chat hit the context-pressure "
+                                "threshold; the run continued. Read the "
+                                "transcript for the live state."
+                            ),
+                            "traps": "none recorded",
+                            "resume": (
+                                "Continue from the transcript; this "
+                                "brief was written by the pressure "
+                                "trigger, not by a deliberate handoff."
+                            ),
+                        }
+                        _hb_sections = {
+                            sec: str(_hb_prev.get(sec) or "").strip()
+                            or _hb_fallback[sec]
+                            for sec in ("goal", "settled", "done", "open",
+                                        "traps", "resume")
+                        }
+                        if _hb_preserve:
+                            # #1366 review round 5 (owed demand): the
+                            # stored brief's body is ambiguous (exists but
+                            # does not parse). PRESERVE it - the pressure
+                            # write is skipped for this tick; the stored
+                            # text stays the owner's, never replaced by a
+                            # lossy placeholder reconstruction. A later
+                            # deliberate write owns the brief.
+                            log.info(
+                                "handoff_pressure_brief_skipped conv=%s: "
+                                "stored brief body is ambiguous - "
+                                "preserving it, no placeholder overwrite",
+                                conversation_id,
+                            )
+                            _hb_fired = False
+                        else:
+                            _hb_res = await _tools_hb.write_handoff_brief(
+                                workspace,
+                                goal=str((conv or {}).get("session_goal") or "")
+                                or "auto pressure brief (context threshold crossed)",
+                                sections=_hb_sections,
+                                conversation_id=conversation_id,
+                            )
+                            if _hb_res.get("error"):
+                                log.warning(
+                                    "handoff_pressure_brief_failed conv=%s: %s",
+                                    conversation_id, _hb_res["error"],
+                                )
+                                _hb_fired = False
+                except Exception as e:  # noqa: BLE001 - never break the turn
+                    log.warning("handoff_pressure_check_failed conv=%s: %s",
+                                conversation_id, e)
 
             # #1208 review: overflow settlements below are automatic
             # give-ups, not user Stops (a real Stop raises ModelCancelled
@@ -10937,3 +11124,7 @@ async def _run_agent_claimed(
             # cancellation during persistence still releases it.
             _cancel_events.pop(conversation_id, None)
             _steer_flags.pop(conversation_id, None)
+            # #1366: the run's live step counter goes with it - a later
+            # run re-arms its own (the brief's last_step outside a run
+            # stamps 0 by contract).
+            _run_step_counter.pop(conversation_id, None)

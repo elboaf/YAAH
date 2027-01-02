@@ -80,6 +80,7 @@ const agentFixture = {
   last_finished_at: '',
   last_status: '',
   instructions: [],
+  sentinels: [],
   chat_title: 'nightly agent',
 } as ScheduledAgent
 

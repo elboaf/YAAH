@@ -4,9 +4,10 @@ Two delivery paths, both reusing existing machinery: a RUNNING receiver
 gets one queue item that drains at its next step boundary as a labeled
 peer-note row (the #7 queue + the peer frame); an IDLE receiver gets the
 detached follow-up turn carrying the note. Caps: 4,000 characters and 5
-notes per minute per sender. Cross-workspace reach crosses the
-related-workspaces gate only, and only when the link exists in BOTH
-directions (owner grill ruling 2026-12-30).
+notes per minute per sender. #1473 (owner ruling): cross-workspace
+reach has NO config prerequisite - any real (non-Default) sender
+workspace may target any real workspace path (the related-workspaces
+gate of 2026-12-30 is retired).
 """
 
 import asyncio
@@ -20,7 +21,7 @@ from backend.db.database import (
     create_conversation,
     get_conversation,
     get_messages,
-    set_related_workspaces,
+    list_conversations,
 )
 
 WS_A = "C:\\ws\\alpha"
@@ -281,45 +282,83 @@ async def test_list_peers_lists_workspace_peers_only():
         loop._running_convs.discard(peer)
 
 
-# ------------------------------------------- cross-workspace gate
+# ------------------------------------------- cross-workspace reach
 
 @pytest.mark.asyncio
-async def test_cross_workspace_unrelated_refused():
-    """A note to an UNRELATED workspace is refused: the related-config
-    gate is the only cross path."""
+async def test_cross_workspace_unrelated_delivers():
+    """#1473 (owner ruling): the related-workspaces gate is RETIRED - an
+    UNRELATED workspace delivers with no config prerequisite: the note
+    reaches the target workspace, and the receiving chat appears there
+    as an ordinary chat (no agent chat fits, so one is created)."""
     sender = await create_conversation("xw-sender", workspace=WS_A)
     await create_conversation("xw-target", workspace=WS_B)
     res = await tools.send_note(
         WS_A, target="xw-target", text="hi",
         conversation_id=sender, workspace_target=WS_B,
     )
-    assert "error" in res and "not related" in res["error"]
+    assert res.get("delivered") is True, res
+    assert res.get("cross_workspace") is True
+    fired = await _drain_fires()
+    assert fired, "the follow-up fire never ran"
+    conv_id, text, user_meta = fired[0]
+    assert user_meta and user_meta.get("peer_note", {}).get(
+        "sender_conv_id") == sender
+    assert "hi" in text
+    conv = await get_conversation(conv_id)
+    assert conv is not None and conv["workspace"] == WS_B
 
 
 @pytest.mark.asyncio
-async def test_cross_workspace_one_way_link_refused():
-    """The link must exist in BOTH directions (owner grill ruling 2): a
-    one-way link is refused - no silent trap where the reply path dies."""
-    sender = await create_conversation("ow-sender", workspace=WS_A)
-    await create_conversation("ow-target", workspace=WS_B)
-    await set_related_workspaces(WS_A, [WS_B])  # one way only
+async def test_cross_workspace_sender_default_refused():
+    """#1473: the Default pseudo-workspace stays refused as a cross-path
+    SENDER (there is nothing to reach FROM) - while still refused as a
+    target (test_explicit_default_target_refused)."""
+    sender = await create_conversation("dflt-xw-sender", workspace=None)
+    await create_conversation("dflt-xw-target", workspace=WS_B)
     res = await tools.send_note(
-        WS_A, target="ow-target", text="hi",
+        "", target="dflt-xw-target", text="hi",
         conversation_id=sender, workspace_target=WS_B,
     )
-    assert "error" in res and "BOTH" in res["error"]
+    assert "error" in res and "Default pseudo-workspace" in res["error"]
+
+
+@pytest.mark.asyncio
+async def test_cross_workspace_unknown_workspace_refused():
+    """#1486 review round (CodeRabbit): with the related-workspaces gate
+    retired, a mistyped or unknown target workspace must be REFUSED -
+    never fall through to creating a chat under an arbitrary path (the
+    note would report delivered: true while the intended peer never
+    receives it, and the run would be scoped to a directory the user
+    never opened)."""
+    sender = await create_conversation("unkw-sender", workspace=WS_A)
+    await create_conversation("unkw-target", workspace=WS_B)
+    res = await tools.send_note(
+        WS_A, target="unkw-target", text="hi",
+        conversation_id=sender, workspace_target="C:\\ws\\typo",
+    )
+    assert "error" in res and "unknown workspace" in res["error"], res
+    assert "C:\\ws\\alpha" in res["error"], "the refusal lists known paths"
+    # No chat was created under the unknown path...
+    convs = await list_conversations()
+    assert all(c.get("workspace") != "C:\\ws\\typo" for c in convs), \
+        "a chat was filed under the unknown workspace"
+    # ...no follow-up run started...
+    fired = await _drain_fires()
+    assert fired == [], "the refusal started a run"
+    # ...and the burst reservation was released (a refused send must not
+    # lock out a valid note).
+    assert not tools._peer_note_burst.get(sender), \
+        "refused sends stranded the burst reservation"
 
 
 @pytest.mark.asyncio
 async def test_cross_workspace_bidirectional_delivers():
-    """Related-config gate allows a BOTH-direction link: the note
-    delivers into the target workspace, and the receiving chat appears
-    there as an ordinary chat (owner-opacity) - no agent chat fits, so
-    an ordinary chat is created and the labeled queue item rides to it."""
+    """#1473: the note delivers into the target workspace with NO
+    related-workspace config, and the receiving chat appears there as an
+    ordinary chat (owner-opacity) - no agent chat fits, so an ordinary
+    chat is created and the labeled queue item rides to it."""
     sender = await create_conversation("xw2-sender", workspace=WS_A)
     await create_conversation("xw2-target", workspace=WS_B)
-    await set_related_workspaces(WS_A, [WS_B])
-    await set_related_workspaces(WS_B, [WS_A])
     res = await tools.send_note(
         WS_A, target="xw2-target", text="schema changed",
         conversation_id=sender, workspace_target=WS_B,
@@ -1380,8 +1419,6 @@ async def test_cross_workspace_id_resolution():
     ids); an id that matches nothing there is refused, never auto-picked
     or newly created."""
     sender = await create_conversation("xwid-sender", workspace=WS_A)
-    await set_related_workspaces(WS_A, [WS_B])
-    await set_related_workspaces(WS_B, [WS_A])
     peer = await create_conversation("xwid-peer", workspace=WS_B)
     res = await tools.send_note(
         WS_A, target=str(peer), text="by id",
@@ -1405,8 +1442,6 @@ async def test_cross_workspace_candidate_must_live_in_target_ws():
     not select it (the delivery would write into the wrong transcript)."""
     from backend.db.database import update_conversation
     sender = await create_conversation("cand-sender", workspace=WS_A)
-    await set_related_workspaces(WS_A, [WS_B])
-    await set_related_workspaces(WS_B, [WS_A])
     agent = await create_conversation("cand-agent", workspace=WS_B,
                                       chat_type="agent")
     # Move the pinned conversation away from WS_B (the PATCH endpoint
@@ -1426,23 +1461,23 @@ async def test_cross_workspace_candidate_must_live_in_target_ws():
 async def test_lookup_failures_release_the_burst_reservation(monkeypatch):
     """Review round 3 (CodeRabbit, thread follow-up): EVERY post-
     reservation lookup failure releases the burst stamp - not only the
-    unknown-target refusal. A raised related-workspace read is a
-    pre-delivery failure like any other: five of them must not lock out
-    a valid note until the minute window clears."""
+    unknown-target refusal. #1473 moved the seam: the related-workspace
+    reads left the cross path with the gate, so the remaining pre-
+    delivery lookup is list_conversations - a raised read is still a
+    pre-delivery failure: five of them must not lock out a valid note
+    until the minute window clears."""
     sender = await create_conversation("lkf-sender", workspace=WS_A)
     await create_conversation("lkf-peer", workspace=WS_B)
-    await set_related_workspaces(WS_A, [WS_B])
-    await set_related_workspaces(WS_B, [WS_A])
 
-    async def _boom(ws):
+    async def _boom(*a, **kw):
         raise RuntimeError("simulated lookup failure")
 
-    # The related-workspace read raises (the module imports it inside
+    # The conversation list read raises (the module imports it inside
     # send_note's body, so the database module's attribute is the seam):
     # the send is refused with the lookup error and the reservation is
     # released every time.
     monkeypatch.setattr(
-        "backend.db.database.get_related_workspaces", _boom)
+        "backend.db.database.list_conversations", _boom)
     for _ in range(tools.PEER_NOTE_BURST_MAX):
         res = await tools.send_note(
             WS_A, target="lkf-peer", text="hi",
@@ -1474,8 +1509,6 @@ async def test_cross_workspace_name_beats_id_on_collision():
     agent's conversation, not to conversation id 20."""
     from backend.db.database import create_agent
     sender = await create_conversation("nbc-sender", workspace=WS_A)
-    await set_related_workspaces(WS_A, [WS_B])
-    await set_related_workspaces(WS_B, [WS_A])
     # The collision the finding names, built deterministically: fill
     # conversations until one lands on id 20 (ids are sequence-minted),
     # then pin an agent chat NAMED "20" to a DIFFERENT conversation.

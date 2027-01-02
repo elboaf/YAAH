@@ -117,7 +117,11 @@ export interface ChatMessage {
            /** #1334: a watch-notice row carries {"watch_notice": {...}}
             *  and renders as a labeled chip (same family as peer notes). */
            watch_notice?: { target_conv_id?: number | null;
-                           target_name?: string; end_state?: string } } | null
+                           target_name?: string; end_state?: string };
+           /** #1366: a handoff-brief receipt row carries
+            *  {"handoff_brief": {...}} and renders as a labeled chip. */
+           handoff_brief?: { conversation_id?: number | null;
+                            goal?: string } } | null
   /** #1386: attribution flag of the persisted `say` line - true when the
    *  line is the heuristic fallback, not a model briefing. Round-tripped by
    *  the remote transcript edit (the local path re-reads it from history). */
@@ -467,6 +471,11 @@ interface AgentState {
    */
   titleByConv: Record<string, string>
   setTitle: (convId: number, title: string) => void
+  /** #1466 review: conversations whose title the user set manually. The
+   *  live-title event handlers skip these ids so a queued automatic title
+   *  event cannot clobber the optimistic rename in the sidebar. */
+  manualTitleByConv: Record<string, string>
+  setManualTitle: (convId: number, title: string) => void
   /** #844 (follow-up): the durable session objective per conversation, keyed
    *  by conversation id. Set from the conversation row's `session_goal` when
    *  the chat loads, or from the first user message on a fresh turn (before
@@ -1331,6 +1340,14 @@ export const useAgent = create<AgentState>((set, get) => ({
   titleByConv: {},
   setTitle: (convId, title) =>
     set((s) => ({ titleByConv: { ...s.titleByConv, [String(convId)]: title } })),
+  manualTitleByConv: {},
+  setManualTitle: (convId, title) =>
+    set((s) => ({
+      titleByConv: { ...s.titleByConv, [String(convId)]: title },
+      // #1466 review: the ownership set makes the row reject queued
+      // automatic title events even when the backend write race was won.
+      manualTitleByConv: { ...s.manualTitleByConv, [String(convId)]: title },
+    })),
   objectiveByConv: {},
   objectiveSummaryByConv: {},
   objectiveSummaryOfByConv: {},

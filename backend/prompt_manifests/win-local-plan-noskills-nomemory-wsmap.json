@@ -204,8 +204,8 @@
     },
     {
       "name": "send_note",
-      "bytes": 1284,
-      "sha256": "1ace25502be5f8c1a96eed905bb8406d26ac5599a897eaa8ed8e5f9e48dd1ce1"
+      "bytes": 1429,
+      "sha256": "78f6873aef1846ff778bf1037cce191b7a37f3ad3291c4194c5e344af08ee8ea"
     },
     {
       "name": "watch_run",

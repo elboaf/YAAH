@@ -289,7 +289,11 @@ export interface StoredMessage {
            /** #1334: {"watch_notice": {...}} marks a run-end watch
             *  notice row (rendered as a labeled watch chip). */
            watch_notice?: { target_conv_id?: number | null;
-                           target_name?: string; end_state?: string } } | null
+                           target_name?: string; end_state?: string };
+           /** #1366: a handoff-brief receipt row carries
+            *  {"handoff_brief": {...}} and renders as a labeled chip. */
+           handoff_brief?: { conversation_id?: number | null;
+                            goal?: string } } | null
   images?: string[] | null
   /** Structured text attachments (#142), parsed from the messages column. */
   attachments?: Array<{ name: string; size: number; content?: string; path?: string }> | null
@@ -881,6 +885,16 @@ export const deleteWorkspace = (id: number, ownerId?: string) =>
     { method: 'DELETE' },
   )
 
+/** #1472: set a workspace's custom display label (empty/null resets to basename). */
+export const setWorkspaceLabel = (id: number, label: string | null) =>
+  api<{ ok: boolean; id: number; label: string }>(
+    `/api/workspaces/${id}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify({ label }),
+    },
+  )
+
 // The export endpoint sets Content-Disposition: attachment, but the `download`
 // attribute on an anchor is ignored cross-origin (tauri.localhost -> 127.0.0.1),
 // so we fetch the body ourselves and trigger the download from a blob URL.
@@ -1068,7 +1082,46 @@ export interface ScheduledAgent {
   /** #1382: pending fire-queue rows for this agent (sidebar marker). */
   pending_fires: number
   instructions: AgentInstruction[]
+  /** #1359: the agent's sentinel watch rows (render-time count + editor). */
+  sentinels: AgentSentinel[]
   chat_title: string
+}
+
+/** #1359: one sentinel row - a zero-token watch script. The tick runs only
+ *  the script; a non-zero exit wakes the target agent with the output. */
+export interface AgentSentinel {
+  id: string
+  agent_id: string
+  name: string
+  schedule_type: AgentScheduleType
+  schedule_spec: AgentScheduleSpec
+  schedule_text: string
+  script: string
+  timeout_seconds: number
+  /** armed | paused. */
+  state: string
+  enabled: boolean
+  /** Dampening: an identical consecutive payload suppresses the wake. */
+  dampening: boolean
+  last_run_at: string | null
+  /** silent | signal | error | ''. */
+  last_state: string
+  /** Truncated stdout of the last tick (the editor's "last ran" surface). */
+  last_output: string
+  error_count: number
+  suppressed_count: number
+  next_fire_at: string | null
+}
+
+/** The sentinel editor payload (create + replace share one shape). */
+export interface AgentSentinelBody {
+  name: string
+  schedule_type: AgentScheduleType
+  schedule_spec: AgentScheduleSpec
+  script: string
+  timeout_seconds: number
+  state: 'armed' | 'paused'
+  dampening: boolean
 }
 
 export interface AgentsPayload {
@@ -1082,8 +1135,8 @@ export interface AgentsPayload {
 export type AgentBody = Omit<
   ScheduledAgent,
   'id' | 'schedule_spec' | 'schedule_text' | 'running' | 'instructions' | 'chat_title' |
-    'conversation_id' | 'next_fire_at' | 'last_fired_at' | 'last_finished_at' | 'last_status'
-    | 'pending_fires'
+    'conversation_id' | 'next_fire_at' | 'last_fired_at' | 'last_finished_at' | 'last_status' |
+    'pending_fires' | 'sentinels'
 > & { schedule_spec: AgentScheduleSpec }
 
 export const listAgents = () => api<AgentsPayload>('/api/agents')
@@ -1202,6 +1255,31 @@ export const updateAgent = (id: string, body: AgentBody) =>
 /** #51/#76: the header selectors of an agent-pinned chat write through to
  *  the owning agent (targeted field patch — no schedule-clock reset). #383:
  *  the sub-agent picker rides the same endpoint. */
+/** #1359: sentinel CRUD - the editor's watch-script rows ride their own
+ *  routes; the trust pin is the save itself (the owner approved the exact
+ *  script text in the form). */
+export const addSentinel = (agentId: string, body: AgentSentinelBody) =>
+  api<AgentSentinel>(`/api/agents/${encodeURIComponent(agentId)}/sentinels`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  })
+
+export const updateSentinel = (
+  agentId: string,
+  sentinelId: string,
+  body: AgentSentinelBody,
+) =>
+  api<AgentSentinel>(
+    `/api/agents/${encodeURIComponent(agentId)}/sentinels/${encodeURIComponent(sentinelId)}`,
+    { method: 'PATCH', body: JSON.stringify(body) },
+  )
+
+export const deleteSentinel = (agentId: string, sentinelId: string) =>
+  api<{ ok: boolean }>(
+    `/api/agents/${encodeURIComponent(agentId)}/sentinels/${encodeURIComponent(sentinelId)}`,
+    { method: 'DELETE' },
+  )
+
 export const updateAgentModelEffort = (
   id: string,
   model: string,

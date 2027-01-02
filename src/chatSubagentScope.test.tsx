@@ -142,6 +142,7 @@ describe('chat sub-agent scope picker (#383)', () => {
           last_finished_at: '',
           last_status: '',
           instructions: [],
+          sentinels: [],
           chat_title: 'nightly agent',
         },
       ],

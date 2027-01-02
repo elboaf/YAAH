@@ -347,6 +347,48 @@ CREATE TABLE IF NOT EXISTS fire_queue (
 );
 CREATE INDEX IF NOT EXISTS idx_fire_queue_agent_state
     ON fire_queue(agent_id, state);
+
+-- #1366: the handoff brief. One row per chat, overwritten on every write
+-- (newest wins; the timestamp and last_step carry staleness). The brief is
+-- about the CHAT, so it lives in the store, not the checkout: deleting the
+-- chat deletes the brief through the FK cascade.
+CREATE TABLE IF NOT EXISTS handoff_briefs (
+    conversation_id INTEGER PRIMARY KEY
+        REFERENCES conversations(id) ON DELETE CASCADE,
+    goal TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL,
+    last_step INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- #1359: the sentinel - a zero-token watch script row. The tick runs
+-- ONLY the script; a non-zero exit wakes the target agent through the
+-- existing fire path with the truncated output as the fire payload.
+CREATE TABLE IF NOT EXISTS sentinels (
+    id TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    schedule_type TEXT NOT NULL DEFAULT 'interval',
+    schedule_spec TEXT NOT NULL DEFAULT '{}',
+    script TEXT NOT NULL DEFAULT '',
+    timeout_seconds INTEGER NOT NULL DEFAULT 60,
+    target_conversation_id INTEGER REFERENCES conversations(id) ON DELETE CASCADE,
+    state TEXT NOT NULL DEFAULT 'armed' CHECK (state IN ('armed', 'paused')),
+    dampening INTEGER NOT NULL DEFAULT 0,
+    last_payload_hash TEXT NOT NULL DEFAULT '',
+    suppressed_count INTEGER NOT NULL DEFAULT 0,
+    last_run_at TEXT,
+    last_state TEXT NOT NULL DEFAULT '',      -- 'silent' | 'signal' | 'error'
+    last_output TEXT NOT NULL DEFAULT '',     -- truncated; last tick's stdout
+    error_count INTEGER NOT NULL DEFAULT 0,
+    next_fire_at TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_sentinels_agent
+    ON sentinels(agent_id);
+
 -- #1362: the write journal - an append-only witness ledger of tool
 -- file writes (write_file / edit_file / create_file / move_file /
 -- delete_file). Hashes only, never content; no conversation FK on
@@ -571,11 +613,28 @@ async def get_db() -> aiosqlite.Connection:
         await db.execute(
             "ALTER TABLE conversations ADD COLUMN tokens_estimated INTEGER"
         )
+    if "handoff_brief_enabled" not in conv_cols:
+        # #1366: the pressure-brief setting. 0 (default OFF) = no brief is
+        # ever written without an owner command; 1 = a brief writes at a
+        # step boundary when measured context crosses the threshold.
+        await db.execute(
+            "ALTER TABLE conversations ADD COLUMN handoff_brief_enabled"
+            " INTEGER NOT NULL DEFAULT 0"
+        )
     if "chat_type" not in conv_cols:
         # 'chat' = a normal conversation; 'agent' = a scheduled agent's pinned
         # chat (issue #41). Existing rows are normal chats by default.
         await db.execute(
             "ALTER TABLE conversations ADD COLUMN chat_type TEXT NOT NULL DEFAULT 'chat'"
+        )
+    if "manual_title" not in conv_cols:
+        # #1466 review: explicit manual-title ownership. 1 = the title was
+        # user-set (sidebar rename or the agent-name sync); the auto-title
+        # path never overwrites it. 0 = text-inferred ownership only (the
+        # legacy guard). NULL and 0 behave the same; the column is NOT NULL
+        # DEFAULT 0 so every row is well-defined.
+        await db.execute(
+            "ALTER TABLE conversations ADD COLUMN manual_title INTEGER NOT NULL DEFAULT 0"
         )
     if "model" not in conv_cols or "effort" not in conv_cols:
         # #51/#76: per-chat model + reasoning effort, mirroring the agents
@@ -1315,6 +1374,35 @@ async def delete_workspace(workspace_id: int) -> dict:
         return {"relocated": relocated}
 
 
+async def set_workspace_label(workspace_id: int, label: str | None) -> dict:
+    """Set a workspace's custom display label (#1472).
+
+    An empty or None label resets to the path's basename (re-derives it).
+    Local workspaces only: raises ValueError for the Default row (NULL path).
+    Raises KeyError for an unknown id.
+    """
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT id, path, label FROM workspaces WHERE id = ?", (workspace_id,)
+        )
+        row = await cur.fetchone()
+        if row is None:
+            raise KeyError(workspace_id)
+        ws = dict(row)
+        if ws["path"] is None:
+            raise ValueError("the Default workspace cannot be renamed")
+        if label is None or not label.strip():
+            new_label = basename(ws["path"])
+        else:
+            new_label = label.strip()
+        await db.execute(
+            "UPDATE workspaces SET label = ? WHERE id = ?",
+            (new_label, workspace_id),
+        )
+        await db.commit()
+        return {"id": workspace_id, "label": new_label}
+
+
 
 # ---- Conversation CRUD ----
 
@@ -1369,7 +1457,7 @@ async def create_conversation(
 # read (get_conversation) - do not widen this list again.
 _CONVERSATION_LIST_COLUMNS = (
     "id, title, workspace, created_at, updated_at, chat_type, model, effort,"
-    " subagent_model, session_goal, session_todos"
+    " subagent_model, session_goal, session_todos, manual_title"
 )
 
 
@@ -1402,10 +1490,11 @@ async def get_conversation(conversation_id: int) -> dict | None:
 # - do not widen this list again.
 _CONVERSATION_META_COLUMNS = (
     "id, title, workspace, created_at, updated_at, chat_type, model, effort,"
-    " subagent_model, session_goal, session_todos, context_tokens,"
+    " subagent_model, session_goal, session_todos, manual_title, context_tokens,"
     " context_model, cost_spent, completion_tokens_total,"
     " last_settled_state, last_settled_status, last_settled_gen,"
-    " last_settled_boundary, tokens_spent, token_ceiling, tokens_estimated"
+    " last_settled_boundary, tokens_spent, token_ceiling, tokens_estimated,"
+    " handoff_brief_enabled"
 )
 
 
@@ -1445,6 +1534,80 @@ async def _conversation_columns() -> set[str]:
     async with open_db() as db:
         cur = await db.execute("PRAGMA table_info(conversations)")
         return {r[1] for r in await cur.fetchall()}
+
+
+# ---- #1366: the handoff brief ------------------------------------------------
+# One row per chat (conversation_id is the PK), overwritten on every write.
+# Deleting the chat cascades the row away - the list tool stops showing it
+# with no code on this side.
+
+async def upsert_handoff_brief(
+    conversation_id: int, goal: str, body: str, last_step: int,
+    *, db=None,
+) -> None:
+    """Write (or overwrite) this chat's brief. One statement: a crash
+    mid-write leaves either the old row or the new one, never a partial
+    brief (the issue's failure-mode contract). ``db`` (#1397 pattern)
+    joins a caller's OPEN transaction - the handoff writer commits the
+    brief row and its receipt atomically; this function must then NOT
+    commit, the caller owns the commit."""
+    if db is None:
+        async with open_db() as own_db:
+            await own_db.execute(
+                "INSERT INTO handoff_briefs"
+                " (conversation_id, goal, body, last_step, updated_at)"
+                " VALUES (?, ?, ?, ?, datetime('now'))"
+                " ON CONFLICT(conversation_id) DO UPDATE SET"
+                " goal = excluded.goal, body = excluded.body,"
+                " last_step = excluded.last_step,"
+                " updated_at = excluded.updated_at",
+                (conversation_id, goal, body, int(last_step)),
+            )
+            await own_db.commit()
+        return
+    await db.execute(
+        "INSERT INTO handoff_briefs"
+        " (conversation_id, goal, body, last_step, updated_at)"
+        " VALUES (?, ?, ?, ?, datetime('now'))"
+        " ON CONFLICT(conversation_id) DO UPDATE SET"
+        " goal = excluded.goal, body = excluded.body,"
+        " last_step = excluded.last_step,"
+        " updated_at = excluded.updated_at",
+        (conversation_id, goal, body, int(last_step)),
+    )
+
+
+async def get_handoff_brief(conversation_id: int) -> dict | None:
+    """The brief row (None when this chat has none)."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT conversation_id, goal, body, last_step, updated_at"
+            " FROM handoff_briefs WHERE conversation_id = ?",
+            (conversation_id,),
+        )
+        row = await cur.fetchone()
+        return dict(row) if row is not None else None
+
+
+async def list_handoff_briefs(workspace: str | None) -> list[dict]:
+    """Every brief in a workspace, newest first: the rescue chat's list.
+    Deleted chats never appear (their rows are gone with them)."""
+    ws = normalize_workspace(workspace)
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT h.conversation_id, h.goal, h.last_step, h.updated_at,"
+            " c.title"
+            " FROM handoff_briefs h"
+            " JOIN conversations c ON c.id = h.conversation_id"
+            " WHERE c.workspace IS ?"
+            " ORDER BY h.updated_at DESC",
+            (ws,),
+        )
+        rows = [dict(r) for r in await cur.fetchall()]
+    for r in rows:
+        goal = str(r.get("goal") or "").strip()
+        r["goal_preview"] = (goal[:120] + "…") if len(goal) > 120 else goal
+    return rows
 
 
 async def delete_conversation(
@@ -1574,7 +1737,13 @@ async def assert_no_active_remote_edit_lease(db, conversation_id: int) -> None:
         )
 
 
-async def update_conversation(conversation_id: int, *, touch_updated_at: bool = True, **fields):
+async def update_conversation(
+    conversation_id: int,
+    *,
+    touch_updated_at: bool = True,
+    manual_title: bool = False,
+    **fields,
+):
     """Update allowed conversation fields (title, workspace,
     system_prompt_override, model, effort, subagent_model). #132: a bare
     model write is qualified with the active provider â€” '' stays ''
@@ -1585,6 +1754,10 @@ async def update_conversation(conversation_id: int, *, touch_updated_at: bool = 
     touch_updated_at: whether to bump updated_at (default True). Pass
     False when the write is cosmetic (title, skill tail, freeze) and
     should not re-sort the sidebar list.
+
+    manual_title (#1466 review): True stamps the row's manual-title
+    ownership flag (a user-set name the auto-title path never overwrites);
+    False (default) clears it on any title write.
     """
     allowed = {
         "title",
@@ -1606,6 +1779,8 @@ async def update_conversation(conversation_id: int, *, touch_updated_at: bool = 
         "subagent_model",
         # #1342: the spend dial's per-run ceiling (None/absent = unset).
         "token_ceiling",
+        # #1366: the per-chat pressure-brief setting (0 = off, 1 = on).
+        "handoff_brief_enabled",
         # #1383: the memory shelf's cached selection (written only by the
         # agent loop; an empty string normalises to NULL below).
         "memory_shelf",
@@ -1639,6 +1814,13 @@ async def update_conversation(conversation_id: int, *, touch_updated_at: bool = 
     # same as no selection (the full-index fallback renders).
     if "memory_shelf" in updates and not updates["memory_shelf"].strip():
         updates["memory_shelf"] = None
+    # #1466 review (manual-title ownership): every title write stamps the
+    # ownership flag. The sidebar's cosmetic PATCH and the agent-name sync
+    # pass manual_title=True (a user-set name); any other title write (the
+    # auto-title path, fixtures) clears it - a mechanical title must never
+    # keep manual ownership alive.
+    if "title" in updates:
+        updates["manual_title"] = 1 if manual_title else 0
     if not updates:
         return False
     if updates.get("model"):
@@ -1657,20 +1839,32 @@ async def update_conversation(conversation_id: int, *, touch_updated_at: bool = 
         )
     sets = ", ".join(f"{k} = ?" for k in updates)
 
+    # #1466 review (title race): a title-only write from the auto-title
+    # path (manual_title=False) is conditional on the ownership flag -
+    # check AND write in one BEGIN IMMEDIATE transaction (the #1378
+    # round-4 pattern). A manual rename that landed while the model call
+    # was in flight stamps manual_title=1 and the write below skips the
+    # row instead of overwriting the user's name.
+    conditional_title = "title" in updates and not manual_title
+
     async def _write():
         async with open_db() as db:
             await db.execute("BEGIN IMMEDIATE")
             await assert_no_active_remote_edit_lease(db, conversation_id)
+            where = "WHERE id = ?"
+            params = list(updates.values()) + [conversation_id]
+            if conditional_title:
+                where += " AND COALESCE(manual_title, 0) = 0"
             if touch_updated_at:
                 await db.execute(
                     f"UPDATE conversations SET {sets},"
-                    " updated_at = datetime('now') WHERE id = ?",
-                    (*updates.values(), conversation_id),
+                    f" updated_at = datetime('now') {where}",
+                    params,
                 )
             else:
                 await db.execute(
-                    f"UPDATE conversations SET {sets} WHERE id = ?",
-                    (*updates.values(), conversation_id),
+                    f"UPDATE conversations SET {sets} {where}",
+                    params,
                 )
             await db.commit()
         return True
@@ -1833,7 +2027,37 @@ async def add_message(
     say_is_fallback: bool | None = None,
     meta: dict | None = None,
     duration_ms: int | None = None,
+    *, db=None,
 ):
+    # #1366 review: ``db`` (#1397 pattern) joins a caller's OPEN
+    # transaction: the handoff writer passes its own connection with a
+    # BEGIN IMMEDIATE already held, so the brief row and its receipt
+    # commit atomically. This function must then NOT commit - the
+    # caller owns the commit. Without ``db`` the insert is standalone.
+    if db is not None:
+        await assert_no_active_remote_edit_lease(db, conversation_id)
+        cur = await db.execute(
+            "INSERT INTO messages (conversation_id, role, content, tool_calls,"
+            " tool_call_id, images, attachments, sub_agent_transcript, say," 
+            " say_is_fallback, meta, duration_ms)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                conversation_id,
+                role,
+                content,
+                json.dumps(tool_calls) if tool_calls else None,
+                tool_call_id,
+                json.dumps(images) if images else None,
+                json.dumps(attachments) if attachments else None,
+                json.dumps(sub_agent_transcript) if sub_agent_transcript else None,
+                say,
+                1 if say_is_fallback else (0 if say_is_fallback is not None else None),
+                json.dumps(meta) if meta else None,
+                duration_ms,
+            ),
+        )
+        return cur.lastrowid
+
     # #1058: never persist an assistant tool call with malformed
     # arguments — replay would poison every later resume.
     sanitized_tool_calls = (
@@ -3169,6 +3393,112 @@ async def list_agents_for_conversation(conversation_id: int) -> list[str]:
             (conversation_id,),
         )
         return [row["id"] for row in await cur.fetchall()]
+
+
+
+SENTINEL_FIELDS = (
+    "agent_id", "name", "schedule_type", "schedule_spec", "script",
+    "timeout_seconds", "target_conversation_id", "state", "dampening",
+    "last_payload_hash", "suppressed_count", "last_run_at", "last_state",
+    "last_output", "error_count", "next_fire_at",
+)
+
+
+async def list_sentinels(agent_id: str) -> list[dict]:
+    """All sentinel rows of one agent (#1359), oldest first."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT * FROM sentinels WHERE agent_id = ? ORDER BY created_at", (agent_id,)
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+
+async def list_sentinels_all() -> list[dict]:
+    """Every sentinel row (#1359), oldest first - the boot roll-forward's read."""
+    async with open_db() as db:
+        cur = await db.execute("SELECT * FROM sentinels ORDER BY created_at")
+        return [dict(r) for r in await cur.fetchall()]
+
+
+async def get_sentinel(sentinel_id: str) -> dict | None:
+    async with open_db() as db:
+        cur = await db.execute("SELECT * FROM sentinels WHERE id = ?", (sentinel_id,))
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+
+async def create_sentinel(fields: dict) -> dict:
+    """Insert one sentinel row; returns it as a dict. `id` is required."""
+    allowed = {"id", *SENTINEL_FIELDS}
+    cols = [k for k in fields if k in allowed]
+    sets = ", ".join(cols)
+    marks = ", ".join("?" for _ in cols)
+    async with open_db() as db:
+        await db.execute(
+            f"INSERT INTO sentinels ({sets}) VALUES ({marks})",
+            tuple(fields[k] for k in cols),
+        )
+        await db.commit()
+        cur = await db.execute("SELECT * FROM sentinels WHERE id = ?", (fields["id"],))
+        row = await cur.fetchone()
+        return dict(row)
+
+
+async def update_sentinel(sentinel_id: str, fields: dict) -> dict | None:
+    """Merge-update allowed sentinel columns; bumps updated_at."""
+    fields = {k: v for k, v in fields.items() if k in SENTINEL_FIELDS}
+    if not fields:
+        return await get_sentinel(sentinel_id)
+    sets = ", ".join(f"{k} = ?" for k in fields)
+    async with open_db() as db:
+        await db.execute(
+            f"UPDATE sentinels SET {sets}, updated_at = datetime('now') WHERE id = ?",
+            (*fields.values(), sentinel_id),
+        )
+        await db.commit()
+        cur = await db.execute("SELECT * FROM sentinels WHERE id = ?", (sentinel_id,))
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+
+async def update_sentinel_cas(
+    sentinel_id: str, expected: dict, fields: dict
+) -> dict | None:
+    """#1359 review: merge-update a sentinel ONLY while the watched columns
+    still hold `expected` values (a compare-and-set on the row's revision).
+
+    Two callers: the tick's slot advance (expected next_fire_at == the slot
+    the tick read, so a concurrent schedule edit's fresh slot is never
+    overwritten) and the verdict write (expected script == the script that
+    ran, so a run finishing after an edit cannot stamp verdict fields onto
+    the new definition). Returns the fresh row when the write landed, None
+    when it did not."""
+    fields = {k: v for k, v in fields.items() if k in SENTINEL_FIELDS}
+    if not fields:
+        return await get_sentinel(sentinel_id)
+    sets = ", ".join(f"{k} = ?" for k in fields)
+    wheres = " AND ".join(f"{k} IS ?" for k in expected)
+    async with open_db() as db:
+        cur = await db.execute(
+            f"UPDATE sentinels SET {sets}, updated_at = datetime('now')"
+            f" WHERE id = ? AND {wheres}",
+            (*fields.values(), sentinel_id, *expected.values()),
+        )
+        if cur.rowcount == 0:
+            return None
+        await db.commit()
+        cur = await db.execute(
+            "SELECT * FROM sentinels WHERE id = ?", (sentinel_id,)
+        )
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+
+async def delete_sentinel(sentinel_id: str) -> bool:
+    async with open_db() as db:
+        cur = await db.execute("DELETE FROM sentinels WHERE id = ?", (sentinel_id,))
+        await db.commit()
+        return cur.rowcount > 0
 
 
 async def compare_and_set_next_fire(

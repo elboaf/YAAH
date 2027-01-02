@@ -700,6 +700,11 @@ async def remote_auth_guard(request, call_next):
             # instruction routes (/api/agents/{id}/instructions[/{iid}])
             # match on parts[3] - the old parts[2] test missed all three.
             or (len(parts) >= 4 and parts[3] == "instructions")
+            # #1359 review (security): a paired browser may not create,
+            # replace, or delete sentinels - a saved sentinel stores a
+            # shell script the scheduler runs unattended. GET and run
+            # stay open, as ADR-0032 allows.
+            or (len(parts) >= 4 and parts[3] == "sentinels")
         )
     ):
         return JSONResponse(
@@ -731,6 +736,7 @@ from backend.db.database import (
     list_conversations,
     list_workspaces,
     move_conversation,
+    set_workspace_label,
     touch_workspace,
     update_conversation,
     delete_conversation,
@@ -783,6 +789,10 @@ class ConversationUpdate(BaseModel):
     effort: str | None = None
     # #383: the chat's pinned sub-agent scope; '' = sub-agent: auto.
     subagent_model: str | None = None
+    # #1366 review: the per-chat pressure-brief setting (0 = off -
+    # the default - 1 = on). The DB accepted it; the contract did
+    # not, so no owner-facing path could ever enable the trigger.
+    handoff_brief_enabled: int | None = None
 
 
 class ConversationMove(BaseModel):
@@ -815,6 +825,10 @@ async def api_create_conversation(body: NewConversation):
 class NewWorkspace(BaseModel):
     path: str
     owner_id: str | None = None
+
+
+class WorkspaceLabelUpdate(BaseModel):
+    label: str | None = None
 
 
 @app.get("/api/workspaces")
@@ -961,6 +975,27 @@ async def api_delete_workspace(workspace_id: int, owner_id: str | None = None):
         result = await delete_workspace(workspace_id)
     except RemoteProtocolError as error:
         raise _remote_protocol_error(error)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except KeyError:
+        raise HTTPException(status_code=404, detail="workspace not found")
+    return {"ok": True, **result}
+
+
+@app.patch("/api/workspaces/{workspace_id}")
+async def api_update_workspace_label(workspace_id: int, body: WorkspaceLabelUpdate):
+    """Set a workspace's custom display label (#1472).
+
+    Local-only: no remote proxy path (matching the DELETE route's scope
+    decision — renaming is a sidebar convenience, not a remote operation).
+    An empty or null label resets to the path's basename.
+    """
+    label = body.label
+    if label is not None and label.strip():
+        if len(label.strip()) > 64:
+            raise HTTPException(status_code=400, detail="label must be 64 characters or fewer")
+    try:
+        result = await set_workspace_label(workspace_id, label)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except KeyError:
@@ -1415,12 +1450,22 @@ async def api_update_conversation(conversation_id: int, body: ConversationUpdate
             "agent's model/effort/sub-agent scope, not the chat's",
         )
     fields = {}
-    for name in ("title", "workspace", "system_prompt_override", "model", "effort", "subagent_model"):
+    for name in ("title", "workspace", "system_prompt_override", "model", "effort",
+                 "subagent_model", "handoff_brief_enabled"):
         val = getattr(body, name)
         if val is not None:
             fields[name] = val
+    # #1466: a title write is cosmetic - it must not bump updated_at and
+    # re-sort the sidebar. A cosmetic-only PATCH (just a title) passes
+    # touch_updated_at=False; anything else keeps the old touch behavior.
+    # #1466 review: the PATCH is the user-set rename path - stamp the
+    # manual-title ownership flag so the auto-title generator never
+    # overwrites it (any other title write clears the flag).
+    touch = not (fields and set(fields) == {"title"})
     try:
-        ok = await update_conversation(conversation_id, **fields)
+        ok = await update_conversation(
+            conversation_id, touch_updated_at=touch, manual_title="title" in fields, **fields
+        )
     except RemoteProtocolError as error:
         raise _remote_protocol_error(error)
     return {"ok": ok}
@@ -2770,6 +2815,11 @@ from backend.agent import scheduler as scheduler_mod
 from backend.db.database import (
     add_instruction,
     create_agent as db_create_agent,
+    create_sentinel as _db_create_sentinel,
+    delete_sentinel as _db_delete_sentinel,
+    get_sentinel as _db_get_sentinel,
+    list_sentinels,
+    update_sentinel as _db_update_sentinel,
     create_conversation,
     delete_agent as db_delete_agent,
     delete_conversation,
@@ -2823,8 +2873,154 @@ async def _agent_view(agent: dict) -> dict:
         # on the agent row, no new panel).
         "pending_fires": len(await list_pending_fires(agent["id"])),
         "instructions": instructions,
+        # #1359: the sentinel list rides the view - the sidebar chip counts
+        # it and the editor section renders it, one poll, no extra round trip.
+        "sentinels": [
+            _sentinel_view(s) for s in await list_sentinels(agent["id"])
+        ],
         "chat_title": (conv or {}).get("title") or agent["name"],
     }
+
+
+def _sentinel_view(sentinel: dict) -> dict:
+    """#1359: one sentinel row as the editor/UI sees it (SQLite ints ->
+    JSON booleans; the schedule is described the same way the agent's is)."""
+    return {
+        **sentinel,
+        "schedule_spec": scheduler_mod.parse_schedule_spec(sentinel["schedule_spec"]),
+        "schedule_text": scheduler_mod.describe_schedule(
+            sentinel["schedule_type"], sentinel["schedule_spec"]
+        ),
+        "state": str(sentinel.get("state") or "armed"),
+        "dampening": bool(sentinel.get("dampening")),
+        "enabled": bool(sentinel.get("state") == "armed"),
+        "last_state": str(sentinel.get("last_state") or ""),
+        "error_count": int(sentinel.get("error_count") or 0),
+        "suppressed_count": int(sentinel.get("suppressed_count") or 0),
+        "timeout_seconds": int(sentinel.get("timeout_seconds") or 60),
+    }
+
+
+class SentinelBody(BaseModel):
+    """#1359: one sentinel row's editor payload. The script text is stored
+    as saved and runs verbatim - the owner's save IS the trust pin (the
+    issue's approval ruling); no separate approval-card flow."""
+    model_config = {"extra": "forbid"}
+
+    name: str
+    schedule_type: str = "interval"          # interval | daily | weekly
+    schedule_spec: dict = {}                 # the agent schedule's grammar, reused
+    script: str
+    timeout_seconds: int = 60
+    state: str = "armed"                     # armed | paused
+    dampening: bool = False
+
+
+@app.post("/api/agents/{agent_id}/sentinels")
+async def api_sentinel_add(agent_id: str, body: SentinelBody):
+    """Create one sentinel for an agent. The trust pin is this save: the
+    owner typed and approved the exact script text in the editor."""
+    existing = await db_get_agent(agent_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="agent not found")
+    if not body.name.strip():
+        raise HTTPException(status_code=400, detail="name is required")
+    if not body.script.strip():
+        raise HTTPException(status_code=400, detail="script is required")
+    if body.timeout_seconds <= 0 or body.timeout_seconds > scheduler_mod.SENTINEL_MAX_TIMEOUT:
+        raise HTTPException(
+            status_code=400,
+            detail=f"timeout_seconds must be 1..{scheduler_mod.SENTINEL_MAX_TIMEOUT}",
+        )
+    if body.state not in ("armed", "paused"):
+        raise HTTPException(status_code=400, detail="state must be armed or paused")
+    stype, spec = scheduler_mod.normalize_schedule(
+        body.schedule_type, body.schedule_spec or {}
+    )
+    record = await _db_create_sentinel({
+        "id": _new_agent_id(),
+        "agent_id": agent_id,
+        "name": body.name.strip(),
+        "schedule_type": stype,
+        "schedule_spec": spec,
+        "script": body.script,
+        "timeout_seconds": int(body.timeout_seconds),
+        "state": body.state,
+        "dampening": int(bool(body.dampening)),
+        # Never immediate: the first tick lands at the next clock slot.
+        "next_fire_at": scheduler_mod.compute_next_fire(
+            stype, spec
+        ).isoformat(timespec="seconds"),
+    })
+    return _sentinel_view(record)
+
+
+@app.patch("/api/agents/{agent_id}/sentinels/{sentinel_id}")
+async def api_sentinel_update(agent_id: str, sentinel_id: str, body: SentinelBody):
+    """Replace one sentinel's definition (the editor edits the whole row).
+
+    A script-text change re-arms a paused sentinel and resets the error
+    count (AC 5/6: the stored text changes only through the form; the
+    re-save is the re-approval)."""
+    existing = await db_get_agent(agent_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="agent not found")
+    sentinel = await _db_get_sentinel(sentinel_id)
+    if sentinel is None or sentinel.get("agent_id") != agent_id:
+        raise HTTPException(status_code=404, detail="sentinel not found")
+    if not body.name.strip():
+        raise HTTPException(status_code=400, detail="name is required")
+    if not body.script.strip():
+        raise HTTPException(status_code=400, detail="script is required")
+    if body.timeout_seconds <= 0 or body.timeout_seconds > scheduler_mod.SENTINEL_MAX_TIMEOUT:
+        raise HTTPException(
+            status_code=400,
+            detail=f"timeout_seconds must be 1..{scheduler_mod.SENTINEL_MAX_TIMEOUT}",
+        )
+    if body.state not in ("armed", "paused"):
+        raise HTTPException(status_code=400, detail="state must be armed or paused")
+    stype, spec = scheduler_mod.normalize_schedule(
+        body.schedule_type, body.schedule_spec or {}
+    )
+    script_changed = body.script != sentinel.get("script")
+    fields = {
+        "name": body.name.strip(),
+        "schedule_type": stype,
+        "schedule_spec": spec,
+        "script": body.script,
+        "timeout_seconds": int(body.timeout_seconds),
+        "state": body.state,
+        "dampening": int(bool(body.dampening)),
+        "next_fire_at": scheduler_mod.compute_next_fire(
+            stype, spec
+        ).isoformat(timespec="seconds"),
+    }
+    if script_changed:
+        # Re-approval resets the error ledger and clears the dampening hash
+        # (a new script's payloads start fresh) - and re-arms a sentinel
+        # the editor preserved as paused: the corrected script IS the
+        # re-approval (#1359 review, AC 5).
+        fields.update(error_count=0, last_payload_hash="", state="armed")
+    elif sentinel.get("state") == "paused" and body.state == "armed":
+        # Resume after an automatic pause: the error ledger restarts too,
+        # or the next single timeout re-pauses after one error.
+        fields.update(error_count=0)
+    record = await _db_update_sentinel(sentinel_id, fields)
+    return _sentinel_view(record)
+
+
+@app.delete("/api/agents/{agent_id}/sentinels/{sentinel_id}")
+async def api_sentinel_delete(agent_id: str, sentinel_id: str):
+    """Delete one sentinel - it stops; the tick checks existence each tick."""
+    sentinel = await _db_get_sentinel(sentinel_id)
+    if sentinel is None or sentinel.get("agent_id") != agent_id:
+        raise HTTPException(status_code=404, detail="sentinel not found")
+    await _db_delete_sentinel(sentinel_id)
+    return {"ok": True}
+
+
+# (a stray route decorator once sat here, shadowing the real instructions
+# handler - removed in the #1359 review round)
 
 
 class AgentBody(BaseModel):
@@ -3397,7 +3593,11 @@ async def api_agents_update(agent_id: str, request: Request):
     record = await db_update_agent(agent_id, fields)
     if record["name"] != existing["name"] and existing.get("conversation_id"):
         # Keep the pinned chat's title in sync with the agent name.
-        await update_conversation(existing["conversation_id"], title=record["name"])
+        # #1466 review: the agent name is user-set too - stamp ownership so
+        # the sync'd title survives any later auto-title pass.
+        await update_conversation(
+            existing["conversation_id"], title=record["name"], manual_title=True
+        )
     # #1378 review (race round): settlement raced this PATCH -- the row's
     # epoch moved between the entry read and this write. Settlement's roll
     # may have landed BEFORE the write above (the stale write would then
