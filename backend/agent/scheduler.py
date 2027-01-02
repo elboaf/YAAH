@@ -892,9 +892,15 @@ async def _run_one_sentinel(agent: dict, sentinel: dict) -> None:
     # slot overdue, re-running the script every tick). The advance is a
     # CAS on the slot this tick read: a concurrent schedule edit that
     # committed mid-run owns a fresh slot and is never overwritten.
+    # #1359 review (owed demand): the slot is computed from the COMPLETION
+    # time via the clock seam (_now_fn), not the entry stamp - a run
+    # time, not the entry stamp - a run longer than its own interval would
+    # otherwise land an already-overdue slot and the next tick starts it
+    # again immediately.
     expected_slot = sentinel.get("next_fire_at")
     new_slot = compute_next_fire(
-        sentinel["schedule_type"], sentinel["schedule_spec"], now
+        sentinel["schedule_type"], sentinel["schedule_spec"],
+        (_now_fn() if _now_fn is not None else datetime.now()),
     ).isoformat(timespec="seconds")
     await _db_update_sentinel_cas(sid, {"next_fire_at": expected_slot}, {
         "next_fire_at": new_slot,
@@ -962,6 +968,11 @@ async def _run_one_sentinel(agent: dict, sentinel: dict) -> None:
 # _fire_tasks). Keyed by sentinel id: a sentinel already running is
 # never dispatched twice (#1359 review).
 _sentinel_tasks: dict[str, "asyncio.Task"] = {}
+
+# #1359 review (owed demand): the completion-time clock seam. None = the
+# real clock; tests set a controlled clock so a run longer than its interval
+# can be exercised deterministically.
+_now_fn = None
 
 
 def _spawn_sentinel(agent: dict, sentinel: dict) -> None:

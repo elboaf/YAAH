@@ -593,3 +593,70 @@ async def test_sentinel_api_rejects_bad_inputs():
         bad = dict(good, bogus=1)
         r = client.post(f"/api/agents/{agent['id']}/sentinels", json=bad)
         assert r.status_code == 422
+
+def _set_completion_clock(monkeypatch, entry: datetime, jump: timedelta):
+    """Clock-controlled completion time (the owed demand's shape): the
+    scheduler's seam answers entry + jump - simulating a script that ran
+    for `jump`."""
+    completion = entry + jump
+    monkeypatch.setattr(sched, "_now_fn", lambda: completion)
+
+
+@pytest.mark.asyncio
+async def test_long_run_slot_advances_from_completion(monkeypatch):
+    """#1359 review (owed demand): a run longer than its interval lands
+    its next slot from the COMPLETION time - never an already-overdue
+    slot the next tick re-fires immediately."""
+    agent, sent = await _mk_agent_and_sentinel()
+    # Truncated to whole seconds: the slot write stores seconds, so an    # untruncated entry would shave sub-second crumbs off the margin.    entry = (datetime.now() - timedelta(minutes=10)).replace(microsecond=0)
+
+    async def slow_script(scoped):
+        # The run takes 6 minutes under a 5-minute interval: from the
+        # entry stamp (10 min ago) the slot would land already overdue.
+        return {"exit_code": 0, "output": "quiet", "timed_out": False,
+                "truncated": False}
+
+    monkeypatch.setattr(sched, "_run_sentinel_script", slow_script)
+    _set_completion_clock(monkeypatch, entry, timedelta(minutes=6))
+    await sched._run_one_sentinel(agent, sent)
+    row = await get_sentinel(sent["id"])
+    slot = datetime.fromisoformat(row["next_fire_at"])
+    # Completion (entry + 6 min) + the 5-minute interval. The entry-stamped
+    # shape would have landed a slot 1 minute IN THE PAST; the completion
+    # shape lands 4 minutes in the future.
+    assert slot >= entry + timedelta(minutes=11, seconds=-1)
+
+
+@pytest.mark.asyncio
+async def test_a_run_longer_than_its_interval_runs_the_script_once(monkeypatch):
+    """#1359 review (owed demand): script INVOCATION count, not agent
+    fires - a silent 6-minute run under a 5-minute interval is ticked
+    again only after the completion-derived slot, so the script runs
+    exactly once across the overlap window."""
+    agent, sent = await _mk_agent_and_sentinel(
+        next_fire_at=(datetime.now() - timedelta(minutes=10)).isoformat(timespec="seconds"),
+    )
+    invocations = []
+    # Truncated to whole seconds: the slot write stores seconds, so an    # untruncated entry would shave sub-second crumbs off the margin.    entry = (datetime.now() - timedelta(minutes=10)).replace(microsecond=0)
+
+    async def slow_script(scoped):
+        invocations.append(1)
+        return {"exit_code": 0, "output": "quiet", "timed_out": False,
+                "truncated": False}
+
+    monkeypatch.setattr(sched, "_run_sentinel_script", slow_script)
+    _set_completion_clock(monkeypatch, entry, timedelta(minutes=6))
+    if True:
+        # Tick 1 dispatches the 6-minute run (silent -> no wake). The run
+        # completes with the clock jumped to entry + 6 min.
+        await _tick_and_drain(entry + timedelta(seconds=5))
+        assert invocations == [1]
+        row = await get_sentinel(sent["id"])
+        slot = datetime.fromisoformat(row["next_fire_at"])
+        assert slot >= entry + timedelta(minutes=11, seconds=-1)
+        # Two more ticks inside the overlap window (the real clock barely
+        # moved): the completion-derived slot is future, so NOTHING
+        # re-fires - the script ran exactly once.
+        await _tick_and_drain(datetime.now())
+        await _tick_and_drain(datetime.now())
+        assert invocations == [1]
