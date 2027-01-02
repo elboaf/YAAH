@@ -847,8 +847,10 @@ _SEND_NOTE_SCHEMA = {
                     "description": (
                         "Optional: another real workspace to reach "
                         "across into (any workspace may note any "
-                        "workspace). Omit for the sender's own "
-                        "workspace."
+                        "workspace the app knows - the sidebar registry "
+                        "or a workspace an existing chat lives in; an "
+                        "unknown path is refused). Omit for the sender's "
+                        "own workspace."
                     ),
                 },
             },
@@ -2592,6 +2594,45 @@ async def send_note(
     return result
 
 
+async def _known_target_workspace(
+    target_ws: str, by_id: dict,
+) -> tuple[set, str | None]:
+    """The known-workspace set for a cross-workspace target (#1486
+    review round): registry rows from list_workspaces() PLUS the
+    workspaces of existing conversations (a remote-namespace path is a
+    legitimate target but never gets a registry row). Returns
+    (known_paths, refusal) - refusal is None when target_ws is known,
+    and a caller-facing error string otherwise (a raised registry read
+    is a refusal too, never an exception: the caller's error branch
+    releases the burst reservation)."""
+    from backend.db.database import list_workspaces, normalize_workspace
+
+    known: set[str] = set()
+    try:
+        rows = await list_workspaces()
+    except Exception as e:  # noqa: BLE001 - a failed read refuses
+        return set(), (
+            f"cannot verify workspace '{target_ws}': the workspace "
+            f"registry could not be read ({e}). The note was not sent."
+        )
+    for r in rows:
+        ws = normalize_workspace(r.get("path"))
+        if ws is not None:
+            known.add(ws)
+    for conv in by_id.values():
+        ws = normalize_workspace(conv.get("workspace"))
+        if ws is not None:
+            known.add(ws)
+    if target_ws in known:
+        return known, None
+    listing = ", ".join(f"'{p}'" for p in sorted(known)) or "(none)"
+    return known, (
+        f"unknown workspace '{target_ws}': YAAH knows no workspace by "
+        f"that path and no chat lives there. Nothing was sent and no "
+        f"chat was created. Known workspaces: {listing}."
+    )
+
+
 async def _send_note_cross_workspace(
     target: str, text: str, sender_ws: str | None, target_ws: str,
     sender_id: int, sender_name: str, by_id: dict,
@@ -2604,9 +2645,18 @@ async def _send_note_cross_workspace(
     receiving chat appears there as an ordinary chat - the labeled
     peer-note row in its transcript is the only trace (owner-opacity)."""
     from backend.db.database import (
-        list_agents, create_conversation,
+        list_agents, create_conversation, list_workspaces,
     )
     from backend.agent import loop as loop_mod
+
+    # #1486 review round (CodeRabbit): with the related-workspaces gate
+    # retired, normalize_workspace alone admits ANY mistyped path - and
+    # the no-fit fallback below would file a new chat under it, scoped
+    # to a directory the user never opened. Validate target_ws against
+    # the workspaces YAAH knows before selecting or creating a chat.
+    known, unknown_err = await _known_target_workspace(target_ws, by_id)
+    if unknown_err:
+        return {"error": unknown_err}
 
     # Prefer an existing idle agent chat there.
     candidates: list[dict] = []

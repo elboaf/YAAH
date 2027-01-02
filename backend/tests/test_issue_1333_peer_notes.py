@@ -21,6 +21,7 @@ from backend.db.database import (
     create_conversation,
     get_conversation,
     get_messages,
+    list_conversations,
 )
 
 WS_A = "C:\\ws\\alpha"
@@ -319,6 +320,35 @@ async def test_cross_workspace_sender_default_refused():
         conversation_id=sender, workspace_target=WS_B,
     )
     assert "error" in res and "Default pseudo-workspace" in res["error"]
+
+
+@pytest.mark.asyncio
+async def test_cross_workspace_unknown_workspace_refused():
+    """#1486 review round (CodeRabbit): with the related-workspaces gate
+    retired, a mistyped or unknown target workspace must be REFUSED -
+    never fall through to creating a chat under an arbitrary path (the
+    note would report delivered: true while the intended peer never
+    receives it, and the run would be scoped to a directory the user
+    never opened)."""
+    sender = await create_conversation("unkw-sender", workspace=WS_A)
+    await create_conversation("unkw-target", workspace=WS_B)
+    res = await tools.send_note(
+        WS_A, target="unkw-target", text="hi",
+        conversation_id=sender, workspace_target="C:\\ws\\typo",
+    )
+    assert "error" in res and "unknown workspace" in res["error"], res
+    assert "C:\\ws\\alpha" in res["error"], "the refusal lists known paths"
+    # No chat was created under the unknown path...
+    convs = await list_conversations()
+    assert all(c.get("workspace") != "C:\\ws\\typo" for c in convs), \
+        "a chat was filed under the unknown workspace"
+    # ...no follow-up run started...
+    fired = await _drain_fires()
+    assert fired == [], "the refusal started a run"
+    # ...and the burst reservation was released (a refused send must not
+    # lock out a valid note).
+    assert not tools._peer_note_burst.get(sender), \
+        "refused sends stranded the burst reservation"
 
 
 @pytest.mark.asyncio
