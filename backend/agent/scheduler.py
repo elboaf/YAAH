@@ -34,6 +34,7 @@ from backend.db.database import (
     cas_next_fire_if as _db_cas_next_fire_if,
     cas_next_fire_with_status as _db_cas_with_status,
     claim_fire as _db_claim_fire,
+    claim_pending_fire as _db_claim_pending_fire,
     compare_and_set_next_fire as _db_cas_next_fire,
     enqueue_fire as _db_enqueue_fire,
     get_agent,
@@ -2036,8 +2037,22 @@ async def _drain_fire_queue() -> None:
             await _fail_bookkeeping(agent, agent_id, fresh_keep,
                                     "queued fire over the retry budget at claim")
             continue
-        if not await _db_claim_fire(keep["id"]):
-            continue  # another tick claimed it first
+        # #1382 review round 5 (owed demand): the budget rides the CLAIM
+        # itself. The old shape decided the cap on fresh_keep (the newest
+        # pending at re-read) but claimed keep (the newest at the FIRST
+        # snapshot) - a fire queued between the two reads shifted the
+        # newest, so an over-budget keep could be claimed blind while the
+        # fresh read gated the NEW row. claim_pending_fire re-selects the
+        # agent's newest pending row and flips it with attempts <= cap in
+        # the SAME conditional UPDATE: the guard is the claim's own WHERE
+        # clause, so no interleaving can decide the budget on a different
+        # row than the one it claims. None = nothing pending, another tick
+        # won the row, or the newest is over budget (it stays pending for
+        # the cap-settle path above / the next drain).
+        claimed = await _db_claim_pending_fire(agent_id, retry_count)
+        if claimed is None:
+            continue
+        keep = claimed
         # #1382 review round 2: the backlog supersede sits INSIDE the
         # protected startup operation below. A raise in its pending-row
         # read would otherwise strand the just-claimed row as 'running'

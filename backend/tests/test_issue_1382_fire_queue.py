@@ -1078,3 +1078,71 @@ async def test_paused_queued_one_shot_api_detail_says_stays_paused(monkeypatch):
         "the 202 detail must tell the paused one-shot story")
     assert "resumed" not in body["detail"]
     assert "turn finishes" not in body["detail"]
+
+
+@pytest.mark.asyncio
+async def test_budget_rides_the_claim_the_drain_snapshot_race(monkeypatch):
+    """#1382 review round 5 (owed demand): the retry budget is decided on
+    THE CLAIMED row - the budget guard is the claim's own WHERE clause, so
+    no interleaving of a queued fire can claim an over-budget row blind.
+
+    The demanded shape: the drain's snapshot holds over-budget row A; a
+    fire queues within-budget row B before the drain reaches the claim.
+    The old shape decided the cap on the fresh read (B, within budget ->
+    passed) and then claimed the SNAPSHOT row A blind - A ran past its
+    retry budget. The fix: the claim re-selects the newest pending row and
+    flips it WITH `attempts <= cap` in the same UPDATE. Under the race it
+    flips B (or nothing) - A is never claimed, never runs."""
+    conv = await create_conversation("agent chat", chat_type="agent")
+    row = await create_agent(make_agent(conv))
+    a = await enqueue_fire(
+        row["id"], "scheduled", f"scheduled:{row['id']}:race-a",
+        datetime.now().isoformat(timespec="seconds"))
+    from backend.db.database import open_db
+
+    # A: over budget (retry cap 2), pending - the snapshot newest.
+    async with open_db() as db:
+        await db.execute(
+            "UPDATE fire_queue SET state = 'pending', attempts = 3 WHERE id = ?",
+            (a["id"],))
+        await db.commit()
+    monkeypatch.setattr(sched, "get_retry_settings", lambda: (2, 1))
+
+    ran = []
+
+    async def fake_run(cid, prompt, workspace, **kw):
+        ran.append(cid)
+        return
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(loop, "run_agent", fake_run)
+
+    real_list = sched._db_list_pending_fires
+    armed = {"done": False}
+
+    async def racing_list(agent_id=None):
+        # The agent-scoped call is the drain's fresh re-read: B lands
+        # right after it - between the cap check and the claim, the exact
+        # gap the bot named. The fresh read sees B (within budget, the
+        # cap check passes) while keep is still A (over budget).
+        rows = await real_list(agent_id)
+        if agent_id is not None and not armed["done"]:
+            armed["done"] = True
+            await enqueue_fire(
+                row["id"], "scheduled", f"scheduled:{row['id']}:race-b",
+                datetime.now().isoformat(timespec="seconds"))
+            rows = await real_list(agent_id)
+        return rows
+
+    monkeypatch.setattr(sched, "_db_list_pending_fires", racing_list)
+    await sched._drain_fire_queue()
+    monkeypatch.setattr(sched, "_db_list_pending_fires", real_list)
+
+    # A: never CLAIMED - retired by the backlog rule (B is newer) or
+    # still pending; either way its row state proves the claim did not
+    # take it. B (within budget) was claimed and its fire ran.
+    assert await _row_state(a["id"]) != "running", (
+        "A was never claimed - the claim re-selected the newest (B)")
+    assert conv in ran, "B's fire ran - the claim took the within-budget row"
+    assert await _row_state(a["id"]) in ("superseded", "pending"), (
+        "A retired visibly, never run")

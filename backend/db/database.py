@@ -3406,6 +3406,42 @@ async def claim_fire(fire_id: int) -> bool:
         return cur.rowcount > 0
 
 
+async def claim_pending_fire(agent_id: str, retry_count: int) -> dict | None:
+    """#1382 review round 5 (owed demand): the retry budget rides the
+    CLAIM itself. Selects the agent's newest pending row and flips it to
+    running with `attempts <= retry_count` in the SAME conditional UPDATE
+    - the budget guard is the claim's own WHERE clause, so there is no
+    gap between the observation and the flip: a row a fire queued in
+    between the drain's snapshot and this call cannot shift which row the
+    budget is decided on. Returns the claimed row, or None when nothing
+    is pending, another tick claimed it first, or the newest pending row
+    is over budget (the UPDATE's guard rejects it; the row stays pending
+    for the drain's visible cap-settle path)."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT id FROM fire_queue WHERE state = 'pending' AND agent_id = ?"
+            " ORDER BY id DESC LIMIT 1",
+            (agent_id,),
+        )
+        row = await cur.fetchone()
+        if row is None:
+            return None
+        upd = await db.execute(
+            "UPDATE fire_queue SET state = 'running'"
+            " WHERE id = ? AND state = 'pending' AND attempts <= ?",
+            (row["id"], retry_count),
+        )
+        if upd.rowcount == 0:
+            await db.commit()
+            return None
+        await db.commit()
+        got = await db.execute(
+            "SELECT * FROM fire_queue WHERE id = ?", (row["id"],),
+        )
+        fresh = await got.fetchone()
+        return dict(fresh) if fresh else None
+
+
 async def settle_fire(fire_id: int, state: str) -> bool:
     """Retire one running/pending row ('done' | 'failed' | 'superseded').
     Returns True when the write landed."""
