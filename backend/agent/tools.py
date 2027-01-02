@@ -1705,10 +1705,19 @@ async def _run_capturing(
 
 
 async def _create_bash_process(
-    command: str, cwd: Path, env: dict, *, windows: bool | None = None
+    command: str, cwd: Path, env: dict, *, windows: bool | None = None,
+    creationflags: int | None = None,
 ):
-    """Start the command in Git Bash on Windows when its wrapper is available."""
+    """Start the command in Git Bash on Windows when its wrapper is available.
+
+    creationflags (#1359 review): extra Windows process flags (e.g.
+    BELOW_NORMAL_PRIORITY_CLASS for a sentinel watch). OR-ed into the
+    no-window flag on both spawn branches - a second creationflags keyword
+    would collide. POSIX ignores it (subprocess accepts but drops it)."""
     windows = os.name == "nt" if windows is None else windows
+    flags = dict(_NO_WINDOW)
+    if creationflags:
+        flags["creationflags"] = flags.get("creationflags", 0) | int(creationflags)
     if windows:
         bash = resolve_git_bash(env)
         if bash:
@@ -1719,7 +1728,7 @@ async def _create_bash_process(
                     env=env,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.STDOUT,
-                    **_NO_WINDOW, **_NEW_SESSION,
+                    **flags, **_NEW_SESSION,
                 )
             except OSError:
                 # Only startup failure may fall back. Never rerun a failed
@@ -1731,7 +1740,7 @@ async def _create_bash_process(
         env=env,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
-        **_NO_WINDOW, **_NEW_SESSION,
+        **flags, **_NEW_SESSION,
     )
 
 

@@ -7290,6 +7290,12 @@ function InstructionRow({ agentId, ins }: { agentId: string; ins: AgentInstructi
 function SentinelsEditor({ agent }: { agent: ScheduledAgent }) {
   const refreshAgents = useAgent((s) => s.refreshAgents)
   const [rows, setRows] = useState<AgentSentinel[]>(agent?.sentinels ?? [])
+  // #1359 review: a store refresh (the scheduler pausing a sentinel
+  // mid-edit, another window's CRUD) updates the agent prop - keep the
+  // displayed rows in step WITHOUT touching the separate edit draft.
+  useEffect(() => {
+    if (agent?.sentinels) setRows(agent.sentinels)
+  }, [agent?.sentinels])
   const [draft, setDraft] = useState<AgentSentinelBody | null>(null)
   const [editId, setEditId] = useState<string | null>(null)
   const [err, setErr] = useState<string | null>(null)
@@ -7508,17 +7514,40 @@ function SentinelsEditor({ agent }: { agent: ScheduledAgent }) {
                 />
               </label>
             ) : (
-              <label className="w-28 shrink-0">
-                <span className="mb-0.5 block text-[10px] uppercase tracking-wider text-zinc-500">Time</span>
-                <input
-                  className={`w-full ${agentInputCls}`}
-                  value={String(draft.schedule_spec.time ?? '09:00')}
-                  onChange={(e) => setDraft({
-                    ...draft,
-                    schedule_spec: { ...draft.schedule_spec, time: e.target.value },
-                  })}
-                />
-              </label>
+              <>
+                <label className="w-28 shrink-0">
+                  <span className="mb-0.5 block text-[10px] uppercase tracking-wider text-zinc-500">Time</span>
+                  <input
+                    className={`w-full ${agentInputCls}`}
+                    value={String(draft.schedule_spec.time ?? '09:00')}
+                    onChange={(e) => setDraft({
+                      ...draft,
+                      schedule_spec: { ...draft.schedule_spec, time: e.target.value },
+                    })}
+                  />
+                </label>
+                {draft.schedule_type === 'weekly' && (
+                  <label className="w-28 shrink-0">
+                    <span className="mb-0.5 block text-[10px] uppercase tracking-wider text-zinc-500">Weekday</span>
+                    <select
+                      className={`w-full ${agentInputCls}`}
+                      value={String(draft.schedule_spec.weekday ?? 0)}
+                      onChange={(e) => setDraft({
+                        ...draft,
+                        schedule_spec: { ...draft.schedule_spec, weekday: parseInt(e.target.value, 10) || 0 },
+                      })}
+                    >
+                      <option value={0}>Monday</option>
+                      <option value={1}>Tuesday</option>
+                      <option value={2}>Wednesday</option>
+                      <option value={3}>Thursday</option>
+                      <option value={4}>Friday</option>
+                      <option value={5}>Saturday</option>
+                      <option value={6}>Sunday</option>
+                    </select>
+                  </label>
+                )}
+              </>
             )}
             <label className="flex items-center gap-1.5 self-end pb-1 text-[11px] text-zinc-400">
               <input
@@ -7542,7 +7571,8 @@ function SentinelsEditor({ agent }: { agent: ScheduledAgent }) {
             Runs at the schedule; exit zero is silence (no model call). A non-zero exit wakes the
             agent with the output. Saving is the approval - the script runs verbatim.
           </p>
-          {err && <p className="text-xs text-red-400">{err}</p>}
+          {/* (the request-error line moved below the draft block: delete
+              and pause/resume failures run with draft === null) */}
           <div className="flex justify-end gap-2">
             <button
               className="rounded px-2 py-0.5 text-[10px] text-zinc-400 hover:bg-zinc-800"
@@ -7560,6 +7590,7 @@ function SentinelsEditor({ agent }: { agent: ScheduledAgent }) {
           </div>
         </div>
       )}
+      {err && <p className="text-xs text-red-400">{err}</p>}
     </div>
   )
 }

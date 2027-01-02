@@ -39,6 +39,7 @@ from backend.db.database import (
     list_sentinels as _db_list_sentinels,
     list_sentinels_all as _db_list_sentinels_all,
     update_sentinel as _db_update_sentinel,
+    update_sentinel_cas as _db_update_sentinel_cas,
     get_conversation_meta,
     list_agents,
     list_instructions,
@@ -800,16 +801,16 @@ async def _run_sentinel_script(sentinel: dict) -> dict:
     from backend.agent import tools as tools_mod
 
     async def spawn(_cmd: str):
-        kwargs: dict = {}
-        if sys.platform == "win32":
-            # BELOW_NORMAL_PRIORITY_CLASS: the watch runs at the bottom of
-            # the priority ladder, never ahead of the owner's work.
-            kwargs["creationflags"] = 0x4000
+        # BELOW_NORMAL_PRIORITY_CLASS: the watch runs at the bottom of the
+        # priority ladder, never ahead of the owner's work. The flag rides
+        # the helper's creationflags parameter - a bare creationflags kwarg
+        # collided with the helper's own no-window flags (#1359 review).
+        flags = 0x4000 if sys.platform == "win32" else None
         return await tools_mod._create_bash_process(
             sentinel["script"],
             tools_mod.workspace_root(sentinel.get("workspace")),
             tools_mod._tool_env(),
-            **kwargs,
+            creationflags=flags,
         )
 
     try:
@@ -827,7 +828,7 @@ async def _run_sentinel_script(sentinel: dict) -> dict:
 
 
 async def _fire_sentinel_signal(agent: dict, sentinel: dict,
-                                output: str) -> None:
+                                output: str) -> str:
     """Wake the target chat with the script output as the fire payload.
 
     The wake rides the agent's own fire path (fire_agent, one_shot so the
@@ -844,7 +845,11 @@ async def _fire_sentinel_signal(agent: dict, sentinel: dict,
         "id": agent["id"],
         "workspace": agent.get("workspace") or "",
         "name": agent["name"],
+        # The agent's own task stays in the prompt: a watch fired on an
+        # agent configured to diagnose failed CI must arrive WITH the
+        # diagnosis instructions, not instead of them (#1359 review).
         "prompt": (
+            f"{agent.get('prompt') or ''},\n\n"
             f"[sentinel {name}] signal - the watch script exited non-zero; "
             f"its output is below.\n\n{output}"
         ),
@@ -854,12 +859,19 @@ async def _fire_sentinel_signal(agent: dict, sentinel: dict,
         "effort": agent.get("effort") or "",
         "subagent_model": agent.get("subagent_model") or "",
         "enabled": agent.get("enabled"),
+        # #1342: the spend dial rides the signal fire too - a new agent's
+        # first run from a sentinel keeps its configured ceiling.
+        "token_ceiling": int(agent.get("token_ceiling") or 0),
         "conversation_id": target_conv,
     }
     try:
-        await fire_agent(fire_dict, one_shot=True)
+        # The verdict answers to the caller: "started" | "busy" | ... -
+        # a refused wake stays retryable (the dampening hash is not
+        # recorded for a fire that never ran).
+        return await fire_agent(fire_dict, one_shot=True)
     except Exception:  # noqa: BLE001 - a failed wake is an error tick
         log.exception("sentinel %s: signal fire failed", sentinel.get("id"))
+        return "error"
 
 
 async def _run_one_sentinel(agent: dict, sentinel: dict) -> None:
@@ -875,6 +887,23 @@ async def _run_one_sentinel(agent: dict, sentinel: dict) -> None:
     timed_out = bool(result.get("timed_out"))
     exit_code = result.get("exit_code")
     output = (result.get("output") or "")[:SENTINEL_PAYLOAD_CAP]
+    # The slot advances for EVERY outcome - silent, signal, suppressed,
+    # and error alike (#1359 review: the tick never advancing it left the
+    # slot overdue, re-running the script every tick). The advance is a
+    # CAS on the slot this tick read: a concurrent schedule edit that
+    # committed mid-run owns a fresh slot and is never overwritten.
+    expected_slot = sentinel.get("next_fire_at")
+    new_slot = compute_next_fire(
+        sentinel["schedule_type"], sentinel["schedule_spec"], now
+    ).isoformat(timespec="seconds")
+    await _db_update_sentinel_cas(sid, {"next_fire_at": expected_slot}, {
+        "next_fire_at": new_slot,
+    })
+    # The verdict CAS matches the slot as it is NOW: the tick's own
+    # advance above landed it (a concurrent edit that beat the advance
+    # owns a fresh slot the verdict must not touch either).
+    expected_verdict_slot = (await _db_get_sentinel(sid) or {}).get(
+        "next_fire_at", expected_slot)
     fields: dict = {
         "last_run_at": now.isoformat(timespec="seconds"),
         "last_output": output,
@@ -904,12 +933,68 @@ async def _run_one_sentinel(agent: dict, sentinel: dict) -> None:
                 else:
                     fields["last_payload_hash"] = digest
             if not suppressed:
-                await _fire_sentinel_signal(agent, sentinel, output)
+                # The wake verdict rides back: a refused fire ("busy")
+                # keeps the payload retryable - the dampening hash is
+                # recorded only after fire_agent accepts the wake.
+                verdict = await _fire_sentinel_signal(
+                    agent, sentinel, output)
+                if verdict != "started":
+                    fields.pop("last_payload_hash", None)
         else:
             # Silence: zero model calls; only the run stamp moves (AC 2).
+            # A silent run clears the dampening hash too: the next
+            # failure is not "consecutive" with a payload from before
+            # the silence (#1359 review).
             fields["last_state"] = "silent"
-    await _db_update_sentinel(sid, fields)
+            fields["last_payload_hash"] = ""
+    # The verdict write is CAS-guarded on the script that actually ran:
+    # a run finishing after an edit must not stamp its error count,
+    # state, or dampening hash onto the NEW definition (#1359 review).
+    # A lost CAS (script or row changed mid-run) discards the verdict.
+    await _db_update_sentinel_cas(
+        sid,
+        {"script": scoped["script"], "next_fire_at": expected_verdict_slot},
+        fields,
+    )
 
+
+# Strong refs to the in-flight sentinel tasks (same GC hazard as
+# _fire_tasks). Keyed by sentinel id: a sentinel already running is
+# never dispatched twice (#1359 review).
+_sentinel_tasks: dict[str, "asyncio.Task"] = {}
+
+
+def _spawn_sentinel(agent: dict, sentinel: dict) -> None:
+    """Dispatch one sentinel run as a tracked task (never blocking the
+    tick); a sentinel already active is not dispatched twice."""
+    sid = sentinel["id"]
+    existing = _sentinel_tasks.get(sid)
+    if existing is not None and not existing.done():
+        return
+
+    async def _run() -> None:
+        try:
+            await _run_one_sentinel(agent, sentinel)
+        except Exception:  # noqa: BLE001 - keep the loop alive
+            log.exception("sentinel tick failed %s", sid)
+
+    task = asyncio.create_task(_run())
+    _sentinel_tasks[sid] = task
+
+    def _on_done(t: "asyncio.Task", _sid: str = sid) -> None:
+        with contextlib.suppress(BaseException):
+            t.result()
+        if _sentinel_tasks.get(_sid) is t:
+            _sentinel_tasks.pop(_sid, None)
+
+    task.add_done_callback(_on_done)
+
+
+async def drain_sentinels() -> None:
+    """Await every in-flight sentinel task (test + shutdown surface)."""
+    while _sentinel_tasks:
+        await asyncio.gather(*list(_sentinel_tasks.values()),
+                             return_exceptions=True)
 
 async def _tick_sentinels(now: datetime):
     """Run every due armed sentinel's script - no model call, no run.
@@ -917,18 +1002,23 @@ async def _tick_sentinels(now: datetime):
     A signal (non-zero exit) wakes the target agent; the row records the
     verdict. Three consecutive errors pause the sentinel. Dampening (off by
     default): an identical consecutive payload suppresses the wake and
-    bumps the counter instead.
+    bumps the counter instead. Each due script is dispatched as a tracked
+    task: the tick returns immediately and a slow script never delays the
+    scheduler (#1359 review). The slot advances inside the run, so a
+    second tick cannot re-dispatch it.
     """
     from backend.db.database import list_agents as _db_list_agents
 
     for agent in await _db_list_agents():
+        # A paused agent's sentinels stay quiet too: the one-shot wake
+        # bypasses the enabled gate, and an owner who pauses an agent is
+        # pausing its unattended wakes as well (#1359 review).
+        if not agent.get("enabled"):
+            continue
         for sentinel in await _db_list_sentinels(agent["id"]):
             if not _sentinel_is_due(sentinel, now):
                 continue
-            try:
-                await _run_one_sentinel(agent, sentinel)
-            except Exception:  # noqa: BLE001 - keep the tick alive
-                log.exception("sentinel tick failed %s", sentinel.get("id"))
+            _spawn_sentinel(agent, sentinel)
 
 
 async def roll_sentinels_forward(now: datetime | None = None):
@@ -1883,7 +1973,9 @@ async def _tick():
         except Exception:  # noqa: BLE001 — keep the tick alive
             log.exception("failed to fire agent %s", agent.get("id"))
     # #1359: the sentinel branch rides the same tick - a watch script
-    # runs, and only a non-zero exit wakes anyone.
+    # runs, and only a non-zero exit wakes anyone. The scripts run as
+    # tracked tasks OUTSIDE the tick's completion path: a 900-second
+    # watch must never delay the next agent fire (#1359 review).
     await _tick_sentinels(now)
 
 
@@ -2009,3 +2101,9 @@ def stop_scheduler():
             pass
     _task = None
     _retry_state.clear()
+    # #1359 review: in-flight sentinel scripts are tracked tasks too -
+    # shutdown cancels them with the scheduler.
+    for t in list(_sentinel_tasks.values()):
+        if not t.done():
+            t.cancel()
+    _sentinel_tasks.clear()

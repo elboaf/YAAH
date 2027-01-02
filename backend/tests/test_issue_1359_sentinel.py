@@ -11,7 +11,9 @@ Acceptance criteria under test:
   AC 8  deleting the agent cascades the sentinel away
   AC 9  a slot missed while closed skips silently and rolls forward
 """
+import asyncio
 import json
+import sys
 import uuid
 from datetime import datetime, timedelta
 
@@ -20,6 +22,7 @@ import pytest
 from backend.agent import scheduler as sched
 from backend.db.database import (
     create_agent,
+    update_agent,
     create_conversation,
     create_sentinel,
     delete_agent,
@@ -95,6 +98,12 @@ def _fired(monkeypatch, calls):
         return "started"
     monkeypatch.setattr(sched, "fire_agent", fake_fire)
 
+async def _tick_and_drain(now=None):
+    """Tick the sentinels and await the tracked script tasks (#1359
+    review: the tick dispatches; the test drains)."""
+    await sched._tick_sentinels(now or datetime.now() + timedelta(seconds=5))
+    await sched.drain_sentinels()
+
 
 # ---------------------------------------------------------------- AC 1 + 2
 
@@ -117,7 +126,7 @@ async def test_silent_tick_updates_only_last_run_at(monkeypatch):
                                 "timed_out": False, "truncated": False})
     calls = []
     _fired(monkeypatch, calls)
-    await sched._tick_sentinels(datetime.now() + timedelta(seconds=5))
+    await _tick_and_drain(datetime.now() + timedelta(seconds=5))
     assert calls == []  # no wake, no model call
     row = await get_sentinel(sent["id"])
     assert row["last_state"] == "silent"
@@ -137,13 +146,13 @@ async def test_signal_tick_fires_once_with_truncated_output(monkeypatch):
                                 "timed_out": False, "truncated": True})
     calls = []
     _fired(monkeypatch, calls)
-    await sched._tick_sentinels(datetime.now() + timedelta(seconds=5))
+    await _tick_and_drain(datetime.now() + timedelta(seconds=5))
     assert len(calls) == 1
     fired_agent, kw = calls[0]
     assert fired_agent["conversation_id"] == agent["conversation_id"]
     assert kw.get("one_shot") is True  # the agent's schedule never advances
     payload = fired_agent["prompt"]
-    assert payload.startswith("[sentinel ci watch] signal")
+    assert "[sentinel ci watch] signal" in payload
     assert "boom" in payload
     # The payload is capped at the sentinel's 4k cap.
     assert len(payload) <= sched.SENTINEL_PAYLOAD_CAP + 200
@@ -161,7 +170,7 @@ async def test_timeout_counted_as_error(monkeypatch):
                                 "timed_out": True, "truncated": False})
     calls = []
     _fired(monkeypatch, calls)
-    await sched._tick_sentinels(datetime.now() + timedelta(seconds=5))
+    await _tick_and_drain(datetime.now() + timedelta(seconds=5))
     assert calls == []
     row = await get_sentinel(sent["id"])
     assert row["last_state"] == "error"
@@ -176,7 +185,7 @@ async def test_three_consecutive_errors_pause(monkeypatch):
                                 "timed_out": True, "truncated": False})
     now = datetime.now() + timedelta(seconds=5)
     for _ in range(3):
-        await sched._tick_sentinels(now)
+        await _tick_and_drain(now)
         row = await get_sentinel(sent["id"])
         # Re-arm the slot for the next tick (the tick itself never advances
         # it - the schedule does, at the next due slot).
@@ -190,7 +199,7 @@ async def test_three_consecutive_errors_pause(monkeypatch):
     await update_sentinel(sent["id"], {
         "next_fire_at": (datetime.now() - timedelta(seconds=1)).isoformat(timespec="seconds"),
     })
-    await sched._tick_sentinels(datetime.now() + timedelta(seconds=5))
+    await _tick_and_drain(datetime.now() + timedelta(seconds=5))
     row = await get_sentinel(sent["id"])
     assert row["error_count"] == 3  # no fourth run
 
@@ -206,12 +215,12 @@ async def test_dampening_suppresses_identical_payload(monkeypatch):
     calls = []
     _fired(monkeypatch, calls)
     now = datetime.now() + timedelta(seconds=5)
-    await sched._tick_sentinels(now)
+    await _tick_and_drain(now)
     assert len(calls) == 1
     await update_sentinel(sent["id"], {
         "next_fire_at": (datetime.now() - timedelta(seconds=1)).isoformat(timespec="seconds"),
     })
-    await sched._tick_sentinels(datetime.now() + timedelta(seconds=5))
+    await _tick_and_drain(datetime.now() + timedelta(seconds=5))
     assert len(calls) == 1  # suppressed, not re-fired
     row = await get_sentinel(sent["id"])
     assert row["suppressed_count"] == 1
@@ -221,7 +230,7 @@ async def test_dampening_suppresses_identical_payload(monkeypatch):
     await update_sentinel(sent["id"], {
         "next_fire_at": (datetime.now() - timedelta(seconds=1)).isoformat(timespec="seconds"),
     })
-    await sched._tick_sentinels(datetime.now() + timedelta(seconds=5))
+    await _tick_and_drain(datetime.now() + timedelta(seconds=5))
     assert len(calls) == 2
 
 
@@ -234,7 +243,7 @@ async def test_no_dampening_fires_every_signal(monkeypatch):
     calls = []
     _fired(monkeypatch, calls)
     for _ in range(2):
-        await sched._tick_sentinels(datetime.now() + timedelta(seconds=5))
+        await _tick_and_drain(datetime.now() + timedelta(seconds=5))
         await update_sentinel(sent["id"], {
             "next_fire_at": (datetime.now() - timedelta(seconds=1)).isoformat(timespec="seconds"),
         })
@@ -275,6 +284,238 @@ async def test_missed_slot_skips_and_rolls_forward(monkeypatch):
     row = await get_sentinel(sent["id"])
     assert datetime.fromisoformat(row["next_fire_at"]) > datetime.now()
 
+
+
+# ---------------------------------------- review round (CodeRabbit)
+
+@pytest.mark.asyncio
+async def test_real_spawn_path_accepts_the_priority_flag(monkeypatch,
+                                                         tmp_path):
+    """#1359 review (Critical): the sentinel's real spawn path runs -
+    _run_sentinel_script passes BELOW_NORMAL_PRIORITY_CLASS through the
+    helper's creationflags parameter (a bare kwarg collided with the
+    helper's own no-window flags and raised TypeError before any
+    process was created). The test drives the REAL path: only the
+    subprocess boundary is faked."""
+    from pathlib import Path
+
+    from backend.agent import tools as tools_mod
+
+    launched = []
+
+    async def fake_shell(*args, **kwargs):
+        launched.append(kwargs)
+
+        class _P:
+            returncode = 0
+
+            class stdout:
+                @staticmethod
+                async def read(_n):
+                    return b""
+
+            async def wait(_timeout=None):
+                return 0
+
+        return _P()
+
+    monkeypatch.setattr(tools_mod, "resolve_git_bash", lambda env=None: None)
+    monkeypatch.setattr(tools_mod.asyncio, "create_subprocess_shell",
+                        fake_shell)
+    monkeypatch.setattr(tools_mod, "_job_create", lambda: None)
+    sentinel = {"id": "x", "script": "exit 0", "workspace": str(tmp_path),
+                "timeout_seconds": 30}
+    result = await sched._run_sentinel_script(sentinel)
+    assert result["exit_code"] == 0, result
+    assert launched, "the real spawn path never reached the subprocess"
+    flags = launched[0].get("creationflags")
+    # The no-window flag is always present; BELOW_NORMAL (0x4000) rides
+    # on win32 (the CI hosts are Linux - the flag stays None there, and
+    # the assertion proves the call SUCCEEDED rather than raising).
+    if sys.platform == "win32":
+        assert flags & 0x4000
+    else:
+        assert not flags
+
+@pytest.mark.asyncio
+async def test_slow_script_does_not_block_the_tick(monkeypatch):
+    """#1359 review (Major): the tick dispatches the script as a tracked
+    task and returns; a slow watch never delays the tick. A sentinel that
+    is already running is never dispatched twice."""
+    agent, sent = await _mk_agent_and_sentinel()
+    release = asyncio.Event()
+    started = 0
+
+    async def slow_script(scoped):
+        nonlocal started
+        started += 1
+        await release.wait()
+        return {"exit_code": 0, "output": "", "timed_out": False,
+                "truncated": False}
+
+    monkeypatch.setattr(sched, "_run_sentinel_script", slow_script)
+    tick = asyncio.create_task(sched._tick_sentinels(
+        datetime.now() + timedelta(seconds=5)))
+    await asyncio.wait_for(tick, timeout=2)  # the tick returns immediately
+    # A second tick while the script runs: no duplicate dispatch.
+    await sched._tick_sentinels(datetime.now() + timedelta(seconds=5))
+    assert started == 1
+    release.set()
+    await sched.drain_sentinels()
+    assert started == 1
+
+@pytest.mark.asyncio
+async def test_sentinel_slot_advances_across_ticks(monkeypatch):
+    """#1359 review (Critical): the tick advances the slot itself - a
+    second tick without a manual reset finds nothing due."""
+    agent, sent = await _mk_agent_and_sentinel()
+    _patch_script(monkeypatch, {"exit_code": 0, "output": "quiet",
+                                "timed_out": False, "truncated": False})
+    calls = []
+    _fired(monkeypatch, calls)
+    await _tick_and_drain(datetime.now() + timedelta(seconds=5))
+    row = await get_sentinel(sent["id"])
+    assert datetime.fromisoformat(row["next_fire_at"]) > datetime.now()
+    # A second tick with NO reset: the slot moved, nothing is due.
+    await _tick_and_drain(datetime.now() + timedelta(seconds=5))
+    assert calls == []
+    row = await get_sentinel(sent["id"])
+    assert row["last_run_at"]  # only the first tick ran
+
+
+@pytest.mark.asyncio
+async def test_paused_agent_sentinel_stays_quiet(monkeypatch):
+    """#1359 review: a disabled agent's sentinels never wake it."""
+    agent, sent = await _mk_agent_and_sentinel()
+    await update_agent(agent["id"], {"enabled": 0})
+    _patch_script(monkeypatch, {"exit_code": 2, "output": "boom",
+                                "timed_out": False, "truncated": False})
+    calls = []
+    _fired(monkeypatch, calls)
+    await _tick_and_drain(datetime.now() + timedelta(seconds=5))
+    assert calls == []
+    row = await get_sentinel(sent["id"])
+    assert row["last_run_at"] is None  # the script never ran
+
+
+@pytest.mark.asyncio
+async def test_busy_wake_keeps_payload_retryable(monkeypatch):
+    """#1359 review (Major): a refused wake ("busy") must not record the
+    dampening hash - the same payload fires again once the target is
+    free. A silent run clears a stale hash too."""
+    agent, sent = await _mk_agent_and_sentinel(dampening=1)
+    verdict = ["busy"]
+    calls = []
+    async def fake_fire(a, **kw):
+        calls.append(a)
+        return verdict[0]
+    monkeypatch.setattr(sched, "fire_agent", fake_fire)
+    _patch_script(monkeypatch, {"exit_code": 2, "output": "same failure",
+                                "timed_out": False, "truncated": False})
+    await _tick_and_drain(datetime.now() + timedelta(seconds=5))
+    assert len(calls) == 1
+    row = await get_sentinel(sent["id"])
+    assert not row["last_payload_hash"]  # busy: nothing recorded
+    # The target frees up; the SAME payload fires again (no suppression).
+    verdict[0] = "started"
+    await update_sentinel(sent["id"], {"next_fire_at": (
+        datetime.now() - timedelta(seconds=1)).isoformat(timespec="seconds")})
+    await _tick_and_drain(datetime.now() + timedelta(seconds=5))
+    assert len(calls) == 2
+    row = await get_sentinel(sent["id"])
+    assert row["last_payload_hash"]  # accepted: the hash is recorded now
+    # A silent run clears the hash: a later identical failure is NOT
+    # "consecutive" with a payload from before the silence.
+    _patch_script(monkeypatch, {"exit_code": 0, "output": "quiet",
+                                "timed_out": False, "truncated": False})
+    await update_sentinel(sent["id"], {"next_fire_at": (
+        datetime.now() - timedelta(seconds=1)).isoformat(timespec="seconds")})
+    await _tick_and_drain(datetime.now() + timedelta(seconds=5))
+    row = await get_sentinel(sent["id"])
+    assert row["last_payload_hash"] == ""
+    verdict[0] = "busy"
+    _patch_script(monkeypatch, {"exit_code": 2, "output": "same failure",
+                                "timed_out": False, "truncated": False})
+    await update_sentinel(sent["id"], {"next_fire_at": (
+        datetime.now() - timedelta(seconds=1)).isoformat(timespec="seconds")})
+    before = len(calls)
+    await _tick_and_drain(datetime.now() + timedelta(seconds=5))
+    assert len(calls) == before + 1  # not suppressed across the silence
+
+
+@pytest.mark.asyncio
+async def test_edit_mid_run_discards_the_old_verdict(monkeypatch):
+    """#1359 review (Minor): a run finishing after an edit must not
+    stamp its error count onto the NEW definition."""
+    agent, sent = await _mk_agent_and_sentinel()
+    new_script = "exit 3"  # genuinely different from the fixture script
+    async def slow_script(scoped):
+        # The owner saves a corrected script while this run is in flight.
+        # The tick's own slot advance lands first; the edit changes the
+        # script under the run.
+        await update_sentinel(sent["id"], {"script": new_script})
+        return {"exit_code": -1, "output": "boom", "timed_out": False,
+                "truncated": False}
+    monkeypatch.setattr(sched, "_run_sentinel_script", slow_script)
+    await sched._run_one_sentinel(agent, sent)
+    row = await get_sentinel(sent["id"])
+    assert row["error_count"] == 0  # the old verdict was discarded
+    assert row["last_state"] != "error"
+
+
+@pytest.mark.asyncio
+async def test_resume_after_pause_restarts_the_error_ledger():
+    """#1359 review (Minor): resuming a paused sentinel resets its error
+    count - the next single timeout must not re-pause it immediately."""
+    from fastapi.testclient import TestClient
+
+    from backend.main import app
+
+    with TestClient(app) as client:
+        conv = await create_conversation("agent chat", chat_type="agent")
+        agent = await create_agent(_agent_fields(conversation_id=conv))
+        body = {
+            "name": "w", "schedule_type": "interval",
+            "schedule_spec": {"minutes": 15}, "script": "exit 1",
+            "timeout_seconds": 30, "state": "paused", "dampening": False,
+        }
+        r = client.post(f"/api/agents/{agent['id']}/sentinels", json=body)
+        assert r.status_code == 200
+        sid = r.json()["id"]
+        await update_sentinel(sid, {"error_count": 3})
+        # Resume (same script, state armed): the ledger restarts.
+        r = client.patch(f"/api/agents/{agent['id']}/sentinels/{sid}",
+                         json=dict(body, state="armed"))
+        assert r.status_code == 200
+        assert r.json()["error_count"] == 0
+        # Saving a changed script re-arms a paused sentinel too.
+        await update_sentinel(sid, {"state": "paused", "error_count": 2})
+        r = client.patch(f"/api/agents/{agent['id']}/sentinels/{sid}",
+                         json=dict(body, state="paused", script="exit 2"))
+        assert r.status_code == 200
+        assert r.json()["state"] == "armed"
+        assert r.json()["error_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_signal_prompt_keeps_the_agents_task(monkeypatch):
+    """#1359 review (Major): the wake carries the agent's configured
+    task AND the signal output, plus its token ceiling."""
+    agent, sent = await _mk_agent_and_sentinel()
+    await update_agent(agent["id"], {"prompt": "diagnose failed CI runs",
+                          "token_ceiling": 5000})
+    agent = await get_agent(agent["id"])
+    _patch_script(monkeypatch, {"exit_code": 1, "output": "build failed",
+                                "timed_out": False, "truncated": False})
+    calls = []
+    _fired(monkeypatch, calls)
+    await _tick_and_drain(datetime.now() + timedelta(seconds=5))
+    assert len(calls) == 1
+    fired_agent = calls[0][0]
+    assert "diagnose failed CI runs" in fired_agent["prompt"]
+    assert "[sentinel ci watch] signal" in fired_agent["prompt"]
+    assert "build failed" in fired_agent["prompt"]
+    assert fired_agent["token_ceiling"] == 5000
 
 # ---------------------------------------------------------------- API shape
 

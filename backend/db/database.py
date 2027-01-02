@@ -3204,6 +3204,39 @@ async def update_sentinel(sentinel_id: str, fields: dict) -> dict | None:
         return dict(row) if row else None
 
 
+async def update_sentinel_cas(
+    sentinel_id: str, expected: dict, fields: dict
+) -> dict | None:
+    """#1359 review: merge-update a sentinel ONLY while the watched columns
+    still hold `expected` values (a compare-and-set on the row's revision).
+
+    Two callers: the tick's slot advance (expected next_fire_at == the slot
+    the tick read, so a concurrent schedule edit's fresh slot is never
+    overwritten) and the verdict write (expected script == the script that
+    ran, so a run finishing after an edit cannot stamp verdict fields onto
+    the new definition). Returns the fresh row when the write landed, None
+    when it did not."""
+    fields = {k: v for k, v in fields.items() if k in SENTINEL_FIELDS}
+    if not fields:
+        return await get_sentinel(sentinel_id)
+    sets = ", ".join(f"{k} = ?" for k in fields)
+    wheres = " AND ".join(f"{k} IS ?" for k in expected)
+    async with open_db() as db:
+        cur = await db.execute(
+            f"UPDATE sentinels SET {sets}, updated_at = datetime('now')"
+            f" WHERE id = ? AND {wheres}",
+            (*fields.values(), sentinel_id, *expected.values()),
+        )
+        if cur.rowcount == 0:
+            return None
+        await db.commit()
+        cur = await db.execute(
+            "SELECT * FROM sentinels WHERE id = ?", (sentinel_id,)
+        )
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+
 async def delete_sentinel(sentinel_id: str) -> bool:
     async with open_db() as db:
         cur = await db.execute("DELETE FROM sentinels WHERE id = ?", (sentinel_id,))

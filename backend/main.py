@@ -689,6 +689,11 @@ async def remote_auth_guard(request, call_next):
             # instruction routes (/api/agents/{id}/instructions[/{iid}])
             # match on parts[3] - the old parts[2] test missed all three.
             or (len(parts) >= 4 and parts[3] == "instructions")
+            # #1359 review (security): a paired browser may not create,
+            # replace, or delete sentinels - a saved sentinel stores a
+            # shell script the scheduler runs unattended. GET and run
+            # stay open, as ADR-0032 allows.
+            or (len(parts) >= 4 and parts[3] == "sentinels")
         )
     ):
         return JSONResponse(
@@ -2936,8 +2941,14 @@ async def api_sentinel_update(agent_id: str, sentinel_id: str, body: SentinelBod
     }
     if script_changed:
         # Re-approval resets the error ledger and clears the dampening hash
-        # (a new script's payloads start fresh).
-        fields.update(error_count=0, last_payload_hash="")
+        # (a new script's payloads start fresh) - and re-arms a sentinel
+        # the editor preserved as paused: the corrected script IS the
+        # re-approval (#1359 review, AC 5).
+        fields.update(error_count=0, last_payload_hash="", state="armed")
+    elif sentinel.get("state") == "paused" and body.state == "armed":
+        # Resume after an automatic pause: the error ledger restarts too,
+        # or the next single timeout re-pauses after one error.
+        fields.update(error_count=0)
     record = await _db_update_sentinel(sentinel_id, fields)
     return _sentinel_view(record)
 
@@ -2952,7 +2963,8 @@ async def api_sentinel_delete(agent_id: str, sentinel_id: str):
     return {"ok": True}
 
 
-@app.post("/api/agents/{agent_id}/instructions")
+# (a stray route decorator once sat here, shadowing the real instructions
+# handler - removed in the #1359 review round)
 
 
 class AgentBody(BaseModel):
