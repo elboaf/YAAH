@@ -1132,6 +1132,25 @@ export const useAgent = create<AgentState>((set, get) => ({
       const idNum = Number(key)
       const isChatKey = Number.isFinite(idNum) || key.startsWith('remote:')
       const onScreen = Number.isFinite(idNum) ? s.conversationId === idNum : key === s.activeRemoteKey
+      // #1375 review round 1: a confirmed run start retires this chat's
+      // earlier finish signal - the newest run owns the row, so a
+      // re-fire of a background chat must not keep reporting the OLD
+      // run's error word while the new run is live. Only a real start
+      // (into a running status) clears it; an end never does.
+      const starting = status === 'thinking' || status === 'running-tool'
+      const staleFinish = isChatKey && starting && (
+        s.finishedByConv[key] !== undefined || s.errorByConv[key] != null
+      )
+      if (staleFinish) {
+        const finishedByConv = { ...s.finishedByConv }
+        delete finishedByConv[key]
+        const errorByConv = { ...s.errorByConv, [key]: null }
+        return {
+          statusByConv: { ...s.statusByConv, [key]: status },
+          ...(s.finishedByConv[key] !== undefined ? { finishedByConv } : {}),
+          errorByConv,
+        }
+      }
       if (wasRunning && ended && isChatKey && !onScreen) {
         return {
           statusByConv: { ...s.statusByConv, [key]: status },

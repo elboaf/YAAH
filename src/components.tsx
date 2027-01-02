@@ -116,6 +116,7 @@ import {
 import { isWindowsPlatform } from './update'
 import { IS_LAN_PAGE } from './lanPairGate'
 import { hubIsSubscribed, hubSubscribe, hubUnsubscribe, hubOnEvent, hubOnReconnect, hubOnAck, hubWakeSettled, remoteHubKey } from './runHub'
+import { useHubEpoch } from './runHubEpoch'
 import { createDeltaBuffer } from './deltaBuffer'
 import { normalizeAskOptions } from './askOptions'
 import { buildMessages, type TapeGateAction, convWorkspaceCache, lastAssistantId, resolveSendTarget, resolveSendTargetAsync, tapeQuestionAction, gateActionForEvent, selectMessages, goalIterationCount, firstLine, rowStateWord, type RowStateWord, useAgent, useError, useStatus, type AccessMode, type ChatMessage, type Toast, type PendingApproval, type PendingPlanApproval, type PendingQuestion, type ToolCall, type SubAgentRun, type AgentStatus, type TodoItem } from './store'
@@ -5663,7 +5664,12 @@ async function deriveErroredReason(convId: number): Promise<string> {
       } catch {
         // not JSON - a genuine failure marker
       }
-      const m = /^turn failed:\s*(.*)$/.exec(content)
+      // #1375 review round 1: `[\s\S]*` matches the COMPLETE remaining
+      // text - a model-error `str(e)` can carry newlines (the backend
+      // persists it verbatim), and `$` without the `m` flag only ever
+      // matched the first line, so a multiline marker fell through and
+      // an OLDER marker won. firstLine trims what follows.
+      const m = /^turn failed:\s*([\s\S]*)$/.exec(content)
       if (m) return firstLine(m[1])
     }
   } catch {
@@ -5687,20 +5693,29 @@ async function deriveErroredReason(convId: number): Promise<string> {
  *  render this - they open the chat (settled #1375 boundary). */
 function RowInlineAnswer({ convId, pending }: { convId: number; pending: PendingQuestion }) {
   const setPendingQuestion = useAgent((s) => s.setPendingQuestion)
+  const [draft, setDraft] = useState('')
   const { submitting, err, respond } = useCardSubmit(
     pending.callId,
-    () => setPendingQuestion((q) => (q && q.callId === pending.callId ? null : q)),
-    // No customSend: the row submits through the SAME endpoint the
-    // in-chat card uses (submitAnswer -> /api/conversations/<id>/answer).
-    // The third argument is customSend - passing the retire callback
-    // here would make respond call IT instead of the endpoint (the
-    // positional trap AskUserCard's sendAnswer exists to avoid).
-    undefined,
+    () => {
+      setDraft('')
+      setPendingQuestion((q) => (q && q.callId === pending.callId ? null : q))
+    },
+    // #1375 review round 1 (major): the CUSTOM sender submits to THIS
+    // row's conversation. The default path submits to the globally
+    // selected conversationId (approvalCards' useCardSubmit) - answering
+    // chat 31's parked question while chat 7 is open would target chat
+    // 7, get a 409 from the backend's conv/call mismatch, and retire
+    // chat 31's VALID card. The retire callback stays the fourth slot.
+    (text) => submitAnswer(convId, pending.callId, text),
     // #1056 discipline (mirrored from AskUserCard): a 409 means the
     // asking run is gone - retire the card instead of showing the raw
     // refusal (an unanswerable box is the locked-up-chat UX).
     () => setPendingQuestion((q) => (q && q.callId === pending.callId ? null : q)),
   )
+  // #1375 review round 1: keyed by the question identity (the caller
+  // keys this component by pending.callId), so tape recovery swapping
+  // question A for B remounts with an empty draft - a typed answer to
+  // A can never be submitted against B.
   return (
     <div className="lg-row-answer flex items-center gap-1 px-2 pb-1" onClick={(e) => e.stopPropagation()}>
       <input
@@ -5708,10 +5723,17 @@ function RowInlineAnswer({ convId, pending }: { convId: number; pending: Pending
         placeholder="Answer…"
         aria-label="Answer the agent's question from the sidebar"
         disabled={submitting}
+        value={draft}
+        onChange={(e) => setDraft(e.target.value)}
         onKeyDown={(e) => {
           if (e.key === 'Enter') {
+            // #1375 review round 1: IME safety, mirrored from the
+            // composer - Enter confirming a CJK composition must not
+            // submit; isComposing (or keyCode 229) means the composition
+            // is still live, so the key confirms the text instead.
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return
             e.preventDefault()
-            const text = (e.target as HTMLInputElement).value.trim()
+            const text = draft.trim()
             if (text) respond(text)
           }
         }}
@@ -6179,6 +6201,154 @@ export function ConversationList({
       return next
     })
   }, [finishedByConv])
+
+  // #1375 review round 1 (major): reload persistence of the errored WORD
+  // itself. finishedByConv is in-memory - it starts empty after a reload,
+  // so a chat that failed while the tab was closed rendered no word at
+  // all (the reason cache above only fills for signals that exist). The
+  // durable sources outlive the tab, so once per mount each local chat
+  // is probed: the tape's terminal outcome first (the newest terminal
+  // event, no history read), then the persisted failure-marker row.
+  // statusByConv is empty after a reload, so hasRun derives from the
+  // probe alone - no status write: writing one would make the row claim
+  // a run state the client never observed.
+  useEffect(() => {
+    if (convs.length === 0) return
+    let alive = true
+    void (async () => {
+      for (const c of convs) {
+        if (!alive) return
+        const key = String(c.id)
+        if (useAgent.getState().finishedByConv[key] !== undefined) continue
+        try {
+          const tape = await getAgentTape(c.id, 0)
+          if (!alive) return
+          if (tape.running) continue
+          const outcome = tape.outcome ?? [...(tape.events ?? [])].reverse().find(
+            (ev) => ev.type === 'done' || ev.type === 'error' || ev.type === 'stopped',
+          )
+          if (outcome?.type === 'error') {
+            useAgent.setState((s) => ({
+              statusByConv: { ...s.statusByConv, [key]: 'error' },
+              finishedByConv: { ...s.finishedByConv, [key]: 'error' },
+              errorByConv: { ...s.errorByConv, [key]: outcome.message ?? null },
+            }))
+            continue
+          }
+          if (outcome?.type === 'done') {
+            useAgent.setState((s) => ({
+              statusByConv: { ...s.statusByConv, [key]: 'idle' },
+              finishedByConv: { ...s.finishedByConv, [key]: 'ok' },
+            }))
+            continue
+          }
+        } catch {
+          // tape unreadable - fall through to the failure-marker source
+        }
+        // No terminal outcome on the tape (buffer gone): the persisted
+        // 'turn failed' marker row is the older durable source.
+        try {
+          const rows = await getMessagePage(c.id, TRANSCRIPT_PAGE)
+          if (!alive) return
+          for (let i = rows.length - 1; i >= 0; i--) {
+            const r = rows[i]
+            if (r.role !== 'system') continue
+            if (!/^turn failed:/.test(r.content)) continue
+            const reason = firstLine(r.content.replace(/^turn failed:\s*/, ''))
+            useAgent.setState((s) => ({
+              statusByConv: { ...s.statusByConv, [key]: 'error' },
+              finishedByConv: { ...s.finishedByConv, [key]: 'error' },
+              errorByConv: { ...s.errorByConv, [key]: reason },
+            }))
+            break
+          }
+        } catch {
+          // history unreadable - the chat carries no recovered word
+        }
+      }
+    })()
+    return () => {
+      alive = false
+    }
+    // convs identity only: the probe is once-per-mount; a later refresh
+    // must not re-probe chats the store already carries signals for.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [convs])
+
+  // #1375 review round 1 (major): parked BACKGROUND chats must show their
+  // waiting word after a reload and after a hub reconnect - RunHubMirror
+  // reconciles only the SELECTED conversation, so a chat parked on
+  // ask_user or an approval gate behind it renders no word until opened
+  // (#1375 requires both). The tape's pending_question / pending_gate
+  // registrations are the durable source (the same data the open-chat
+  // reconcile hydrates from). Scheduled agents' pinned chats are covered
+  // by the agent list: they park on their own fires and are the rows the
+  // owner watches from the sidebar.
+  const hubEpoch = useHubEpoch()
+  useEffect(() => {
+    if (convs.length === 0) return
+    let alive = true
+    const probes: Array<Promise<void>> = []
+    const probe = async (id: number) => {
+      const key = String(id)
+      try {
+        const tape = await getAgentTape(id, 0)
+        if (!alive || !tape.running) return
+        const pq = tape.pending_question
+        const st = useAgent.getState()
+        if (pq && typeof pq.call_id === 'string' && pq.call_id) {
+          if (!st.pendingQuestions[key] || st.pendingQuestions[key].callId !== pq.call_id) {
+            const isRound = (pq as { kind?: string }).kind === 'ask_round'
+            useAgent.getState().setPendingQuestion({
+              callId: pq.call_id,
+              question: pq.args?.question ?? '',
+              options: normalizeAskOptions(pq.args?.options),
+              ...(isRound ? { round: normalizeRoundQuestions((pq.args as { questions?: unknown })?.questions) } : {}),
+              convKey: key,
+            })
+          }
+        }
+        const gate = tape.pending_gate
+        if (gate && typeof gate.call_id === 'string' && gate.call_id) {
+          const stg = useAgent.getState()
+          if (gate.kind === 'plan') {
+            if (stg.pendingPlanApprovals[key]?.callId !== gate.call_id) {
+              stg.setPendingPlanApproval({
+                callId: gate.call_id,
+                plan: ((gate.args ?? {}) as { plan?: string }).plan ?? '',
+                convKey: key,
+              })
+            }
+          } else if (stg.pendingApprovals[key]?.callId !== gate.call_id) {
+            stg.setPendingApproval({
+              callId: gate.call_id,
+              tool: gate.tool ?? 'tool',
+              args: (gate.args ?? {}) as Record<string, unknown>,
+              convKey: key,
+            })
+          }
+        }
+      } catch {
+        // unreadable tape - the row keeps its current state
+      }
+    }
+    void listAgents()
+      .then((res) => {
+        if (!alive) return
+        for (const a of res.agents ?? []) {
+          if (typeof a.conversation_id === 'number') probes.push(probe(a.conversation_id))
+        }
+      })
+      .catch(() => {
+        // agent list unreadable - the local-chat probes below still run
+      })
+    for (const c of convs) probes.push(probe(c.id))
+    void Promise.all(probes)
+    return () => {
+      alive = false
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [convs, hubEpoch])
 
   const renderRow = (c: typeof convs[number], isAgent: boolean) => (
     <ConversationRow
@@ -6774,6 +6944,11 @@ export function ConversationRow({
           waiting row gets it; the submit rides the card's own endpoint. */}
       {stateWord?.kind === 'waiting' && stateWord.answerable && onAnswer && (
         <RowInlineAnswer
+          // #1375 review round 1: keyed by the question identity - tape
+          // recovery can swap one pending question for another without
+          // an intervening clear, and the key remounts the box so its
+          // draft never rides into the new question.
+          key={stateWord.callId}
           convId={conv.id}
           pending={{
             callId: stateWord.callId ?? '',

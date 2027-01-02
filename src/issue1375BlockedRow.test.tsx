@@ -21,14 +21,19 @@ vi.mock('./api', async (importOriginal) => {
     submitAnswer: vi.fn(async () => ({ ok: true })),
     getMessagePage: vi.fn(async () => []),
     getAgentTape: vi.fn(async () => ({ running: false, offset: 0, events: [] })),
+    listAgents: vi.fn(async () => ({ agents: [], retry: { retry_count: 0, retry_backoff_minutes: 0 } })),
     listConversations,
     listWorkspaces,
   }
 })
 
-import { getMessagePage, submitAnswer } from './api'
+import { getMessagePage, getAgentTape, listAgents, submitAnswer } from './api'
 
 const baseConv = { id: 7, title: 'Chat seven', updated_at: '2026-01-01T00:00:00Z' }
+// #1375 round 1: the answer-target tests render a row for chat 31 while
+// the selected conversation stays 7 - the two ids must differ for the
+// "not the selected one" assertion to mean anything.
+const conv31 = { id: 31, title: 'Chat 31', updated_at: '2026-01-01T00:00:00Z' }
 
 
 /** Type into a React-controlled input: a bare fireEvent.change cannot
@@ -67,6 +72,20 @@ beforeEach(() => {
 })
 
 afterEach(() => cleanup())
+
+// The store is a module singleton: reset the lanes the #1375 tests
+// write so one test's signals never leak into the next.
+afterEach(() => {
+  useAgent.setState({
+    statusByConv: {},
+    finishedByConv: {},
+    errorByConv: {},
+    pendingQuestions: {},
+    pendingApprovals: {},
+    pendingPlanApprovals: {},
+    conversationId: null,
+  })
+})
 
 // --- pure derivation (store.ts) ----------------------------------------------
 
@@ -141,12 +160,33 @@ describe('rowStateWord (#1375)', () => {
   })
 
   it('a re-fire flips the word back: running beats a stale errored signal', () => {
-    // finishedError stays set only while the signal is unacknowledged; the
-    // sidebar clears it on open, and a newer run sets status running. The
-    // derivation precedence puts waiting above errored above running, and
-    // the caller clears finishedError when the run restarts - pinned here
-    // by the finishedError=false + running=true shape.
-    const w = rowStateWord({ ...base, running: true, finishedError: false })
+    // Round 1: the REAL transition, not a forced finishedError=false. A
+    // background chat fails (the finish signal lands), then re-fires
+    // without being opened: setStatus's confirmed run start retires the
+    // stale signal in the store, and the derivation reads running.
+    useAgent.setState({ conversationId: 7 })
+    act(() => {
+      const st = useAgent.getState()
+      st.setStatus('31', 'thinking')
+      st.setStatus('31', 'error')
+    })
+    expect(useAgent.getState().finishedByConv['31']).toBe('error')
+    act(() => {
+      useAgent.getState().setStatus('31', 'thinking')
+    })
+    const s = useAgent.getState()
+    expect(s.finishedByConv['31']).toBeUndefined()
+    expect(s.errorByConv['31']).toBeNull()
+    const w = rowStateWord({
+      question: null,
+      approvalTool: null,
+      planPending: false,
+      activityLabel: null,
+      running: s.statusByConv['31'] === 'thinking',
+      finishedError: s.finishedByConv['31'] === 'error',
+      errorText: s.errorByConv['31'],
+      hasRun: true,
+    })
     expect(w.kind).toBe('running')
   })
 })
@@ -204,8 +244,32 @@ describe('ConversationRow state word (#1375)', () => {
 
 describe('RowInlineAnswer submit (#1375)', () => {
   beforeEach(() => {
+    vi.mocked(submitAnswer).mockClear()
     useAgent.setState({ pendingQuestions: {}, conversationId: 7 })
   })
+
+  // The component's own send path: submitAnswer(this row's convId, the
+  // question's callId, the typed text) - the same endpoint the in-chat
+  // card uses, but NEVER the globally selected conversation. The row
+  // renders as chat 31 by default; pass conv to override.
+  const renderAnswerableRow = (callId: string, question = 'Ship rc.7?', conv = conv31) =>
+    render(
+      <ConversationRow
+        conv={conv}
+        active={false}
+        running={false}
+        blocked={false}
+        finished={null}
+        menuOpen={false}
+        setMenuOpen={() => {}}
+        onOpen={() => {}}
+        onExport={() => {}}
+        onSys={() => {}}
+        onDelete={() => {}}
+        stateWord={{ kind: 'waiting', reason: question, callId, answerable: true }}
+        onAnswer={() => {}}
+      />,
+    )
 
   it('Enter submits through the existing answer endpoint and clears the card', async () => {
     useAgent.setState({
@@ -213,18 +277,13 @@ describe('RowInlineAnswer submit (#1375)', () => {
         '7': { callId: 'q1', question: 'Ship rc.7?', options: [], convKey: '7' },
       },
     })
-    renderRow({
-      blocked: true,
-      stateWord: { kind: 'waiting', reason: 'Ship rc.7?', callId: 'q1', answerable: true },
-      onAnswer: (text) => {
-        const q = useAgent.getState().pendingQuestions['7']
-        if (q) void submitAnswer(7, q.callId, text)
-      },
-    })
+    renderAnswerableRow('q1')
     const input = screen.getByLabelText("Answer the agent's question from the sidebar") as HTMLInputElement
     typeInto(input, 'yes')
     fireEvent.keyDown(input, { key: 'Enter' })
-    await waitFor(() => expect(submitAnswer).toHaveBeenCalledWith(7, 'q1', 'yes'))
+    await waitFor(() => expect(submitAnswer).toHaveBeenCalledWith(31, 'q1', 'yes'))
+    // The submitted card retires (the component's own onSubmitted).
+    await waitFor(() => expect(useAgent.getState().pendingQuestions['7']).toBeUndefined())
   })
 
   it('a 409 retires the card (the asking run is gone)', async () => {
@@ -234,21 +293,60 @@ describe('RowInlineAnswer submit (#1375)', () => {
         '7': { callId: 'q1', question: 'Ship rc.7?', options: [], convKey: '7' },
       },
     })
-    renderRow({
-      blocked: true,
-      stateWord: { kind: 'waiting', reason: 'Ship rc.7?', callId: 'q1', answerable: true },
-      onAnswer: (text) => {
-        const q = useAgent.getState().pendingQuestions['7']
-        // The row's wiring: submit through the existing endpoint; the
-        // component's own onGone retires the card on a 409 (the same
-        // discipline AskUserCard carries).
-        if (q) void submitAnswer(7, q.callId, text)
-      },
-    })
+    renderAnswerableRow('q1')
     const input = screen.getByLabelText("Answer the agent's question from the sidebar") as HTMLInputElement
     typeInto(input, 'yes')
     fireEvent.keyDown(input, { key: 'Enter' })
     await waitFor(() => expect(useAgent.getState().pendingQuestions['7']).toBeUndefined())
+  })
+
+  it('answers the ROW\u2019s conversation, not the selected one (round 1, major)', async () => {
+    // Chat 31 is parked; chat 7 is the one on screen. The answer must
+    // target 31 - the global conversationId must never receive it.
+    useAgent.setState({ conversationId: 7 })
+    renderAnswerableRow('q31')
+    const input = screen.getByLabelText("Answer the agent's question from the sidebar") as HTMLInputElement
+    typeInto(input, 'yes')
+    fireEvent.keyDown(input, { key: 'Enter' })
+    await waitFor(() => expect(submitAnswer).toHaveBeenCalledWith(31, 'q31', 'yes'))
+    expect(submitAnswer).not.toHaveBeenCalledWith(7, 'q31', 'yes')
+  })
+
+  it('answers even with no conversation selected (conversationId null)', async () => {
+    useAgent.setState({ conversationId: null })
+    renderAnswerableRow('q31')
+    const input = screen.getByLabelText("Answer the agent's question from the sidebar") as HTMLInputElement
+    typeInto(input, 'yes')
+    fireEvent.keyDown(input, { key: 'Enter' })
+    await waitFor(() => expect(submitAnswer).toHaveBeenCalledWith(31, 'q31', 'yes'))
+  })
+
+  it('Enter while an IME composition is live does not submit (round 1)', () => {
+    renderAnswerableRow('q1')
+    const input = screen.getByLabelText("Answer the agent's question from the sidebar") as HTMLInputElement
+    typeInto(input, 'yes')
+    // keyCode 229 / isComposing: the composition is still live - the
+    // Enter confirms the composed text, it must not submit.
+    fireEvent.keyDown(input, { key: 'Enter', keyCode: 229 })
+    expect(submitAnswer).not.toHaveBeenCalled()
+  })
+
+  it('a question identity swap drops the old draft (round 1)', async () => {
+    // The row keys the box by the question's callId: recovery swapping
+    // q1 for q2 remounts it, and the draft typed for q1 never rides
+    // into q2's submission.
+    renderAnswerableRow('q1')
+    const input = screen.getByLabelText("Answer the agent's question from the sidebar") as HTMLInputElement
+    typeInto(input, 'draft-for-q1')
+    expect(input.value).toBe('draft-for-q1')
+    cleanup()
+    renderAnswerableRow('q2')
+    const next = screen.getByLabelText("Answer the agent's question from the sidebar") as HTMLInputElement
+    expect(next.value).toBe('')
+    typeInto(next, 'yes')
+    fireEvent.keyDown(next, { key: 'Enter' })
+    await waitFor(() => expect(submitAnswer).toHaveBeenCalledWith(31, 'q2', 'yes'))
+    expect(submitAnswer).not.toHaveBeenCalledWith(31, 'q2', 'draft-for-q1')
   })
 })
 
@@ -285,6 +383,9 @@ async function mountList() {
 describe('ConversationList state-word wiring (#1375)', () => {
   beforeEach(() => {
     localStorage.clear()
+    vi.mocked(getMessagePage).mockResolvedValue([])
+    vi.mocked(getAgentTape).mockResolvedValue({ running: false, offset: 0, events: [] })
+    vi.mocked(listAgents).mockResolvedValue({ agents: [], retry: { retry_count: 0, retry_backoff_minutes: 0 } })
     useAgent.setState({
       statusByConv: {},
       pendingQuestions: {},
@@ -328,20 +429,79 @@ describe('ConversationList state-word wiring (#1375)', () => {
       { id: 3, role: 'system', content: 'turn failed: model server unreachable', images: [] },
     ] as never)
     await mountList()
-    act(() => {
-      useAgent.setState({
-        statusByConv: { '31': 'error' },
-        finishedByConv: { '31': 'error' },
-      })
-    })
-    // The word lands immediately; the reason rides the reload-persistence
-    // effect's async fill - wait for the text, not the frame.
+    // Round 1 (major): the reload probe recovers the errored WORD itself
+    // from the durable sources - no manually inserted finish signal. The
+    // tape carries no terminal outcome (the mock's empty tape), so the
+    // persisted failure-marker row is the recovery source.
     await waitFor(() => {
       const line = screen.getByTestId('row-state-errored')
       expect(line.textContent).toContain('errored:')
       expect(line.textContent).toContain('model server unreachable')
     })
     expect(vi.mocked(getMessagePage)).toHaveBeenCalledWith(31, expect.any(Number))
+  })
+
+  it('a multiline failure marker still recovers its first line (round 1)', async () => {
+    vi.mocked(getMessagePage).mockResolvedValue([
+      { id: 3, role: 'system', content: 'turn failed: model server unreachable\nmore detail\nstack...', images: [] },
+    ] as never)
+    await mountList()
+    await waitFor(() => {
+      const line = screen.getByTestId('row-state-errored')
+      expect(line.textContent).toContain('errored:')
+      expect(line.textContent).toContain('model server unreachable')
+      expect(line.textContent).not.toContain('more detail')
+    })
+  })
+
+  it('a reload recovers the errored word from the tape\u2019s terminal outcome', async () => {
+    vi.mocked(getAgentTape).mockResolvedValue({
+      running: false,
+      offset: 0,
+      events: [],
+      outcome: { type: 'error', message: 'model server unreachable' },
+    } as never)
+    await mountList()
+    // No manually inserted signal: the tape's terminal outcome is the
+    // durable source the startup probe reads.
+    await waitFor(() => {
+      const line = screen.getByTestId('row-state-errored')
+      expect(line.textContent).toContain('errored:')
+      expect(line.textContent).toContain('model server unreachable')
+    })
+  })
+
+  it('a parked background ask_user is restored at startup (round 1, major)', async () => {
+    // Chat 31 is parked on ask_user; the client reloads with NOTHING
+    // selected and chat 7 open elsewhere. The startup probe reads the
+    // tape registration and repopulates the pending-question map, so
+    // the row shows its waiting word without the chat being opened.
+    vi.mocked(getAgentTape).mockResolvedValue({
+      running: true,
+      offset: 0,
+      events: [],
+      pending_question: {
+        call_id: 'q31',
+        args: { question: 'Which transcription provider?', options: [] },
+      },
+    } as never)
+    await mountList()
+    const line = await screen.findByTestId('row-state-waiting')
+    expect(line.textContent).toContain('waiting:')
+    expect(line.textContent).toContain('Which transcription provider?')
+  })
+
+  it('a parked background approval gate is restored at startup (round 1, major)', async () => {
+    vi.mocked(getAgentTape).mockResolvedValue({
+      running: true,
+      offset: 0,
+      events: [],
+      pending_gate: { call_id: 'g31', kind: 'approval', tool: 'git push' },
+    } as never)
+    await mountList()
+    const line = await screen.findByTestId('row-state-waiting')
+    expect(line.textContent).toContain('waiting:')
+    expect(line.textContent).toContain('git push')
   })
 
   it('a cleared error signal retires the derived reason (a re-run flips the word)', async () => {
