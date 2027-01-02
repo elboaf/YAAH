@@ -121,9 +121,10 @@ import {
 import { isWindowsPlatform } from './update'
 import { IS_LAN_PAGE } from './lanPairGate'
 import { hubIsSubscribed, hubSubscribe, hubUnsubscribe, hubOnEvent, hubOnReconnect, hubOnAck, hubWakeSettled, remoteHubKey } from './runHub'
+import { useHubEpoch } from './runHubEpoch'
 import { createDeltaBuffer } from './deltaBuffer'
 import { normalizeAskOptions } from './askOptions'
-import { buildMessages, type TapeGateAction, convWorkspaceCache, lastAssistantId, resolveSendTarget, resolveSendTargetAsync, tapeQuestionAction, gateActionForEvent, selectMessages, goalIterationCount, useAgent, useError, useStatus, type AccessMode, type ChatMessage, type Toast, type PendingApproval, type PendingPlanApproval, type PendingQuestion, type ToolCall, type SubAgentRun, type AgentStatus, type TodoItem } from './store'
+import { buildMessages, type TapeGateAction, convWorkspaceCache, lastAssistantId, resolveSendTarget, resolveSendTargetAsync, tapeQuestionAction, gateActionForEvent, selectMessages, goalIterationCount, firstLine, rowStateWord, type RowStateWord, useAgent, useError, useStatus, type AccessMode, type ChatMessage, type Toast, type PendingApproval, type PendingPlanApproval, type PendingQuestion, type ToolCall, type SubAgentRun, type AgentStatus, type TodoItem } from './store'
 import { normalizeRoundQuestions, resolveRecommended, type RoundQuestion } from './store'
 import { useUpdateCheck } from './update'
 import { remoteConversationKey, useRemoteConversations } from './remoteConversationStore'
@@ -2064,6 +2065,10 @@ type FileChangeSummary = {
   commit?: string | null
   /** Commits made during the run beyond the latest one. */
   extra_commits?: number
+  /** #1362: other conversations that wrote a file this run changed while
+   *  their run was still in flight (the journal's live-writer signal).
+   *  `title` is the chat's title when its row still exists, else null. */
+  collisions?: { conversation_id: number; title?: string | null }[]
 }
 
 /** Collapsible per-turn file-change summary (files added/removed + counts). */
@@ -2084,6 +2089,20 @@ function FileChangesSummary({ summary }: { summary: FileChangeSummary }) {
         <span className="whitespace-nowrap">{count} {count === 1 ? 'file changed' : 'files changed'}</span>
         <span className="whitespace-nowrap text-emerald-400">+{summary.added}</span>
         <span className="whitespace-nowrap text-red-400">-{summary.deleted}</span>
+        {/* #1362: live-writer collision marker - another conversation
+            wrote a file this run changed while its run was still in
+            flight. Read-only information in v1; the witness line (in
+            the writer's tool result) names the dead-writer case. */}
+        {summary.collisions && summary.collisions.length > 0 && (
+          <span
+            className="whitespace-nowrap text-amber-400"
+            title={`another chat's run wrote a file this run changed while still running. Tool writes only - shell-made changes are not journaled.`}
+          >
+            · live writer{summary.collisions.length === 1 ? '' : 's'}: {summary.collisions
+              .map((col) => col.title || `chat ${col.conversation_id}`)
+              .join(', ')} touched these files
+          </span>
+        )}
         {/* Commit provenance (issue #147): latest sha when the run committed,
             explicit "not committed" otherwise; absent on legacy rows. */}
         {summary.commit !== undefined && (
@@ -5641,6 +5660,111 @@ export function DeviceGroups({
   )
 }
 // Exported for the collapsed-live-chats tests (issue #310) — same pattern as
+// #1375: the reload-persistence derivation. A chat whose sidebar signals
+// say 'errored' must still show its word AFTER a reload - the in-memory
+// error lane dies with the tab, so the reason is re-derived from the two
+// durable sources that outlive it: the persisted failure marker (the
+// backend writes a role='system' 'turn failed: ...' row when a turn dies)
+// and the tape's terminal outcome (the backend keeps the latest terminal
+// event per buffer, and the buffer survives until the conversation is
+// purged or the process restarts). Both are trimmed existing text; a
+// failed read never crashes the derivation - it just leaves the word
+// without a reason.
+async function deriveErroredReason(convId: number): Promise<string> {
+  try {
+    const rows = await getMessagePage(convId, TRANSCRIPT_PAGE)
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const r = rows[i]
+      if (r.role !== 'system') continue
+      let content = r.content
+      try {
+        const parsed: unknown = JSON.parse(content)
+        // Structural system rows (file changes, notes) are not failure
+        // markers - skip them. A genuine marker is PLAIN text: a parse
+        // that SUCCEEDS is a structural row; a parse failure is the
+        // marker case (and a JSON scalar like 42 is not an object).
+        if (parsed && typeof parsed === 'object') continue
+      } catch {
+        // not JSON - a genuine failure marker
+      }
+      // #1375 review round 1: `[\s\S]*` matches the COMPLETE remaining
+      // text - a model-error `str(e)` can carry newlines (the backend
+      // persists it verbatim), and `$` without the `m` flag only ever
+      // matched the first line, so a multiline marker fell through and
+      // an OLDER marker won. firstLine trims what follows.
+      const m = /^turn failed:\s*([\s\S]*)$/.exec(content)
+      if (m) return firstLine(m[1])
+    }
+  } catch {
+    // history unreadable - fall through to the tape source
+  }
+  try {
+    const tape = await getAgentTape(convId, 0)
+    const outcome = tape.outcome as { type?: string; message?: string } | null | undefined
+    if (outcome?.type === 'error') return firstLine(outcome.message ?? 'Unknown agent error')
+  } catch {
+    // tape unreadable - the word stays without a reason
+  }
+  return ''
+}
+
+/** #1375: the sidebar's inline answer box. A plain ask_user parked in a
+ *  chat the owner is NOT watching can be answered right from the row:
+ *  Enter submits through the SAME endpoint the in-chat card's submit uses
+ *  (submitAnswer -> /api/conversations/<id>/answer), so the answer lands
+ *  as a normal user message. ask_round cards and approval gates never
+ *  render this - they open the chat (settled #1375 boundary). */
+function RowInlineAnswer({ convId, pending }: { convId: number; pending: PendingQuestion }) {
+  const setPendingQuestion = useAgent((s) => s.setPendingQuestion)
+  const [draft, setDraft] = useState('')
+  const { submitting, err, respond } = useCardSubmit(
+    pending.callId,
+    () => {
+      setDraft('')
+      setPendingQuestion((q) => (q && q.callId === pending.callId ? null : q))
+    },
+    // #1375 review round 1 (major): the CUSTOM sender submits to THIS
+    // row's conversation. The default path submits to the globally
+    // selected conversationId (approvalCards' useCardSubmit) - answering
+    // chat 31's parked question while chat 7 is open would target chat
+    // 7, get a 409 from the backend's conv/call mismatch, and retire
+    // chat 31's VALID card. The retire callback stays the fourth slot.
+    (text) => submitAnswer(convId, pending.callId, text),
+    // #1056 discipline (mirrored from AskUserCard): a 409 means the
+    // asking run is gone - retire the card instead of showing the raw
+    // refusal (an unanswerable box is the locked-up-chat UX).
+    () => setPendingQuestion((q) => (q && q.callId === pending.callId ? null : q)),
+  )
+  // #1375 review round 1: keyed by the question identity (the caller
+  // keys this component by pending.callId), so tape recovery swapping
+  // question A for B remounts with an empty draft - a typed answer to
+  // A can never be submitted against B.
+  return (
+    <div className="lg-row-answer flex items-center gap-1 px-2 pb-1" onClick={(e) => e.stopPropagation()}>
+      <input
+        className="min-w-0 flex-1 rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 text-[11px] text-zinc-200 placeholder-zinc-600 focus:outline-none focus-visible:ring-1 focus-visible:ring-orange-400"
+        placeholder="Answer…"
+        aria-label="Answer the agent's question from the sidebar"
+        disabled={submitting}
+        value={draft}
+        onChange={(e) => setDraft(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') {
+            // #1375 review round 1: IME safety, mirrored from the
+            // composer - Enter confirming a CJK composition must not
+            // submit; isComposing (or keyCode 229) means the composition
+            // is still live, so the key confirms the text instead.
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return
+            e.preventDefault()
+            const text = draft.trim()
+            if (text) respond(text)
+          }
+        }}
+      />
+      {err && <span className="shrink-0 text-[10px] text-red-400" title={err}>!</span>}
+    </div>
+  )
+}
 // ConversationRow: the sidebar's list is a testable seam.
 export function ConversationList({
   addingDevice,
@@ -5765,6 +5889,12 @@ export function ConversationList({
   const pendingApprovals = useAgent((s) => s.pendingApprovals)
   const pendingPlanApprovals = useAgent((s) => s.pendingPlanApprovals)
   const finishedByConv = useAgent((s) => s.finishedByConv)
+  const errorByConv = useAgent((s) => s.errorByConv)
+  // #1375: the reload-persistence reason cache. Keyed by conv id; the
+  // value is the derived first error line ('' = derived, none found).
+  // Entries are dropped when the chat's error signal clears, so a later
+  // successful run never keeps a stale reason.
+  const [erroredReasonByConv, setErroredReasonByConv] = useState<Record<string, string>>({})
   const [convs, setConvs] = useState<Array<{ id: number; title: string; workspace: string | null; updated_at: string; chat_type?: 'chat' | 'agent' }>>([])
   const [workspaces, setWorkspaces] = useState<WorkspaceRow[]>([])
   // Expanded groups show their chats (capped, with show-more stepping);
@@ -6029,6 +6159,269 @@ export function ConversationList({
   const isFinished = (key: string) => Boolean(finishedByConv[key])
   const isLive = (key: string, id: number) => isRunning(key, id) || isBlocked(key) || isFinished(key)
 
+  // #1375: derive each row's state word from the lanes above. Pure read of
+  // state the client already holds - the derivation never fetches and never
+  // writes (the reload-persistence reason comes from the cached map, filled
+  // by the effect below).
+  const stateWordFor = (c: { id: number }): RowStateWord | null => {
+    const key = String(c.id)
+    const q = pendingQuestions[key]
+    const approval = pendingApprovals[key]
+    const word = rowStateWord({
+      question: q ? { question: q.question, callId: q.callId } : null,
+      approvalTool: approval ? approval.tool : null,
+      planPending: Boolean(pendingPlanApprovals[key]),
+      activityLabel: null,
+      running: isRunning(key, c.id),
+      finishedError: finishedByConv[key] === 'error',
+      errorText: errorByConv[key] ?? erroredReasonByConv[key] ?? null,
+      // A chat with a live signal or a run status has run; a fresh chat
+      // (no signals, no status) never had a run - it carries no word.
+      hasRun:
+        finishedByConv[key] !== undefined ||
+        statusByConv[key] !== undefined ||
+        q != null ||
+        approval != null ||
+        pendingPlanApprovals[key] != null,
+    })
+    return word.kind === 'done' || word.kind === 'never' ? null : word
+  }
+
+  // #1375 reload persistence: when a chat's error signal appears and the
+  // in-memory error lane has no text for it (a reload killed the lane),
+  // derive the reason from the durable sources once and cache it.
+  useEffect(() => {
+    const missing = Object.keys(finishedByConv).filter(
+      (key) =>
+        finishedByConv[key] === 'error' &&
+        errorByConv[key] == null &&
+        erroredReasonByConv[key] === undefined &&
+        /^\d+$/.test(key),
+    )
+    if (missing.length === 0) return
+    let alive = true
+    void (async () => {
+      for (const key of missing) {
+        const reason = await deriveErroredReason(Number(key))
+        if (!alive) return
+        setErroredReasonByConv((m) => ({ ...m, [key]: reason }))
+      }
+    })()
+    return () => {
+      alive = false
+    }
+  }, [finishedByConv, errorByConv, erroredReasonByConv])
+
+  // #1375: a cleared error signal retires its cached reason - the word
+  // follows the newest event, so a successful re-run must not keep the
+  // old failure's reason around.
+  useEffect(() => {
+    setErroredReasonByConv((m) => {
+      const stale = Object.keys(m).filter((key) => finishedByConv[key] !== 'error')
+      if (stale.length === 0) return m
+      const next = { ...m }
+      for (const key of stale) delete next[key]
+      return next
+    })
+  }, [finishedByConv])
+
+  // #1375 review round 1 (major): reload persistence of the errored WORD
+  // itself. finishedByConv is in-memory - it starts empty after a reload,
+  // so a chat that failed while the tab was closed rendered no word at
+  // all (the reason cache above only fills for signals that exist). The
+  // durable sources outlive the tab, so once per mount each local chat
+  // is probed: the tape's terminal outcome first (the newest terminal
+  // event, no history read), then the persisted failure-marker row.
+  // statusByConv is empty after a reload, so hasRun derives from the
+  // probe alone - no status write: writing one would make the row claim
+  // a run state the client never observed.
+  useEffect(() => {
+    if (convs.length === 0) return
+    let alive = true
+    void (async () => {
+      for (const c of convs) {
+        if (!alive) return
+        const key = String(c.id)
+        if (useAgent.getState().finishedByConv[key] !== undefined) continue
+        try {
+          const tape = await getAgentTape(c.id, 0)
+          if (!alive) return
+          if (tape.running) continue
+          const outcome = tape.outcome ?? [...(tape.events ?? [])].reverse().find(
+            (ev) => ev.type === 'done' || ev.type === 'error' || ev.type === 'stopped',
+          )
+          if (outcome?.type === 'error') {
+            useAgent.setState((s) => ({
+              statusByConv: { ...s.statusByConv, [key]: 'error' },
+              finishedByConv: { ...s.finishedByConv, [key]: 'error' },
+              errorByConv: { ...s.errorByConv, [key]: outcome.message ?? null },
+            }))
+            continue
+          }
+          if (outcome?.type === 'done') {
+            useAgent.setState((s) => ({
+              statusByConv: { ...s.statusByConv, [key]: 'idle' },
+              finishedByConv: { ...s.finishedByConv, [key]: 'ok' },
+            }))
+            continue
+          }
+          // #1375 review round 2 (CodeRabbit): a tape that carries a
+          // terminal outcome IS the latest run's truth - a 'stopped'
+          // outcome (or any non-error terminal one) must NOT fall
+          // through to the history failure-marker scan below, or an
+          // older 'turn failed:' row from an earlier run would
+          // resurrect an error the newest run already moved past. The
+          // scan only runs when the tape carries NO terminal outcome -
+          // a buffer-less chat whose history is the only durable source.
+          if (outcome) continue
+        } catch {
+          // tape unreadable - fall through to the failure-marker source
+        }
+        // No terminal outcome on the tape (buffer gone): the persisted
+        // 'turn failed' marker row is the older durable source.
+        try {
+          const rows = await getMessagePage(c.id, TRANSCRIPT_PAGE)
+          if (!alive) return
+          // #1375 review round 3 (CodeRabbit): the history fallback
+          // must use the LATEST run's outcome. Scan from the end for
+          // the newest 'turn failed' marker, then check: is there any
+          // ASSISTANT row AFTER it? A failed run never writes an
+          // assistant row after its marker (the marker is the last
+          // thing the error handler writes). A successful run writes
+          // assistant rows and no marker. So an assistant row after
+          // the newest marker proves a newer run succeeded - the old
+          // failure must not resurrect.
+          let markerIdx = -1
+          for (let i = rows.length - 1; i >= 0; i--) {
+            const r = rows[i]
+            if (r.role !== 'system') continue
+            if (!/^turn failed:/.test(r.content)) continue
+            markerIdx = i
+            break
+          }
+          if (markerIdx >= 0) {
+            // Any assistant row after the marker = newer run succeeded.
+            const newerRun = rows.slice(markerIdx + 1).some(
+              (r) => r.role === 'assistant',
+            )
+            if (!newerRun) {
+              const r = rows[markerIdx]
+              const reason = firstLine(r.content.replace(/^turn failed:\s*/, ''))
+              useAgent.setState((s) => ({
+                statusByConv: { ...s.statusByConv, [key]: 'error' },
+                finishedByConv: { ...s.finishedByConv, [key]: 'error' },
+                errorByConv: { ...s.errorByConv, [key]: reason },
+              }))
+            }
+          }
+        } catch {
+          // history unreadable - the chat carries no recovered word
+        }
+      }
+    })()
+    return () => {
+      alive = false
+    }
+    // convs identity only: the probe is once-per-mount; a later refresh
+    // must not re-probe chats the store already carries signals for.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [convs])
+
+  // #1375 review round 1 (major): parked BACKGROUND chats must show their
+  // waiting word after a reload and after a hub reconnect - RunHubMirror
+  // reconciles only the SELECTED conversation, so a chat parked on
+  // ask_user or an approval gate behind it renders no word until opened
+  // (#1375 requires both). The tape's pending_question / pending_gate
+  // registrations are the durable source (the same data the open-chat
+  // reconcile hydrates from). Scheduled agents' pinned chats are covered
+  // by the agent list: they park on their own fires and are the rows the
+  // owner watches from the sidebar.
+  const hubEpoch = useHubEpoch()
+  useEffect(() => {
+    if (convs.length === 0) return
+    let alive = true
+    const probes: Array<Promise<void>> = []
+    const probe = async (id: number) => {
+      const key = String(id)
+      try {
+        const tape = await getAgentTape(id, 0)
+        if (!alive) return
+        // #1375 review round 2 (CodeRabbit): the probe also RETIRES.
+        // A tape with no pending registration (question answered, gate
+        // cleared, or run ended) must clear a card this client still
+        // holds for that chat - otherwise the row stays `waiting`
+        // forever after the reconnect that answered it. An UNREADABLE
+        // tape keeps the card (the row's current state is the best
+        // known truth).
+        // Retire only on a tape that CARRIES the lane fields - a tape
+        // shaped without them (a client stub, a legacy snapshot) proves
+        // nothing about the registrations, so the held cards stay.
+        if ('pending_question' in tape || 'pending_gate' in tape) {
+          const stRetire = useAgent.getState()
+          if (!tape.pending_question && stRetire.pendingQuestions[key]) {
+            stRetire.setPendingQuestion((q) => (q && q.convKey === key ? null : q))
+          }
+          if (!tape.pending_gate && (stRetire.pendingApprovals[key] || stRetire.pendingPlanApprovals[key])) {
+            stRetire.syncTapeGate({ op: 'clear', convKey: key })
+          }
+        }
+        if (!tape.running) return
+        const pq = tape.pending_question
+        const st = useAgent.getState()
+        if (pq && typeof pq.call_id === 'string' && pq.call_id) {
+          if (!st.pendingQuestions[key] || st.pendingQuestions[key].callId !== pq.call_id) {
+            const isRound = (pq as { kind?: string }).kind === 'ask_round'
+            useAgent.getState().setPendingQuestion({
+              callId: pq.call_id,
+              question: pq.args?.question ?? '',
+              options: normalizeAskOptions(pq.args?.options),
+              ...(isRound ? { round: normalizeRoundQuestions((pq.args as { questions?: unknown })?.questions) } : {}),
+              convKey: key,
+            })
+          }
+        }
+        const gate = tape.pending_gate
+        if (gate && typeof gate.call_id === 'string' && gate.call_id) {
+          const stg = useAgent.getState()
+          if (gate.kind === 'plan') {
+            if (stg.pendingPlanApprovals[key]?.callId !== gate.call_id) {
+              stg.setPendingPlanApproval({
+                callId: gate.call_id,
+                plan: ((gate.args ?? {}) as { plan?: string }).plan ?? '',
+                convKey: key,
+              })
+            }
+          } else if (stg.pendingApprovals[key]?.callId !== gate.call_id) {
+            stg.setPendingApproval({
+              callId: gate.call_id,
+              tool: gate.tool ?? 'tool',
+              args: (gate.args ?? {}) as Record<string, unknown>,
+              convKey: key,
+            })
+          }
+        }
+      } catch {
+        // unreadable tape - the row keeps its current state
+      }
+    }
+    void listAgents()
+      .then((res) => {
+        if (!alive) return
+        for (const a of res.agents ?? []) {
+          if (typeof a.conversation_id === 'number') probes.push(probe(a.conversation_id))
+        }
+      })
+      .catch(() => {
+        // agent list unreadable - the local-chat probes below still run
+      })
+    for (const c of convs) probes.push(probe(c.id))
+    void Promise.all(probes)
+    return () => {
+      alive = false
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [convs, hubEpoch])
+
   const renderRow = (c: typeof convs[number], isAgent: boolean) => (
     <ConversationRow
       key={c.id}
@@ -6037,6 +6430,15 @@ export function ConversationList({
       running={isRunning(String(c.id), c.id)}
       blocked={isBlocked(String(c.id))}
       finished={finishedByConv[String(c.id)] ?? null}
+      stateWord={stateWordFor(c)}
+      onAnswer={
+        isAgent
+          ? undefined
+          : (text) => {
+              const q = pendingQuestions[String(c.id)]
+              if (q) submitAnswer(c.id, q.callId, text).catch(() => {})
+            }
+      }
       isAgent={isAgent}
       menuOpen={menuOpenId === c.id}
       setMenuOpen={(open) => setMenuOpenId(open ? c.id : null)}
@@ -6412,6 +6814,8 @@ export function ConversationRow({
   running,
   blocked,
   finished,
+  stateWord,
+  onAnswer,
   isAgent,
   onAgentSettings,
   onToggleEnable,
@@ -6438,6 +6842,13 @@ export function ConversationRow({
   /** Finished-but-unacknowledged signal: 'ok' (green bar) | 'error' (red
    *  pill). Only set for background chats; cleared when the chat opens. */
   finished: 'ok' | 'error' | null
+  /** #1375: the one derived state word under the title (waiting / running
+   *  / errored; done and never-run chats carry none). Undefined when the
+   *  caller does not derive it (test seams). */
+  stateWord?: RowStateWord | null
+  /** #1375: submit an inline ask_user answer from the row (the sidebar
+   *  passes it only for answerable waiting rows). */
+  onAnswer?: (text: string) => void
   /** A scheduled agent's pinned chat (issue #41) — silhouette badge. */
   isAgent?: boolean
   /** Open the agent settings dialogue (agent chats only). */
@@ -6488,13 +6899,17 @@ export function ConversationRow({
   return (
     <div className="lg-row group relative flex items-center">
       <button
-        className={`flex min-w-0 flex-1 items-center rounded px-2 py-1.5 text-left text-xs group-focus-within:bg-zinc-800/60 ${
+        className={`flex min-w-0 flex-1 flex-col rounded px-2 py-1.5 text-left text-xs group-focus-within:bg-zinc-800/60 ${
           active ? 'bg-zinc-800 text-zinc-100' : 'text-zinc-300 hover:bg-zinc-800/60'
         }`}
         onClick={onOpen}
         title={liveTitle ?? conv.title}
         aria-label={liveTitle ?? conv.title}
       >
+        {/* #1375 line 1: the status slot, markers, title and time, exactly
+            as before (the flex container became a column so the reason can
+            sit under the name without moving the status slot). */}
+        <div className="flex w-full min-w-0 items-center">
         {/* Issue #25: one status slot left of the title, same footprint for
             every state so the row never shifts. Precedence: needs-you (orange,
             pulsing) > finished (green bar / red pill) > working dots. */}
@@ -6564,7 +6979,57 @@ export function ConversationRow({
         >
           {relTime(conv.updated_at)}
         </span>
+        </div>
+        {/* #1375 line 2: the derived state word + its reason. Waiting and
+            errored rows carry the trimmed existing text; running rows show
+            the last activity label dimmed; done and never-run rows are
+            quiet - no word, no noise. */}
+        {stateWord && stateWord.kind !== 'done' && stateWord.kind !== 'never' && (
+          <div
+            className="mt-0.5 flex w-full min-w-0 items-center gap-1"
+            data-testid={`row-state-${stateWord.kind}`}
+          >
+            <span
+              className={`shrink-0 font-mono text-[9px] uppercase tracking-wide ${
+                stateWord.kind === 'waiting'
+                  ? 'text-orange-300'
+                  : stateWord.kind === 'errored'
+                    ? 'text-red-300'
+                    : 'text-zinc-500'
+              }`}
+            >
+              {stateWord.kind}:
+            </span>
+            {stateWord.reason && (
+              <span
+                className={`min-w-0 flex-1 truncate text-[10px] ${stateWord.kind === 'running' ? 'text-zinc-500' : 'text-zinc-400'}`}
+                title={stateWord.reason}
+              >
+                {stateWord.reason}
+              </span>
+            )}
+          </div>
+        )}
       </button>
+      {/* #1375: the inline answer box sits UNDER the row button (an input
+          inside a button is invalid HTML). Only an answerable ask_user
+          waiting row gets it; the submit rides the card's own endpoint. */}
+      {stateWord?.kind === 'waiting' && stateWord.answerable && onAnswer && (
+        <RowInlineAnswer
+          // #1375 review round 1: keyed by the question identity - tape
+          // recovery can swap one pending question for another without
+          // an intervening clear, and the key remounts the box so its
+          // draft never rides into the new question.
+          key={stateWord.callId}
+          convId={conv.id}
+          pending={{
+            callId: stateWord.callId ?? '',
+            question: stateWord.reason,
+            options: [],
+            convKey: String(conv.id),
+          }}
+        />
+      )}
       <div className={`absolute right-1 flex items-center gap-1 ${menuOpen || (onRunOnce && running) ? '' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'}`}>
         {onRunOnce && (
           <button
@@ -12894,6 +13359,8 @@ export function Composer({
             files: ev.files ?? [],
             added: ev.added ?? 0,
             deleted: ev.deleted ?? 0,
+            // #1362: the live-writer collision marker rides the same row.
+            ...(ev.collisions ? { collisions: ev.collisions } : {}),
           },
         }),
       })

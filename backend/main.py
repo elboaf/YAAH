@@ -58,6 +58,14 @@ async def lifespan(app: FastAPI):
     _residue = await run_legacy_residue_cleanup()
     if not _residue.get("skipped"):
         log.info("legacy residue cleanup: %s", _residue)
+    # #1362: the write journal's only lifecycle - a retention sweep that
+    # removes entries older than the window (14 days, settled ruling).
+    # Hashes only, so the store stays tiny; a fresh entry is never swept.
+    from backend.agent import journal as journal_mod
+
+    _swept = await journal_mod.sweep_retention()
+    if _swept:
+        log.info("write journal retention sweep: %s entries removed", _swept)
     # Skills are scanned once at startup; the UI can force a rescan via
     # POST /api/skills/refresh. The directory is created on first run so
     # there is an obvious place to drop skills.
@@ -5578,6 +5586,12 @@ async def api_lan_apply():
     }
 
 
+# #1362: the write executors that honor the _no_journal remote marker
+# (backend/agent/tools.py). Kept in sync with their signatures - a
+# marker on any other executor would TypeError into an error dict.
+_JOURNALED_WRITERS = {"write_file", "edit_file", "create_file",
+                      "delete_file", "move_file"}
+
 @app.post("/api/remote/exec")
 async def api_remote_exec(body: RemoteExec):
     """Execute one workspace tool on THIS host, in the workspace the client
@@ -5604,6 +5618,16 @@ async def api_remote_exec(body: RemoteExec):
     # is dropped here: a remote peer can never mint a notification owner.
     args = {k: v for k, v in (body.args or {}).items()
             if k != "conversation_id"}
+    # #1362: a remote write must not journal on THIS host (the PR's
+    # stated limit: remote workspace writes are not journaled). The
+    # write executors honor an explicit no-journal marker -
+    # conversation_id=None alone is NOT the exclusion (direct local
+    # calls intentionally journal with that value). Only the five write
+    # executors accept it: a marker on ANY other tool would TypeError
+    # into an error dict (test_remote's fake executors broke on it), so
+    # the marker rides only write-capable requests.
+    if body.name in _JOURNALED_WRITERS:
+        args["_no_journal"] = True
     # Passed through as-is: every workspace the client can name here came
     # from this host's registry (already normalized by /api/workspaces on
     # THIS host), so re-normalizing would just re-apply the wrong OS's rules.
