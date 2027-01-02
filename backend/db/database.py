@@ -335,6 +335,25 @@ CREATE TABLE IF NOT EXISTS handoff_briefs (
     last_step INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+-- #1362: the write journal - an append-only witness ledger of tool
+-- file writes (write_file / edit_file / create_file / move_file /
+-- delete_file). Hashes only, never content; no conversation FK on
+-- purpose: a deleted chat's journal entries survive (the witness line
+-- falls back to the opaque id), and the retention sweep (14 days,
+-- settled ruling) is the only lifecycle. The pre-write witness check
+-- consults the newest entry per (workspace, path); the index serves it.
+CREATE TABLE IF NOT EXISTS write_journal (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    workspace TEXT NOT NULL DEFAULT '',
+    path TEXT NOT NULL,
+    conversation_id INTEGER,
+    written_at TEXT NOT NULL DEFAULT (datetime('now')),
+    content_hash TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL CHECK (kind IN ('write', 'edit', 'move', 'delete'))
+);
+CREATE INDEX IF NOT EXISTS idx_write_journal_path
+    ON write_journal(workspace, path, written_at DESC);
 """
 
 
@@ -638,6 +657,17 @@ async def get_db() -> aiosqlite.Connection:
         # via TodoWrite; NULL/empty = feature inactive.
         await db.execute(
             "ALTER TABLE conversations ADD COLUMN session_todos TEXT"
+        )
+    if "memory_shelf" not in conv_cols:
+        # #1383: the memory shelf's per-conversation cached selection.
+        # JSON {selections:[{slug,reason}], refreshed_turns:N} - the
+        # selector's last answer for THIS conversation, read every turn
+        # by the prompt builder and refreshed at most once per 10 turns
+        # on a new user message. Written only by the agent loop; never
+        # exposed through the PATCH API. NULL = no selection cached yet
+        # (full-index render).
+        await db.execute(
+            "ALTER TABLE conversations ADD COLUMN memory_shelf TEXT"
         )
     if "scheduled_todos" not in conv_cols:
         # #1394: a scheduled fire's checklist lives in its OWN column so it
@@ -1650,6 +1680,9 @@ async def update_conversation(conversation_id: int, *, touch_updated_at: bool = 
         "token_ceiling",
         # #1366: the per-chat pressure-brief setting (0 = off, 1 = on).
         "handoff_brief_enabled",
+        # #1383: the memory shelf's cached selection (written only by the
+        # agent loop; an empty string normalises to NULL below).
+        "memory_shelf",
     }
     updates = {
         k: normalize_workspace(v) if k == "workspace" else v
@@ -1676,6 +1709,10 @@ async def update_conversation(conversation_id: int, *, touch_updated_at: bool = 
     # #1394: same rule for the fire-scoped checklist column.
     if "scheduled_todos" in updates and not updates["scheduled_todos"].strip():
         updates["scheduled_todos"] = None
+    # #1383: same rule for the shelf cache - an empty selection is the
+    # same as no selection (the full-index fallback renders).
+    if "memory_shelf" in updates and not updates["memory_shelf"].strip():
+        updates["memory_shelf"] = None
     if not updates:
         return False
     if updates.get("model"):
