@@ -580,9 +580,11 @@ async def test_abandoned_running_row_recovers_on_boot(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_queued_manual_one_shot_keeps_its_mode(monkeypatch):
-    """#1382 review (F11): the queued row carries one_shot - a paused
-    agent's queued one-shot settles failed visibly (never stranded), and
-    an enabled one-shot fires with one_shot=True."""
+    """#1382 review (F11), rewritten in round 3 (owed demand, thread
+    DdAU): the queued row carries one_shot. A queued one-shot on a PAUSED
+    agent is not refused - it stays pending and runs once the agent
+    resumes, without resuming the agent or touching next_fire_at. An
+    enabled one-shot fires with one_shot=True."""
     from httpx import ASGITransport, AsyncClient
 
     from backend.db.database import fire_row_one_shot, open_db
@@ -590,6 +592,7 @@ async def test_queued_manual_one_shot_keeps_its_mode(monkeypatch):
 
     conv = await create_conversation("agent chat", chat_type="agent")
     row = await create_agent(make_agent(conv, enabled=0))
+    slot_before = None  # the paused agent's slot must stay untouched
     seen = []
 
     async def fake_run(cid, prompt, workspace, **kw):
@@ -610,26 +613,52 @@ async def test_queued_manual_one_shot_keeps_its_mode(monkeypatch):
         assert len(pending) == 1
         # The payload recorded the one-shot mode.
         assert fire_row_one_shot(pending[0]) is True
-        # Paused agent: the drain refuses the queued one-shot visibly.
+        # Paused agent: the row is NOT claimed and NOT refused - it stays
+        # pending (the API's own paused one-shot path already accepted the
+        # request; the drain honors it when the agent resumes).
+        slot_before = (await get_agent(row["id"]))["next_fire_at"]
         await sched._drain_fire_queue()
-        assert await _row_state(pending[0]["id"]) == "failed"
+        assert await _row_state(pending[0]["id"]) == "pending", (
+            "a paused agent's queued one-shot waits, never fails")
         assert all(cid != conv for cid, _ in seen), (
-            "a paused agent's queued one-shot never runs")
+            "a paused agent's queued one-shot never runs while paused")
 
-    # Enabled agent, chat idle: the drain fires it WITH one_shot=True.
+    # Resume the agent: the QUEUED one-shot (queued while paused) runs
+    # once, WITH one_shot=True, without resuming the schedule.
     await sched._patch(row["id"], enabled=1)
+    await sched._drain_fire_queue()
+    # Assert on THIS test's row only: the shared suite DB carries other
+    # tests' stale-due agents (the paused-rows test documents the leak),
+    # so `seen` can hold foreign conversations in a full-file run.
+    assert await wait_until(lambda: any(c == conv for c, _ in seen)), (
+        "the resumed agent's queued one-shot must run")
+    assert seen[0][1].get("scheduled") is True, (
+        "the drained run is the queued fire's run")
+    # The run consumed the row's mode; the row settles with the run.
+    async def settled():
+        return await _row_state(pending[0]["id"]) in ("done", "failed")
+
+    assert await wait_until(settled), (
+        "the queued one-shot's row settles with its run")
+    agent = await get_agent(row["id"])
+    assert agent["enabled"] == 1, "the run must not change the paused state"
+    assert agent["next_fire_at"] == slot_before, (
+        "a queued one-shot never re-times the schedule")
+
+    # Enabled agent, chat idle: a fresh one-shot fires WITH one_shot=True.
     r2 = await enqueue_fire(
         row["id"], "manual", f"manual:{row['id']}:os2",
         datetime.now().isoformat(timespec="seconds"), one_shot=True)
     await sched._drain_fire_queue()
-    assert await wait_until(lambda: seen != []), (
+    assert await wait_until(
+        lambda: sum(1 for c, _ in seen if c == conv) == 2), (
         "the enabled queued one-shot must run")
-    # The run consumed the row's mode; the row settles with the run.
-    async def settled():
+    assert seen[-1][1].get("scheduled") is True
+    async def settled2():
         return await _row_state(r2["id"]) in ("done", "failed")
 
-    assert await wait_until(settled), (
-        "the queued one-shot's row settles with its run")
+    assert await wait_until(settled2), (
+        "the second queued one-shot's row settles with its run")
 
 
 @pytest.mark.asyncio
@@ -669,6 +698,62 @@ async def test_real_busy_path_postponement_does_not_double_fire(monkeypatch):
             "next recurring slot, not no-op against the caller's stale "
             "pre-fire read")
         assert len(await list_pending_fires(row["id"])) == 1
+    finally:
+        loop._running_convs.discard(conv)
+
+
+@pytest.mark.asyncio
+async def test_schedule_edit_before_slot_re_read_wins_the_cas(monkeypatch):
+    """#1382 review round 3 (owed demand, thread DdAO): a schedule EDIT
+    that commits after fire_agent's busy verdict but before
+    _enqueue_slot_fire re-reads the row must survive the slot advance.
+    The advance now CAS-es against the observed slot AND schedule: the
+    edited row no-ops the stale write, so the edited schedule keeps its
+    own slot (the 60-minute fallback), and the queue row stays durable.
+    A slot-only CAS would have matched the re-read and replaced the
+    edited slot with the old snapshot's next slot (now + 30m)."""
+    conv = await create_conversation("agent chat", chat_type="agent")
+    row = await create_agent(make_agent(
+        conv,
+        next_fire_at=(datetime.now() - timedelta(seconds=1)).isoformat(
+            timespec="seconds"),
+    ))
+
+    async def never_start(cid, prompt, workspace, **kw):
+        raise RuntimeError("the run must never start")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(loop, "run_agent", never_start)
+    loop._running_convs.add(conv)
+    # The edit commits inside the busy path's await window: fire_agent's
+    # busy pre-check reads the agent row, then awaits the settle/verdict
+    # path -- the PATCH lands between those awaits and the queue-append,
+    # so the re-read below sees the EDITED schedule.
+    edited = {"schedule_type": "interval",
+              "schedule_spec": json.dumps({"minutes": 60})}
+    real_get_agent = sched.get_agent
+    fired = {"edit": False}
+
+    async def racing_get_agent(agent_id):
+        agent = await real_get_agent(agent_id)
+        if not fired["edit"] and agent and agent.get("next_fire_at"):
+            fired["edit"] = True
+            await sched._patch(agent_id, **edited)
+        return await real_get_agent(agent_id)
+
+    monkeypatch.setattr(sched, "get_agent", racing_get_agent)
+    try:
+        await sched._tick()
+        agent = await get_agent(row["id"])
+        assert (agent["schedule_type"], agent["schedule_spec"]) == (
+            edited["schedule_type"], edited["schedule_spec"]), (
+            "the concurrent edit must survive the slot advance")
+        stored = datetime.fromisoformat(agent["next_fire_at"])
+        assert stored > datetime.now() + timedelta(minutes=59), (
+            "the edited schedule keeps its own slot - the stale slot "
+            "computed from the old 30m snapshot must not land on it")
+        assert len(await list_pending_fires(row["id"])) == 1, (
+            "the queue row stays durable through the lost CAS")
     finally:
         loop._running_convs.discard(conv)
 
@@ -771,6 +856,44 @@ async def test_recovery_charges_attempts_atomically(monkeypatch):
     # One write landed both: pending AND charged.
     assert await _row_state(r["id"]) == "pending"
     assert await _row_attempts(r["id"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_drain_never_claims_a_row_over_the_retry_budget(monkeypatch):
+    """#1382 review round 3 (owed demand, thread DdAe): the attempt cap
+    is decided at claim time. A pending row whose attempts already exceed
+    the budget - the shape a boot crash between recover_running_fires
+    (charged) and the settle loop leaves behind - must settle 'failed'
+    visibly at the next drain, never run."""
+    conv = await create_conversation("agent chat", chat_type="agent")
+    row = await create_agent(make_agent(conv))
+    r = await enqueue_fire(
+        row["id"], "scheduled", f"scheduled:{row['id']}:cap",
+        datetime.now().isoformat(timespec="seconds"))
+    from backend.db.database import open_db
+
+    async with open_db() as db:
+        await db.execute(
+            "UPDATE fire_queue SET state = 'pending', attempts = 3 WHERE id = ?",
+            (r["id"],))
+        await db.commit()
+
+    monkeypatch.setattr(sched, "get_retry_settings", lambda: (2, 1))
+    ran = []
+
+    async def fake_run(cid, prompt, workspace, **kw):
+        ran.append(cid)
+        return
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(loop, "run_agent", fake_run)
+    await sched._drain_fire_queue()
+    assert await _row_state(r["id"]) == "failed", (
+        "a charged-over-cap pending row settles failed at claim time")
+    assert conv not in ran, "an over-cap row must never run"
+    agent = await get_agent(row["id"])
+    assert agent["last_status"] == "error", (
+        "the cap settle owes the terminal bookkeeping")
 
 
 @pytest.mark.asyncio

@@ -31,6 +31,7 @@ from backend.agent.config import load_config, qualify_model_scope, save_config
 from backend.agent import incidents as incidents_mod
 from backend.db.database import (
     bump_fire_attempts as _db_bump_fire_attempts,
+    cas_next_fire_if as _db_cas_next_fire_if,
     cas_next_fire_with_status as _db_cas_with_status,
     claim_fire as _db_claim_fire,
     compare_and_set_next_fire as _db_cas_next_fire,
@@ -1793,24 +1794,30 @@ async def _enqueue_slot_fire(agent: dict, now: datetime) -> None:
     # ~60s busy postponement stays due and the tick would direct-fire the
     # same slot again while the row still waits (two executions of one
     # fire).
-    # #1382 review round 2: the CAS must compare against the slot the row
-    # ACTUALLY holds now, not the caller's pre-fire read. fire_agent's busy
-    # path wrote a fresh ~60s postponement through awaits this function
-    # already crossed (the enqueue above), so the stale expected value is a
-    # guaranteed no-op and the postponed slot stays due. Re-read the row
-    # and CAS against the observed slot: a concurrent schedule EDIT that
-    # changed the slot still wins (the CAS no-ops on the mismatch), while
-    # the busy postponement - the value the database really holds - is
-    # replaced. A lost CAS still leaves the row durable.
+    # #1382 review round 3 (owed demand, thread PRRT_kwDOUUYFh87LDdAO):
+    # the slot CAS must guard the SCHEDULE too, not only the slot. The
+    # busy verdict crossed awaits (the enqueue above) before the row was
+    # re-read, so a concurrent schedule EDIT can commit in that window:
+    # the re-read then sees the EDITED schedule and the slot, and a
+    # slot-only CAS matches it and replaces it with `nxt` - a slot
+    # computed from the caller's OLD snapshot. cas_next_fire_if compares
+    # the observed slot AND schedule (type + spec): an edit that lands
+    # before the write makes the CAS a no-op and the edited schedule keeps
+    # its own slot; the busy postponement - which changes no schedule
+    # field - is still replaced with the next recurring slot. A lost CAS
+    # still leaves the queue row durable.
     try:
-        nxt = compute_next_fire(
-            agent["schedule_type"], agent["schedule_spec"], now
-        ).isoformat(timespec="seconds")
         fresh = await get_agent(agent["id"])
-        expected_slot = (
-            (fresh or {}).get("next_fire_at") or agent.get("next_fire_at")
+        fresh = fresh or {}
+        expected_slot = fresh.get("next_fire_at") or agent.get("next_fire_at")
+        exp_stype = fresh.get("schedule_type") or agent.get("schedule_type")
+        exp_spec = fresh.get("schedule_spec") or agent.get("schedule_spec")
+        nxt = compute_next_fire(
+            exp_stype, exp_spec, now
+        ).isoformat(timespec="seconds")
+        await _db_cas_next_fire_if(
+            agent["id"], expected_slot, exp_stype, exp_spec, nxt
         )
-        await _db_cas_next_fire(agent["id"], expected_slot, nxt)
     except Exception:  # noqa: BLE001 - the row is durable; the slot roll
         log.exception("slot advance failed after queue append (agent %s)",
                       agent.get("id"))
@@ -1950,33 +1957,21 @@ async def _drain_fire_queue() -> None:
         agent = await get_agent(agent_id)
         if agent is None:  # deleted between the read and now
             continue
-        # #1382 review round 2: a PAUSED agent's rows are never claimed.
+        # #1382 review round 3 (owed demand, thread PRRT_kwDOUUYFh87LDdAU):
+        # a PAUSED agent's rows are never CLAIMED, but they are never
+        # refused either - they stay pending and drain after a resume.
         # fire_agent answers "disabled" for every non-one-shot row, so
         # claiming would burn the retry budget on a refusal and settle
         # the fire 'failed' - the pause would silently destroy queued
         # work (#1382: "Disable the agent and its pending rows die with
-        # it" - die, not fail-then-vanish). The rows stay pending and
-        # drain after a resume. A queued one-shot keeps its own visible
-        # refusal below (it never re-times the schedule either way).
+        # it" - die, not fail-then-vanish). A queued one-shot follows the
+        # same rule: it waits for the chat to go idle (and the agent to
+        # resume), then runs ONCE without resuming the agent or touching
+        # next_fire_at - fire_agent's one_shot posture already carries
+        # that contract, and the API's own paused one-shot path (202
+        # queued) is the same promise. Round 2's visible refusal is
+        # retired: it failed a queued run the API had already accepted.
         if not agent.get("enabled"):
-            if _db_fire_row_one_shot(rows[-1]):
-                # A queued one-shot on a paused agent: fire_agent would
-                # answer "disabled" and strand the row - refuse it visibly
-                # instead (the API's own paused one-shot path never
-                # queues). #199's contract is honored: the run never
-                # happens, so the paused state and next_fire_at stay
-                # untouched; the refusal is row-visible, never silent.
-                await _db_settle_fire(rows[-1]["id"], "failed")
-                log.info(
-                    "agent %s queued one-shot settled failed: agent is paused",
-                    agent_id,
-                )
-            # #1382 review round 2: a paused agent's REGULAR rows are not
-            # claimed at all - they stay pending and drain after a resume
-            # (claiming would burn the retry budget on "disabled" refusals
-            # and settle the fire 'failed', silently destroying queued
-            # work). The one-shot refusal above stays: it is the visible
-            # end-state the row's own mode asked for.
             continue
         conv_id = agent.get("conversation_id")
         if not conv_id or agent_is_running(conv_id) or run_marker(agent_id):
@@ -2007,6 +2002,34 @@ async def _drain_fire_queue() -> None:
             except (TypeError, ValueError):
                 pass
         keep = rows[-1]
+        # #1382 review round 3 (owed demand, thread PRRT_kwDOUUYFh87LDdAe):
+        # the attempt cap is decided at CLAIM time, on the row the
+        # database really holds. A boot crash between recover_running_fires
+        # (which charges the row) and startup_roll_forward's settle loop
+        # used to leave a charged pending row that every later drain
+        # claimed blind - the fire could run past its retry budget. The
+        # fresh read here re-checks the cap on every drain, so a
+        # crash-leftover row over the cap settles 'failed' visibly instead
+        # of running. The re-pend paths keep the row pending ONLY while
+        # attempts <= retry_count, so this check never strands a live
+        # retry chain. The cap check stays INSIDE the pending re-read:
+        # another tick claiming the row first makes the re-read raise
+        # IndexError (or return another agent's row - both mean the claim
+        # lost or the data moved), and the outer tick handler keeps the
+        # loop alive; the claim itself remains the race guard.
+        retry_count, _ = get_retry_settings()
+        fresh_rows = await _db_list_pending_fires(agent_id)
+        fresh_keep = fresh_rows[-1] if fresh_rows else keep
+        if int(fresh_keep["attempts"]) > retry_count:
+            await _db_settle_fire(fresh_keep["id"], "failed")
+            log.error(
+                "queue row %s settled failed at claim: attempt %s/%s exceeds "
+                "the retry budget (#1382)", fresh_keep["id"],
+                fresh_keep["attempts"], retry_count,
+            )
+            await _fail_bookkeeping(agent, agent_id, fresh_keep,
+                                    "queued fire over the retry budget at claim")
+            continue
         if not await _db_claim_fire(keep["id"]):
             continue  # another tick claimed it first
         # #1382 review round 2: the backlog supersede sits INSIDE the
@@ -2042,7 +2065,6 @@ async def _drain_fire_queue() -> None:
         # retryable refusals, retire the non-retryable ones visibly.
         if outcome is not None and outcome != "started":
             attempts = await _db_bump_fire_attempts(keep["id"])
-            retry_count, _ = get_retry_settings()
             # "gone" is terminal (the chat was deleted) - never retry it.
             # "busy"/"disabled" are retryable while the budget lasts; a
             # mid-race disable keeps the row pending for the resume.
