@@ -85,7 +85,14 @@ def _hash_file(path: Path) -> str:
     import os
 
     if path.is_symlink():
-        return hashlib.sha256(os.fsencode(os.readlink(path))).hexdigest()
+        # The link itself can vanish between is_symlink() and
+        # readlink() - the same "gone mid-check" race the open below
+        # already guards. A vanished link is a missing path: the ""
+        # sentinel, matching _read_path's caught OSError.
+        try:
+            return hashlib.sha256(os.fsencode(os.readlink(path))).hexdigest()
+        except OSError:
+            return ""
     if not path.is_file():
         # The regular-file guard: a FIFO, socket or device opened for
         # reading blocks until a writer shows up - move_file accepts

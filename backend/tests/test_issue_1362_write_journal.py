@@ -614,3 +614,48 @@ async def test_move_of_a_fifo_hashes_without_blocking(tmp_path):
     # A FIFO exists and its content is empty: it hashes to the SHA-256
     # of the empty bytes, NOT "" ("" is the missing-path sentinel).
     assert rows and rows[-1]["content_hash"] == hashlib.sha256(b"").hexdigest()
+
+
+# ---- review round (2027-01-02): a symlink vanishing mid-hash must
+# not escape _hash_file. The bot's owed demand: os.readlink() sat
+# outside the OSError guard, so a link removed between is_symlink()
+# and readlink() propagated out of _content_hash - the journal row
+# never got inserted (record_write) and settle_witness dropped the
+# line. _read_path catches exactly this; the journal must match.
+
+@pytest.mark.skipif(os.name == "nt", reason="readlink race needs POSIX")
+@pytest.mark.asyncio
+async def test_symlink_vanishing_mid_hash_hashes_to_missing_sentinel(
+    monkeypatch, tmp_path
+):
+    ws = _repo(tmp_path)
+    link = tmp_path / "repo" / "dangling"
+    link.symlink_to("nowhere")
+
+    real_readlink = os.readlink
+    calls = {"n": 0}
+
+    def _vanishing_readlink(p):
+        # The race, deterministically: the link is gone by the time
+        # readlink() runs - and stays gone, so every later existence
+        # check inside the hash sees the missing-path shape too.
+        p.unlink()
+        return real_readlink(p)
+
+    monkeypatch.setattr(os, "readlink", _vanishing_readlink)
+
+    # The hash itself: a vanished link is the missing-path sentinel,
+    # never a raised OSError escaping the worker thread.
+    assert journal_mod._hash_file(link) == ""
+
+    # The caller shape record_write rides: _content_hash must not
+    # raise, and the journal row still exists with the "" sentinel.
+    chash = await journal_mod._content_hash(link)
+    assert chash == ""
+    rows = await _journal_rows(ws, "dangling")
+    assert rows and rows[-1]["content_hash"] == ""
+
+    # And the race is really gone: with readlink restored and the link
+    # absent, the plain hash path returns "" too (is_symlink False,
+    # not a file, not exists).
+    assert journal_mod._hash_file(link) == ""
