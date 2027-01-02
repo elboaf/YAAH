@@ -229,14 +229,20 @@ async def test_lease_refusal_one_shot_settles_lease_missed_keeps_slot(
 @pytest.mark.asyncio
 async def test_api_one_shot_late_busy_refusal_is_202(monkeypatch):
     """Caller-visible outcome: POST /run?one_shot=true whose claim race
-    refuses mid-awaits answers 202 {ok, busy, detail} -- the same honest
-    collision shape as the pre-check busy path, not a silent {"ok": true}."""
+    refuses mid-awaits answers 202 -- the same honest collision shape as
+    the pre-check busy path, not a silent {"ok": true}. #1382: the answer
+    is 202 {ok, queued} -- the refused run is queued, not dropped."""
     from httpx import ASGITransport, AsyncClient
 
     from backend.main import app
 
     conv = await create_conversation("agent chat", chat_type="agent")
-    row = await create_agent(make_agent(conv, id="api1376", enabled=0))
+    # #1382 review round 4 split the API 202 detail: a paused agent's
+    # queued run promises the resume story; this test is about the
+    # BUSY (mid-turn) detail, so its agent is enabled and the
+    # conversation is already claimed.
+    row = await create_agent(make_agent(conv, id="api1376"))
+    loop._running_convs.add(conv)  # the interactive turn claimed
     _install_busy_refusal_mid_await(monkeypatch, conv)
     try:
         async with AsyncClient(transport=ASGITransport(app=app),
@@ -244,11 +250,23 @@ async def test_api_one_shot_late_busy_refusal_is_202(monkeypatch):
             r = await c.post(f"/api/agents/{row['id']}/run?one_shot=true")
             assert r.status_code == 202, r.text
             body = r.json()
-            assert body["ok"] is True and body["busy"] is True
+            assert body["ok"] is True and body["queued"] is True
             assert "mid-turn" in body["detail"]
+        # #1382 review round 4: the busy 202 now QUEUES a durable
+        # fire-queue row instead of settling busy_missed on the
+        # agent - the drain owns the retry. Assert the row exists
+        # and stays pending while the chat is still claimed (the
+        # drain's busy gate keeps it; a resume/idle drains it).
+        from backend.db.database import list_pending_fires
         await _drain()
+        pending = await list_pending_fires(row["id"])
+        assert len(pending) == 1, (
+            "the busy 202 must queue exactly one pending fire row")
+        # The refused run never started: the row's last_status is
+        # untouched - the retry home moved to the queue row (#1382).
         row2 = await get_agent(row["id"])
-        assert row2["last_status"] == "busy_missed"
+        assert row2["last_status"] is None, (
+            "a queued refusal must not settle the agent row")
     finally:
         loop._running_convs.discard(conv)
         sched._retry_state.pop(row["id"], None)

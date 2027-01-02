@@ -110,7 +110,10 @@ async def lifespan(app: FastAPI):
         # alive: desktop open, or the headless yaah-server service.
         from backend.agent import scheduler
 
-        await scheduler.ensure_scheduled()
+        # boot=True: this is the process-lifespan pass - the only place
+        # crash-leftover 'running' queue rows may be recovered (#1382
+        # review round 2; the agent-CRUD callers pass boot=False).
+        await scheduler.ensure_scheduled(boot=True)
         # Wake bridge (issue #688): config-gated tail of an external event
         # journal (e.g. an impeccable live session) that starts/queues turns
         # of one conversation. Off by default; start_wake_watcher re-checks
@@ -2824,8 +2827,10 @@ from backend.db.database import (
     get_agent as db_get_agent,
     get_agent_for_conversation,
     list_agents_for_conversation,
+    enqueue_fire as db_enqueue_fire,
     list_agents as db_list_agents,
     list_instructions,
+    list_pending_fires,
     cas_next_fire_if,
     update_agent as db_update_agent,
     update_conversation,
@@ -2864,6 +2869,9 @@ async def _agent_view(agent: dict) -> dict:
             agent["schedule_type"], agent["schedule_spec"]
         ),
         "running": agent_is_running(agent.get("conversation_id") or 0),
+        # #1382: the pending-fire count for the sidebar marker (one word
+        # on the agent row, no new panel).
+        "pending_fires": len(await list_pending_fires(agent["id"])),
         "instructions": instructions,
         # #1359: the sentinel list rides the view - the sidebar chip counts
         # it and the editor section renders it, one poll, no extra round trip.
@@ -3797,8 +3805,9 @@ async def api_agents_run(agent_id: str, one_shot: bool = False):
     one_shot=true (#199): a deliberate single run of a paused or enabled
     agent that NEVER advances (or resurrects) next_fire_at — the schedule
     is only moved by due ticks and by the resume path. A paused agent
-    stays paused. #1376: a one-shot refused by a mid-turn chat answers
-    202 {ok, busy} — a transient collision, not a hard failed run."""
+    stays paused. #1382: a busy agent no longer refuses — the run is
+    queued (202 {ok, queued}) and the drain tick starts it when the chat
+    goes idle; the one-shot posture still never re-times next_fire_at."""
     agent = await db_get_agent(agent_id)
     if agent is None:
         raise HTTPException(status_code=404, detail="agent not found")
@@ -3814,20 +3823,57 @@ async def api_agents_run(agent_id: str, one_shot: bool = False):
     if outcome == "disabled":
         raise HTTPException(status_code=409, detail="agent is disabled (resume it to run)")
     if outcome == "busy":
-        if one_shot:
-            # #1376: a deliberate one-shot on a busy chat is a transient
-            # collision, not a failed run — 202 so the UI does not toast
-            # a hard error. Nothing was dropped silently: the user can
-            # press again once the turn finishes. The schedule is untouched
-            # (the one-shot posture never re-times next_fire_at).
-            from fastapi.responses import JSONResponse
+        # #1382: busy is no longer a refusal — append the durable queue
+        # row (source 'manual', a fresh uuid source_id) and answer 202
+        # {ok, queued}. The drain runs it when the chat goes idle; two
+        # presses queue two fires (each carries its own uuid), and the
+        # backlog rule (newest drains, older superseded) keeps that honest.
+        from datetime import datetime
+        from fastapi.responses import JSONResponse
+        import uuid
 
-            return JSONResponse(
-                status_code=202,
-                content={"ok": True, "busy": True,
-                         "detail": "agent chat is mid-turn; the run was not started — press again once the turn finishes"},
+        slot_ts = datetime.now().isoformat(timespec="seconds")
+        # #1382 review: the requested one_shot mode rides the row (a
+        # drained manual run keeps its #199 posture), and a None result
+        # means the insert failed - report the error instead of telling
+        # the user a lost run is queued.
+        row = await db_enqueue_fire(
+            agent_id, "manual", f"manual:{agent_id}:{uuid.uuid4().hex}",
+            slot_ts, one_shot=one_shot,
+        )
+        if row is None:
+            raise HTTPException(
+                status_code=500,
+                detail="the run could not be queued - the queue write failed",
             )
-        raise HTTPException(status_code=409, detail="agent chat is mid-turn")
+        # #1382 review round 4 (owed demand, thread PRRT_kwDOUUYFh88AAAABMUT5kA):
+        # the 202 promise must match what the drain actually does. Round 5
+        # (owed demand, thread PRRT_kwDOUUYFh87LDdAU): the drain now CLAIMS
+        # a paused agent's queued one-shot (fire_agent's one_shot posture
+        # starts it while the agent stays paused, without resuming it or
+        # touching next_fire_at), so the paused one-shot detail promises
+        # the run while paused - not the old "after the resume". Scheduled
+        # rows on a paused agent still wait for the resume (never refused).
+        paused = not agent.get("enabled")
+        if paused and one_shot:
+            detail = (
+                "agent is paused; the run is queued — it starts while "
+                "the agent stays paused"
+            )
+        elif paused:
+            detail = (
+                "agent is paused; the run is queued — it starts after "
+                "the agent is resumed"
+            )
+        else:
+            detail = (
+                "agent chat is mid-turn; the run is queued — it starts "
+                "when the turn finishes"
+            )
+        return JSONResponse(
+            status_code=202,
+            content={"ok": True, "queued": True, "detail": detail}
+        )
     return {"ok": True}
 
 

@@ -2150,7 +2150,9 @@ const EXPAND_MAX_HEIGHT_CLASS = 'max-h-64'
 // prompt inline, clicking again collapses. Collapsed by default every run.
 const AGENT_PROMPT_PREVIEW_CAP = 60
 
-function AgentPromptChip({ prompt }: { prompt: string }) {
+// #1382: a drained fire's chip is titled with its slot label
+// ("scheduled fire 07:00") so the transcript shows which queued fire ran.
+function AgentPromptChip({ prompt, fireLabel }: { prompt: string; fireLabel?: string }) {
   const [expanded, setExpanded] = useState(false)
   // Preview = the prompt's first line, capped — never the whole body, so the
   // collapsed chip doesn't leak the appended standing-instructions block.
@@ -2164,7 +2166,8 @@ function AgentPromptChip({ prompt }: { prompt: string }) {
           onClick={() => setExpanded((v) => !v)}
           className="rounded bg-zinc-800 px-2 py-0.5 font-mono text-[10px] text-zinc-300 hover:bg-zinc-700"
         >
-          🤖 Agent prompt{firstLine ? ` · ${firstLine}` : ''}
+          🤖 {fireLabel ? `scheduled fire ${fireLabel}` : 'Agent prompt'}
+          {firstLine ? ` · ${firstLine}` : ''}
         </button>
         {expanded ? (
           <pre
@@ -2697,7 +2700,12 @@ const MessageView = memo(function MessageView({ msg, live, workspaceOverride }: 
   // source of truth (not chat type): only the scheduler's fire path ever
   // sets it, so hand-typed messages render unchanged in any chat.
   if (isUser && msg.meta?.agent_prompt) {
-    return <AgentPromptChip prompt={msg.content} />
+    return (
+      <AgentPromptChip
+        prompt={msg.content}
+        fireLabel={msg.meta.fire_label}
+      />
+    )
   }
   // #1334: a watch-notice row (meta.watch_notice) renders as a labeled
   // chip - the same labeled-row family as peer notes: the owner reads
@@ -5881,8 +5889,9 @@ export function ConversationList({
     runAgentNow(a.id, { oneShot: a.enabled === false })
       .then((r) => {
         // #1376: a mid-turn collision on a one-shot is not a failed run --
-        // surface it as an info notice, not a hard error.
-        if (r?.busy) {
+        // surface it as an info notice, not a hard error. #1382 review:
+        // a queued response (202) reads the same way as a busy one.
+        if (r?.busy || r?.queued) {
           pushToast({ kind: 'info', title: `"${a.name}" is mid-turn`, body: r.detail ?? 'Press again once the turn finishes.' })
           return
         }
@@ -6557,6 +6566,7 @@ export function ConversationList({
       }
       onToggleEnable={isAgent ? () => toggleAgentEnable(c) : undefined}
       agentEnabled={agentByConv.get(c.id)?.enabled}
+      pendingFires={isAgent ? agentByConv.get(c.id)?.pending_fires ?? 0 : 0}
     />
   )
 
@@ -6952,6 +6962,7 @@ export function ConversationRow({
   onAgentSettings,
   onToggleEnable,
   agentEnabled,
+  pendingFires,
   onRunOnce,
   onStopRun,
   stopping,
@@ -6991,6 +7002,9 @@ export function ConversationRow({
   onToggleEnable?: () => void
   /** Current enabled state, for the menu item's label (with onToggleEnable). */
   agentEnabled?: boolean
+  /** #1382: pending fire-queue rows for this agent - the row shows the
+   *  same one-word 'fire queued' marker the AgentsDialog row has. */
+  pendingFires?: number
   /** #199: run the agent once, now — never touching the schedule. When the
    *  agent is enabled this is the dialog-identical "run now"; when paused it
    *  is a one-shot fire and the agent stays paused. */
@@ -7160,6 +7174,17 @@ export function ConversationRow({
           {isAgent && agentEnabled === false && (
             <span className="ml-1.5 rounded bg-zinc-800 px-1 py-px font-mono text-[9px] not-italic text-zinc-400">
               paused
+            </span>
+          )}
+          {/* #1382: the pending-fire marker - one word, same as the
+              AgentsDialog row; a queued fire stays visible with the
+              dialog closed. */}
+          {isAgent && (pendingFires ?? 0) > 0 && (
+            <span
+              className="ml-1.5 text-amber-400"
+              title="A fire is waiting for this agent to go idle"
+            >
+              &#183; fire queued
             </span>
           )}
         </span>
@@ -8756,10 +8781,10 @@ export function AgentsDialog({
       // schedule-advancing "run now"; paused agents get a one-shot fire that
       // leaves the schedule parked.
       const r = await runAgentNow(a.id, { oneShot: a.enabled === false })
-      // #1376: a mid-turn collision on a one-shot answers 202 busy -- an
-      // info toast, not a hard error.
-      if (r?.busy) {
-        pushToast({ kind: 'info', title: `"${a.name}" is mid-turn`, body: r.detail ?? 'Press again once the turn finishes.' })
+      // #1382: a mid-turn collision queues the run (202 queued) -- an
+      // info toast, not a hard error; the drain starts it when idle.
+      if (r?.queued || r?.busy) {
+        pushToast({ kind: 'info', title: `"${a.name}" is mid-turn`, body: r.detail ?? 'The run starts when the turn finishes.' })
       }
       await refreshAgents()
     } catch (e) {
@@ -8843,6 +8868,13 @@ export function AgentsDialog({
                       {(a.sentinels?.length ?? 0) > 0 ? ` · ${a.sentinels.length} watching` : ''}
                       {a.effort ? ` · ${a.effort === 'off' ? 'Off' : a.effort.charAt(0).toUpperCase() + a.effort.slice(1)}` : ''}
                       {a.next_fire_at && a.enabled ? ` · next ${relTime(a.next_fire_at)}` : ''}
+                      {/* #1382: the pending-fire marker - one word on the
+                          agent row, no new panel. */}
+                      {a.pending_fires > 0 ? (
+                        <span className="text-amber-400" title="A fire is waiting for this agent to go idle">
+                          {` · fire queued`}
+                        </span>
+                      ) : null}
                     </span>
                   </div>
                   <p className="mt-1 line-clamp-2 text-[10px] text-zinc-500">{a.prompt}</p>
