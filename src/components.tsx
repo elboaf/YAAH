@@ -6242,6 +6242,15 @@ export function ConversationList({
             }))
             continue
           }
+          // #1375 review round 2 (CodeRabbit): a tape that carries a
+          // terminal outcome IS the latest run's truth - a 'stopped'
+          // outcome (or any non-error terminal one) must NOT fall
+          // through to the history failure-marker scan below, or an
+          // older 'turn failed:' row from an earlier run would
+          // resurrect an error the newest run already moved past. The
+          // scan only runs when the tape carries NO terminal outcome -
+          // a buffer-less chat whose history is the only durable source.
+          if (outcome) continue
         } catch {
           // tape unreadable - fall through to the failure-marker source
         }
@@ -6293,7 +6302,27 @@ export function ConversationList({
       const key = String(id)
       try {
         const tape = await getAgentTape(id, 0)
-        if (!alive || !tape.running) return
+        if (!alive) return
+        // #1375 review round 2 (CodeRabbit): the probe also RETIRES.
+        // A tape with no pending registration (question answered, gate
+        // cleared, or run ended) must clear a card this client still
+        // holds for that chat - otherwise the row stays `waiting`
+        // forever after the reconnect that answered it. An UNREADABLE
+        // tape keeps the card (the row's current state is the best
+        // known truth).
+        // Retire only on a tape that CARRIES the lane fields - a tape
+        // shaped without them (a client stub, a legacy snapshot) proves
+        // nothing about the registrations, so the held cards stay.
+        if ('pending_question' in tape || 'pending_gate' in tape) {
+          const stRetire = useAgent.getState()
+          if (!tape.pending_question && stRetire.pendingQuestions[key]) {
+            stRetire.setPendingQuestion(null)
+          }
+          if (!tape.pending_gate && (stRetire.pendingApprovals[key] || stRetire.pendingPlanApprovals[key])) {
+            stRetire.syncTapeGate({ op: 'clear', convKey: key })
+          }
+        }
+        if (!tape.running) return
         const pq = tape.pending_question
         const st = useAgent.getState()
         if (pq && typeof pq.call_id === 'string' && pq.call_id) {

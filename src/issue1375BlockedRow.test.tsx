@@ -526,4 +526,107 @@ describe('ConversationList state-word wiring (#1375)', () => {
     })
     await waitFor(() => expect(screen.queryByTestId('row-state-errored')).toBeNull())
   })
+
+  // #1375 review round 2 (CodeRabbit): the two owed reconnect gaps.
+  it('a reconnect with NO subscription still re-probes the parked rows (round 2)', async () => {
+    vi.mocked(getAgentTape).mockResolvedValue({ running: false, offset: 0, events: [] } as never)
+    await mountList()
+    expect(screen.queryByTestId('row-state-waiting')).toBeNull()
+    // The chat parks on ask_user while the tab was closed. The hub
+    // reconnects with NO active subscription - no 'subscribed' ack ever
+    // arrives. The epoch must still bump (runHub's onopen), and the
+    // bump alone re-fires the probe, which restores the row.
+    vi.mocked(getAgentTape).mockResolvedValue({
+      running: true,
+      offset: 0,
+      events: [],
+      pending_question: {
+        call_id: 'q31b',
+        args: { question: 'Which provider now?', options: [] },
+      },
+    } as never)
+    // The socket reopened with an EMPTY wanted set: no subscribe frame,
+    // no 'subscribed' ack - the ONLY signal that can fire is runHub's
+    // onopen epoch bump (this run's fix). Drive the bump through the
+    // epoch's own entry point (the seam the onopen path calls).
+    const { noteHubEpochBump } = await import('./runHubEpoch')
+    act(() => {
+      noteHubEpochBump()
+    })
+    await waitFor(() => {
+      const line = screen.getByTestId('row-state-waiting')
+      expect(line.textContent).toContain('Which provider now?')
+    })
+  })
+
+  it('a reconnect clears the pending card the tape no longer carries (round 2)', async () => {
+    vi.mocked(getAgentTape).mockResolvedValue({
+      running: false, offset: 0, events: [], pending_question: null, pending_gate: null,
+    } as never)
+    await mountList()
+    // The chat was parked when the socket dropped: seed the card the
+    // client holds AFTER the startup probe ran (the probe itself
+    // retired nothing - the tape already carried no registration).
+    act(() => {
+      useAgent.setState({
+        pendingQuestions: {
+          '31': { callId: 'q31c', question: 'Old question?', options: [], convKey: '31' },
+        },
+      })
+    })
+    await screen.findByTestId('row-state-waiting')
+    // The question was answered while the socket was down: the
+    // reconnect probe reads the same tape (no pending registration)
+    // and must RETIRE the stale card - the row must not stay waiting.
+    const { noteHubEpochBump } = await import('./runHubEpoch')
+    act(() => {
+      noteHubEpochBump()
+    })
+    await waitFor(() => expect(screen.queryByTestId('row-state-waiting')).toBeNull())
+    expect(useAgent.getState().pendingQuestions['31']).toBeUndefined()
+  })
+
+  it('a failed run followed by a successful run recovers NO error word (round 2)', async () => {
+    // The newest run SUCCEEDED: the tape's terminal outcome is 'done'.
+    // The history still carries the OLDER 'turn failed:' marker. The
+    // probe must use the latest run's outcome - the row shows no error.
+    vi.mocked(getAgentTape).mockResolvedValue({
+      running: false,
+      offset: 0,
+      events: [],
+      outcome: { type: 'done' },
+      pending_question: null,
+      pending_gate: null,
+    } as never)
+    vi.mocked(getMessagePage).mockResolvedValue([
+      { id: 3, role: 'system', content: 'turn failed: model server unreachable', images: [] },
+    ] as never)
+    await mountList()
+    await new Promise((r) => setTimeout(r, 50))
+    // The tape's terminal outcome is the latest run's truth: the probe
+    // stops there and NEVER scans the history for the older marker.
+    expect(screen.queryByTestId('row-state-errored')).toBeNull()
+  })
+
+  it('a stopped newest run does not fall through to the history marker scan (round 2)', async () => {
+    // A 'stopped' tape outcome is a readable terminal tape: the history
+    // failure scan must NOT run on it (an older marker would resurrect
+    // a stale error word).
+    vi.mocked(getAgentTape).mockResolvedValue({
+      running: false,
+      offset: 0,
+      events: [],
+      outcome: { type: 'stopped' },
+      pending_question: null,
+      pending_gate: null,
+    } as never)
+    vi.mocked(getMessagePage).mockResolvedValue([
+      { id: 3, role: 'system', content: 'turn failed: model server unreachable', images: [] },
+    ] as never)
+    await mountList()
+    await new Promise((r) => setTimeout(r, 50))
+    expect(screen.queryByTestId('row-state-errored')).toBeNull()
+    // The history fallback never ran: the tape was readable and terminal.
+    expect(vi.mocked(getMessagePage)).not.toHaveBeenCalledWith(31, expect.any(Number))
+  })
 })
