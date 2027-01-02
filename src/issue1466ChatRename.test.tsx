@@ -6,9 +6,10 @@
 // onRename - the optimistic row update and the cosmetic PATCH live there.
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 
 import { ConversationRow } from './components'
+import { useAgent } from './store'
 
 const baseConv = { id: 7, title: 'Chat seven', updated_at: '2026-01-01T00:00:00Z' }
 
@@ -149,5 +150,23 @@ describe('chat rename (#1466)', () => {
     // The ordinary Enter after composition ends still commits.
     fireEvent.keyDown(input, { key: 'Enter' })
     expect(onRename).toHaveBeenCalledWith('IME name')
+  })
+
+  // #1466 review round: the bot's re-check demanded the snapshot survive a
+  // live title update that re-renders the row mid-edit.
+  it('a live title update mid-edit does not turn an untouched blur into a rename', () => {
+    const { onRename } = openMenuAndClickRename()
+    const input = screen.getByRole('textbox', { name: 'Rename conversation' })
+    // A live title update arrives while the untouched editor is open - the
+    // row re-renders with the new store value.
+    act(() => {
+      useAgent.getState().setTitle(7, 'Renamed mid-edit')
+    })
+    expect(screen.getByRole('textbox', { name: 'Rename conversation' })).toBeTruthy()
+    // Blur WITHOUT typing: the input still holds the title from edit start,
+    // and the unchanged-check must compare against that snapshot - so this
+    // is a cancel, never an unintended rename restoring the older title.
+    fireEvent.blur(input)
+    expect(onRename).not.toHaveBeenCalled()
   })
 })

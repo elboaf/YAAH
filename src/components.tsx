@@ -6930,12 +6930,13 @@ export function ConversationRow({
   // every other sidebar edit goes through a dialog). The input is
   // uncontrolled: editing starts from the displayed title, and only the
   // committed value leaves (Enter/blur commit, Esc cancels).
-  // #1466 review: the title the row DISPLAYED when the edit started. The
-  // uncontrolled input seeds its defaultValue from this same snapshot, so
-  // "unchanged input" means unchanged SINCE EDIT START - a live title
-  // update arriving mid-edit cannot turn an untouched blur into an
-  // unintended rename that restores the older title.
-  const titleAtEditStart = stripProviderMarkup(liveTitle ?? conv.title) || 'New chat'
+  // #1466 review: the title the row DISPLAYED when the edit STARTED, held in
+  // a ref so it never recomputes. The uncontrolled input seeds its
+  // defaultValue from this snapshot and commitRename's unchanged-check reads
+  // the same ref, so a live title update re-rendering the row mid-edit cannot
+  // turn an untouched blur into an unintended rename that restores the older
+  // title (a render-time snapshot would move under the edit).
+  const titleAtEditStartRef = useRef(stripProviderMarkup(liveTitle ?? conv.title) || 'New chat')
   const [renaming, setRenaming] = useState(false)
   useEffect(() => {
     if (!menuOpen) return
@@ -6957,7 +6958,7 @@ export function ConversationRow({
   const commitRename = (raw: string) => {
     const value = raw.trim()
     setRenaming(false)
-    if (!value || value === titleAtEditStart) return
+    if (!value || value === titleAtEditStartRef.current) return
     onRename?.(value)
   }
 
@@ -7033,7 +7034,7 @@ export function ConversationRow({
           // clicks/keys inside the input never reach the row's open handler.
           <input
             autoFocus
-            defaultValue={titleAtEditStart}
+            defaultValue={titleAtEditStartRef.current}
             maxLength={120}
             aria-label="Rename conversation"
             className="min-w-0 flex-1 rounded border border-zinc-600 bg-zinc-900 px-1 text-xs text-zinc-100 outline-none focus:border-zinc-500"
@@ -7225,6 +7226,10 @@ export function ConversationRow({
                 className="block w-full px-3 py-1.5 text-left text-xs text-zinc-300 hover:bg-zinc-700"
                 onClick={() => {
                   setMenuOpen(false)
+                  // Snapshot the DISPLAYED title at edit start (the ref is
+                  // otherwise frozen from mount); this is the value the
+                  // unchanged-check compares against for the whole edit.
+                  titleAtEditStartRef.current = stripProviderMarkup(liveTitle ?? conv.title) || 'New chat'
                   setRenaming(true)
                 }}
               >
