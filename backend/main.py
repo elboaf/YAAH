@@ -786,6 +786,10 @@ class ConversationUpdate(BaseModel):
     effort: str | None = None
     # #383: the chat's pinned sub-agent scope; '' = sub-agent: auto.
     subagent_model: str | None = None
+    # #1366 review: the per-chat pressure-brief setting (0 = off -
+    # the default - 1 = on). The DB accepted it; the contract did
+    # not, so no owner-facing path could ever enable the trigger.
+    handoff_brief_enabled: int | None = None
 
 
 class ConversationMove(BaseModel):
@@ -1443,7 +1447,8 @@ async def api_update_conversation(conversation_id: int, body: ConversationUpdate
             "agent's model/effort/sub-agent scope, not the chat's",
         )
     fields = {}
-    for name in ("title", "workspace", "system_prompt_override", "model", "effort", "subagent_model"):
+    for name in ("title", "workspace", "system_prompt_override", "model", "effort",
+                 "subagent_model", "handoff_brief_enabled"):
         val = getattr(body, name)
         if val is not None:
             fields[name] = val

@@ -190,6 +190,13 @@ _ALWAYS_EXCLUDED = {
     # its chat title are the attribution; a sub would need its own story).
     "read_board",
     "post_board",
+    # #1366: no sub-agent briefs - the body's v1 cut. One brief per chat,
+    # written by the parent chat itself; a sub's work state belongs in the
+    # parent's brief, not in a brief of its own.
+    "write_handoff_brief",
+    "read_handoff_brief",
+    # #1366 review: the rescue listing rides the same v1 cut.
+    "list_handoff_briefs",
 }
 
 _EXPLORE_TOOLS = {
