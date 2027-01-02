@@ -34,7 +34,7 @@ const renderRow = (props: Partial<React.ComponentProps<typeof ConversationRow>> 
   return { onRename, ...props }
 }
 
-const openMenuAndClickRename = () => {
+const openMenuAndClickRename = (onOpen: () => void = () => {}) => {
   const onRename = vi.fn()
   const setMenuOpen = vi.fn()
   render(
@@ -46,7 +46,7 @@ const openMenuAndClickRename = () => {
       finished={null}
       menuOpen={true}
       setMenuOpen={setMenuOpen}
-      onOpen={() => {}}
+      onOpen={onOpen}
       onExport={() => {}}
       onSys={() => {}}
       onDelete={() => {}}
@@ -128,11 +128,26 @@ describe('chat rename (#1466)', () => {
 
   it('the input never opens the chat (row click does not fire from inside)', () => {
     const onOpen = vi.fn()
-    const { onRename } = openMenuAndClickRename()
-    render // eslint-disable-line no-unused-expressions
+    // #1466 review: the spy rides the rendered row - without this wiring the
+    // assertion could never observe a propagation regression.
+    const { onRename } = openMenuAndClickRename(onOpen)
     const input = screen.getByRole('textbox', { name: 'Rename conversation' })
     fireEvent.click(input)
     expect(onOpen).not.toHaveBeenCalled()
     expect(onRename).not.toHaveBeenCalled()
+  })
+
+  it('Enter during an IME composition does not commit (isComposing)', () => {
+    const { onRename } = openMenuAndClickRename()
+    const input = screen.getByRole('textbox', { name: 'Rename conversation' })
+    fireEvent.change(input, { target: { value: 'IME name' } })
+    // #1466 review: a composition-confirmation Enter must not commit -
+    // the user is still picking characters.
+    fireEvent.keyDown(input, { key: 'Enter', code: 'Enter', isComposing: true })
+    expect(onRename).not.toHaveBeenCalled()
+    expect(screen.getByRole('textbox', { name: 'Rename conversation' })).toBeTruthy()
+    // The ordinary Enter after composition ends still commits.
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(onRename).toHaveBeenCalledWith('IME name')
   })
 })

@@ -85,9 +85,21 @@ async def test_rename_does_not_change_updated_at_end_to_end():
     verified against the database rather than a spy)."""
     with _client() as client:
         cid = client.post("/api/conversations", json={}).json()["id"]
-        before = client.get(f"/api/conversations/{cid}").json()["updated_at"]
+        # #1466 review: seed a fixed PAST timestamp - creation and PATCH can
+        # land within the same SQLite second, and datetime('now')'s second
+        # resolution would let a wrong touch pass the comparison below
+        # vacuously. A seeded past value makes any bump visible.
+        from backend.db.database import open_db
+
+        async with open_db() as db:
+            await db.execute(
+                "UPDATE conversations SET updated_at = '2020-01-01 00:00:00'"
+                " WHERE id = ?",
+                (cid,),
+            )
+            await db.commit()
         r = client.patch(f"/api/conversations/{cid}", json={"title": "Frozen name"})
         assert r.status_code == 200, r.text
         conv = client.get(f"/api/conversations/{cid}").json()
         assert conv["title"] == "Frozen name"
-        assert conv["updated_at"] == before
+        assert conv["updated_at"] == "2020-01-01 00:00:00"
