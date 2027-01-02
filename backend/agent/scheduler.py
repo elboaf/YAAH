@@ -1962,21 +1962,22 @@ async def _drain_fire_queue() -> None:
         agent = await get_agent(agent_id)
         if agent is None:  # deleted between the read and now
             continue
-        # #1382 review round 3 (owed demand, thread PRRT_kwDOUUYFh87LDdAU):
-        # a PAUSED agent's rows are never CLAIMED, but they are never
-        # refused either - they stay pending and drain after a resume.
-        # fire_agent answers "disabled" for every non-one-shot row, so
-        # claiming would burn the retry budget on a refusal and settle
-        # the fire 'failed' - the pause would silently destroy queued
-        # work (#1382: "Disable the agent and its pending rows die with
-        # it" - die, not fail-then-vanish). A queued one-shot follows the
-        # same rule: it waits for the chat to go idle (and the agent to
-        # resume), then runs ONCE without resuming the agent or touching
-        # next_fire_at - fire_agent's one_shot posture already carries
-        # that contract, and the API's own paused one-shot path (202
-        # queued) is the same promise. Round 2's visible refusal is
-        # retired: it failed a queued run the API had already accepted.
-        if not agent.get("enabled"):
+        # #1382 review round 5 (owed demand, thread PRRT_kwDOUUYFh87LDdAU):
+        # a PAUSED agent's SCHEDULED rows are never CLAIMED and never
+        # refused - they stay pending and drain after a resume. fire_agent
+        # answers "disabled" for every non-one-shot row, so claiming would
+        # burn the retry budget on a refusal and settle the fire 'failed' -
+        # the pause would silently destroy queued work (#1382: "Disable the
+        # agent and its pending rows die with it" - die, not
+        # fail-then-vanish). A queued ONE-SHOT is the exception: the API's
+        # paused one-shot path answers 202 {queued} with the run promised,
+        # and fire_agent's one_shot posture carries the contract - the run
+        # starts while the agent STAYS paused, without resuming it or
+        # touching next_fire_at. The one-shot is claimed here (after the
+        # busy gate, so an in-flight chat still waits); scheduled rows keep
+        # waiting for the resume.
+        one_shot_row = _db_fire_row_one_shot(rows[-1])
+        if not agent.get("enabled") and not one_shot_row:
             continue
         conv_id = agent.get("conversation_id")
         if not conv_id or agent_is_running(conv_id) or run_marker(agent_id):

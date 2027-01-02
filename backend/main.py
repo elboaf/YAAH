@@ -3647,20 +3647,29 @@ async def api_agents_run(agent_id: str, one_shot: bool = False):
                 detail="the run could not be queued - the queue write failed",
             )
         # #1382 review round 4 (owed demand, thread PRRT_kwDOUUYFh88AAAABMUT5kA):
-        # the 202 promise must match what the drain actually does. The drain
-        # never claims a paused agent's row - the run becomes eligible only
-        # after a resume. When fire_agent refused 'disabled' (the agent was
-        # paused between the entry read and the verdict), the queued row
-        # waits for the resume, so the detail says so instead of promising
-        # "when the turn finishes".
+        # the 202 promise must match what the drain actually does. Round 5
+        # (owed demand, thread PRRT_kwDOUUYFh87LDdAU): the drain now CLAIMS
+        # a paused agent's queued one-shot (fire_agent's one_shot posture
+        # starts it while the agent stays paused, without resuming it or
+        # touching next_fire_at), so the paused one-shot detail promises
+        # the run while paused - not the old "after the resume". Scheduled
+        # rows on a paused agent still wait for the resume (never refused).
         paused = not agent.get("enabled")
-        detail = (
-            "agent is paused; the run is queued — it starts after the "
-            "agent is resumed"
-            if paused else
-            "agent chat is mid-turn; the run is queued — it starts "
-            "when the turn finishes"
-        )
+        if paused and one_shot:
+            detail = (
+                "agent is paused; the run is queued — it starts while "
+                "the agent stays paused"
+            )
+        elif paused:
+            detail = (
+                "agent is paused; the run is queued — it starts after "
+                "the agent is resumed"
+            )
+        else:
+            detail = (
+                "agent chat is mid-turn; the run is queued — it starts "
+                "when the turn finishes"
+            )
         return JSONResponse(
             status_code=202,
             content={"ok": True, "queued": True, "detail": detail}

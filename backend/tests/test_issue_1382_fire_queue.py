@@ -580,11 +580,11 @@ async def test_abandoned_running_row_recovers_on_boot(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_queued_manual_one_shot_keeps_its_mode(monkeypatch):
-    """#1382 review (F11), rewritten in round 3 (owed demand, thread
+    """#1382 review (F11), rewritten in round 5 (owed demand, thread
     DdAU): the queued row carries one_shot. A queued one-shot on a PAUSED
-    agent is not refused - it stays pending and runs once the agent
-    resumes, without resuming the agent or touching next_fire_at. An
-    enabled one-shot fires with one_shot=True."""
+    agent is NOT refused - the drain CLAIMS it and the run starts while
+    the agent stays paused, without resuming the agent or touching
+    next_fire_at. An enabled one-shot fires with one_shot=True."""
     from httpx import ASGITransport, AsyncClient
 
     from backend.db.database import fire_row_one_shot, open_db
@@ -613,25 +613,18 @@ async def test_queued_manual_one_shot_keeps_its_mode(monkeypatch):
         assert len(pending) == 1
         # The payload recorded the one-shot mode.
         assert fire_row_one_shot(pending[0]) is True
-        # Paused agent: the row is NOT claimed and NOT refused - it stays
-        # pending (the API's own paused one-shot path already accepted the
-        # request; the drain honors it when the agent resumes).
+        # Paused agent: the row IS claimed - the API's own paused
+        # one-shot path already accepted the request (202 {queued}), and
+        # the drain honors it while the agent stays paused. The run starts
+        # without resuming the agent or touching next_fire_at.
         slot_before = (await get_agent(row["id"]))["next_fire_at"]
         await sched._drain_fire_queue()
-        assert await _row_state(pending[0]["id"]) == "pending", (
-            "a paused agent's queued one-shot waits, never fails")
-        assert all(cid != conv for cid, _ in seen), (
-            "a paused agent's queued one-shot never runs while paused")
-
-    # Resume the agent: the QUEUED one-shot (queued while paused) runs
-    # once, WITH one_shot=True, without resuming the schedule.
-    await sched._patch(row["id"], enabled=1)
-    await sched._drain_fire_queue()
-    # Assert on THIS test's row only: the shared suite DB carries other
-    # tests' stale-due agents (the paused-rows test documents the leak),
-    # so `seen` can hold foreign conversations in a full-file run.
-    assert await wait_until(lambda: any(c == conv for c, _ in seen)), (
-        "the resumed agent's queued one-shot must run")
+        # Assert on THIS test's row only: the shared suite DB carries
+        # other tests' stale-due agents (the paused-rows test documents
+        # the leak), so `seen` can hold foreign conversations in a
+        # full-file run.
+        assert await wait_until(lambda: any(c == conv for c, _ in seen)), (
+            "a paused agent's queued one-shot must run while paused")
     assert seen[0][1].get("scheduled") is True, (
         "the drained run is the queued fire's run")
     # The run consumed the row's mode; the row settles with the run.
@@ -641,11 +634,13 @@ async def test_queued_manual_one_shot_keeps_its_mode(monkeypatch):
     assert await wait_until(settled), (
         "the queued one-shot's row settles with its run")
     agent = await get_agent(row["id"])
-    assert agent["enabled"] == 1, "the run must not change the paused state"
+    assert agent["enabled"] == 0, (
+        "the run must not resume the paused agent")
     assert agent["next_fire_at"] == slot_before, (
         "a queued one-shot never re-times the schedule")
 
     # Enabled agent, chat idle: a fresh one-shot fires WITH one_shot=True.
+    await sched._patch(row["id"], enabled=1)
     r2 = await enqueue_fire(
         row["id"], "manual", f"manual:{row['id']}:os2",
         datetime.now().isoformat(timespec="seconds"), one_shot=True)
@@ -985,15 +980,16 @@ async def test_slot_advance_uses_fresh_clock_not_the_ticks_stale_now(monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_paused_queued_one_shot_api_detail_says_resume(monkeypatch):
-    """#1382 review round 4 (owed demand, thread ...MUT5kA): the drain
-    never claims a paused agent's row - the queued one-shot becomes
-    eligible only after a resume. The 202 the API answers must tell that
-    story: the agent is paused at queue time (the pause landed between
-    the API's entry read and fire_agent's verdict - fire_agent answered
-    busy for the mid-turn chat), so the queued row waits for the resume
-    and the detail promises the run starts after the resume - not "when
-    the turn finishes" (there is no turn; the agent is paused)."""
+async def test_paused_queued_one_shot_api_detail_says_stays_paused(monkeypatch):
+    """#1382 review round 4 (owed demand, thread ...MUT5kA), rewritten in
+    round 5 (owed demand, thread DdAU): the drain now CLAIMS a paused
+    agent's queued one-shot - the run starts while the agent stays paused.
+    The 202 the API answers must tell that story: the agent is paused at
+    queue time (the pause landed between the API's entry read and
+    fire_agent's verdict - fire_agent answered busy for the mid-turn
+    chat), so the detail promises the run starts WHILE PAUSED - not "when
+    the turn finishes" (there is no turn; the agent is paused) and not
+    the old "after the resume"."""
     conv = await create_conversation("agent chat", chat_type="agent")
     row = await create_agent(make_agent(conv, enabled=1))
 
@@ -1023,6 +1019,7 @@ async def test_paused_queued_one_shot_api_detail_says_resume(monkeypatch):
     assert resp.status_code == 202
     body = json.loads(resp.body)
     assert body["ok"] and body["queued"]
-    assert "resumed" in body["detail"], (
-        "the 202 detail must tell the paused-agent story")
+    assert "stays paused" in body["detail"], (
+        "the 202 detail must tell the paused one-shot story")
+    assert "resumed" not in body["detail"]
     assert "turn finishes" not in body["detail"]
