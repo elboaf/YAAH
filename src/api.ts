@@ -879,6 +879,16 @@ export const deleteWorkspace = (id: number, ownerId?: string) =>
     { method: 'DELETE' },
   )
 
+/** #1472: set a workspace's custom display label (empty/null resets to basename). */
+export const setWorkspaceLabel = (id: number, label: string | null) =>
+  api<{ ok: boolean; id: number; label: string }>(
+    `/api/workspaces/${id}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify({ label }),
+    },
+  )
+
 // The export endpoint sets Content-Disposition: attachment, but the `download`
 // attribute on an anchor is ignored cross-origin (tauri.localhost -> 127.0.0.1),
 // so we fetch the body ourselves and trigger the download from a blob URL.

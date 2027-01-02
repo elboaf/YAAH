@@ -1319,6 +1319,35 @@ async def delete_workspace(workspace_id: int) -> dict:
         return {"relocated": relocated}
 
 
+async def set_workspace_label(workspace_id: int, label: str | None) -> dict:
+    """Set a workspace's custom display label (#1472).
+
+    An empty or None label resets to the path's basename (re-derives it).
+    Local workspaces only: raises ValueError for the Default row (NULL path).
+    Raises KeyError for an unknown id.
+    """
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT id, path, label FROM workspaces WHERE id = ?", (workspace_id,)
+        )
+        row = await cur.fetchone()
+        if row is None:
+            raise KeyError(workspace_id)
+        ws = dict(row)
+        if ws["path"] is None:
+            raise ValueError("the Default workspace cannot be renamed")
+        if label is None or not label.strip():
+            new_label = basename(ws["path"])
+        else:
+            new_label = label.strip()
+        await db.execute(
+            "UPDATE workspaces SET label = ? WHERE id = ?",
+            (new_label, workspace_id),
+        )
+        await db.commit()
+        return {"id": workspace_id, "label": new_label}
+
+
 
 # ---- Conversation CRUD ----
 
