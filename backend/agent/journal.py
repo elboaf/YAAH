@@ -65,34 +65,46 @@ def _sha256_bytes(data: bytes | None) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+# SHA-256 of the empty byte string. A non-regular path (FIFO, socket,
+# device) hashes to THIS - never to "" - because "" is the sentinel for
+# "no content hashed" that _sha256_bytes(None) uses, and the journal
+# consumer distinguishes the two (a missing path hashes to "", a FIFO to
+# its e3b0c442... digest).
+_EMPTY_CONTENT_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+
 def _hash_file(path: Path) -> str:
     """Chunked content hash - the worker-thread half of _content_hash.
 
     Bounded buffers (1 MiB): a move_file on a large binary must not
     allocate the whole file in one bytes object, and the read itself
-    must never run on the event loop. Missing-file and symlink behavior
-    matches file_changes._read_path exactly (a missing/unreadable path
-    hashes to the empty string; a symlink hashes its link target).
+    must never run on the event loop. Missing-file behavior matches
+    file_changes._read_path (a missing/unreadable path hashes to the
+    empty string; a symlink hashes its link target).
     """
     import os
 
-    h = hashlib.sha256()
+    if path.is_symlink():
+        return hashlib.sha256(os.fsencode(os.readlink(path))).hexdigest()
+    if not path.is_file():
+        # The regular-file guard: a FIFO, socket or device opened for
+        # reading blocks until a writer shows up - move_file accepts
+        # FIFOs, so an unguarded open could wedge the tool call (and the
+        # journal write riding it) indefinitely. A non-regular path is
+        # NOT "missing": it exists and its content is empty, so it hashes
+        # to the SHA-256 of the empty bytes - never "", which is the
+        # sentinel _sha256_bytes(None) reserves for "no content hashed".
+        if path.exists():
+            return _EMPTY_CONTENT_SHA256
+        return ""
     try:
-        if path.is_symlink():
-            h.update(os.fsencode(os.readlink(path)))
-        elif path.is_file():
-            # The regular-file guard: a FIFO, socket or device opened
-            # for reading blocks until a writer shows up - move_file
-            # accepts FIFOs, so an unguarded open could wedge the tool
-            # call (and the journal write riding it) indefinitely.
-            # Non-regular paths hash to the empty string, matching
-            # file_changes._read_path's is_file() semantics.
-            with open(path, "rb") as f:
-                while True:
-                    chunk = f.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    h.update(chunk)
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            while True:
+                chunk = f.read(1024 * 1024)
+                if not chunk:
+                    break
+                h.update(chunk)
     except OSError:
         return ""
     return h.hexdigest()

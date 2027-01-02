@@ -601,9 +601,9 @@ async def test_move_of_a_fifo_hashes_without_blocking(tmp_path):
     ws = _repo(tmp_path)
     fifo = tmp_path / "repo" / "pipe"
     os.mkfifo(fifo)
-    run_git(ws, "add", "-A")
-    run_git(ws, "commit", "-q", "-m", "add fifo")
-    # A hang fails the wait_for instead of blocking CI forever.
+    # A hang fails the wait_for instead of blocking CI forever. The FIFO
+    # needs no git commit first: the journal never reads git state, and
+    # git refuses to commit a FIFO anyway (nothing to commit).
     r = await asyncio.wait_for(
         tools_mod.move_file(ws, "pipe", "moved-pipe", conversation_id=None),
         timeout=30,
@@ -611,4 +611,6 @@ async def test_move_of_a_fifo_hashes_without_blocking(tmp_path):
     assert "error" not in r
     assert fifo.exists() is False
     rows = await _journal_rows(ws, "moved-pipe")
-    assert rows and rows[-1]["content_hash"] == ""
+    # A FIFO exists and its content is empty: it hashes to the SHA-256
+    # of the empty bytes, NOT "" ("" is the missing-path sentinel).
+    assert rows and rows[-1]["content_hash"] == hashlib.sha256(b"").hexdigest()
